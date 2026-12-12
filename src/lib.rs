@@ -11,6 +11,7 @@ pub mod computecore;
 pub mod computenetwork;
 pub mod computestorage;
 pub mod hypervdevicevirtualization;
+pub mod spike;
 
 #[cfg(feature = "schema")]
 pub mod netschema;
