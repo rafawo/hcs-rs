@@ -1,6 +1,6 @@
 # ADR 0001: Bindings and error model
 
-- Status: Proposed (accept when the step 1 PRs merge into `refresh`)
+- Status: Accepted (2026-12-14)
 - Date: 2026-12-12
 - Applies to: winerror-rs, winutils-rs, hcs-rs, virtdisk-rs, vmsavedstatedump_rs
 
@@ -21,6 +21,11 @@ All FFI comes from `windows-sys` 0.101. It ships every function we wrap (HCS 66,
 - No public signature names a `windows-sys` type. Handles are owned RAII types, strings are `&str`/`String` or `OsStr`, flags are our own `bitflags` or enums.
 - The hcs-rs `bindings` feature is removed. Raw declarations are not part of the public API.
 - `windows-sys` is pinned by minor version in each crate. Bumping it is a patch release of ours, because it never leaks.
+
+Alternatives considered:
+
+- **The `windows` crate.** It adds safe-ish helpers on top of the same metadata (`windows::core::Result`, `HSTRING`, `PCWSTR`, COM interface wrappers). HCS, HCN, HDV, VirtDisk and the dump provider are flat C APIs with no COM, so those helpers buy little. They would also compete with our own types and tempt us to leak them into the public API, and the crate compiles slower and ships breaking releases more often.
+- **Keep hand-written declarations.** No dependency, but the spike showed they drift from the real DLLs (`GetRegisterValue`).
 
 ## Decision 2: one public error type, from winerror-rs
 
