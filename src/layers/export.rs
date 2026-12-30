@@ -22,6 +22,7 @@ use super::layer_data;
 use super::writer::{FileBackup, Open, Root, basic_info, hard_link_id, with_backup_privileges};
 use crate::computestorage;
 use crate::schema::options::ExportLayerOptions;
+use crate::storage::Sandbox;
 
 /// What [`export_layer`] or [`export_sandbox`] exported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -59,24 +60,27 @@ pub fn export_layer<P: AsRef<Path>>(
     export_through(layer, &staging, parents, false, archive)
 }
 
-/// Writes the changes in a mounted sandbox to `archive`, as
-/// [`export_layer`] does, so they can become a new layer. `mount` is
-/// [`MountedSandbox::path`](crate::storage::MountedSandbox::path), and
-/// `parents` are the folders of the layers it was mounted on, from the
-/// topmost down to the base layer.
+/// Writes the changes in a container's `sandbox` to `archive`, as
+/// [`export_layer`] does, so they can become a new layer. `parents` are the
+/// folders of the layers the sandbox was mounted on, from the topmost down
+/// to the base layer.
+///
+/// The sandbox must not be mounted: stop the container and unmount it first.
 pub fn export_sandbox<P: AsRef<Path>>(
-    mount: &Path,
+    sandbox: &Sandbox,
     parents: &[P],
     archive: impl Write,
 ) -> Result<ExportedLayer> {
-    let Some(topmost) = parents.first() else {
+    if parents.is_empty() {
         return Err(Error::with_detail(
             codes::E_INVALIDARG,
             "a sandbox is always mounted on a layer",
         ));
-    };
-    let staging = Staging::new(topmost.as_ref(), "sandbox-export")?;
-    export_through(mount, &staging, parents, true, archive)
+    }
+    let staging = Staging::new(sandbox.vhd(), "export")?;
+    // With the storage filter attached, the parents' files look like the
+    // sandbox's own and would all be exported.
+    sandbox.with_volume(|volume| export_through(volume, &staging, parents, true, archive))
 }
 
 fn export_through<P: AsRef<Path>>(

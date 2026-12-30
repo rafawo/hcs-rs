@@ -455,14 +455,18 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
     std::fs::write(root.join(r"new\file.txt"), b"three").unwrap();
     std::fs::write(root.join(r"new\file.txt:s"), b"stream").unwrap();
 
+    mounted.unmount().unwrap();
+
     let mut changes = Vec::new();
-    let exported = layers::export_sandbox(root, &parents, &mut changes).unwrap();
+    let exported = layers::export_sandbox(&sandbox, &parents, &mut changes).unwrap();
     println!("sandbox: {exported:?}");
     let found = entries(&changes);
-    for (name, kind, link, data) in &found {
+    for (name, kind, link, data) in found.iter().take(100) {
         println!("{kind:?} {name} {link} {}", data.len());
     }
-    mounted.unmount().unwrap();
+    // Only the changes, not the parents' files.
+    assert!(exported.files < 100, "{exported:?}");
+    assert!(!found.iter().any(|entry| entry.0.ends_with("ntdll.dll")));
     let find = |name: &str| {
         let entry = found.iter().find(|entry| entry.0 == name);
         entry.unwrap_or_else(|| panic!("no {name}"))

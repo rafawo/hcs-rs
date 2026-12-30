@@ -298,18 +298,8 @@ impl Sandbox {
     /// down to the base layer.
     pub fn mount(&self, layers: &LayerData) -> Result<MountedSandbox> {
         let layer_data = serde_json::to_string(layers).expect("LayerData serializes");
-        let disk = VirtualDisk::open(&self.vhd)
-            .flags(OpenFlags::PARENT_CACHED_IO | OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR)
-            .open()?;
-        disk.attach()
-            .flags(
-                AttachFlags::NO_DRIVE_LETTER
-                    | AttachFlags::NO_SECURITY_DESCRIPTOR
-                    | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY,
-            )
-            .attach()?;
+        let disk = self.attach()?;
         let mounted = (|| {
-            disk.disk()?.set_online()?;
             let path = computestorage::layer_vhd_mount_path(disk.as_handle())?;
             computestorage::initialize_writable_layer(&path, &layer_data, None)?;
             computestorage::attach_layer_storage_filter(&path, &layer_data)?;
@@ -325,6 +315,39 @@ impl Sandbox {
                 Err(error)
             }
         }
+    }
+
+    /// Runs `work` on the sandbox's volume with the VHD attached, but not
+    /// the storage filter: the volume then has only what is in the sandbox
+    /// itself.
+    #[cfg(feature = "layers")]
+    pub(crate) fn with_volume<T>(&self, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
+        let disk = self.attach()?;
+        let result =
+            computestorage::layer_vhd_mount_path(disk.as_handle()).and_then(|volume| work(&volume));
+        let detached = disk.detach();
+        let result = result?;
+        detached?;
+        Ok(result)
+    }
+
+    /// Attaches the VHD without a drive letter and brings it online.
+    fn attach(&self) -> Result<VirtualDisk> {
+        let disk = VirtualDisk::open(&self.vhd)
+            .flags(OpenFlags::PARENT_CACHED_IO | OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR)
+            .open()?;
+        disk.attach()
+            .flags(
+                AttachFlags::NO_DRIVE_LETTER
+                    | AttachFlags::NO_SECURITY_DESCRIPTOR
+                    | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY,
+            )
+            .attach()?;
+        if let Err(error) = disk.disk().and_then(|disk| disk.set_online()) {
+            let _ = disk.detach();
+            return Err(error);
+        }
+        Ok(disk)
     }
 }
 
