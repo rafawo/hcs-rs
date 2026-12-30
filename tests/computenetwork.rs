@@ -31,6 +31,11 @@ fn open_missing_network() {
     let error = Network::open(&Guid::new().unwrap()).unwrap_err();
     println!("{error:?}");
     assert_eq!(error.code(), codes::HCN_E_NETWORK_NOT_FOUND);
+    // These have no code of their own.
+    let id = Guid::new().unwrap();
+    let not_found = winerror_rs::HResult::from_win32(1168);
+    assert_eq!(Namespace::open(&id).unwrap_err().code(), not_found);
+    assert_eq!(LoadBalancer::open(&id).unwrap_err().code(), not_found);
 }
 
 #[test]
@@ -94,4 +99,66 @@ fn private_network_with_an_endpoint() {
         kinds.contains(&NotificationKind::NetworkCreate),
         "{kinds:?}"
     );
+}
+
+#[test]
+#[cfg(feature = "schema")]
+fn typed_documents() {
+    use hcs_rs::netschema::{
+        AclPolicy, Direction, EndpointPolicy, HostComputeEndpoint, HostComputeNamespace,
+        HostComputeNetwork, HostComputeQuery, NetworkType, RequestType,
+    };
+
+    // Whatever is on this host can be read.
+    println!("{:#?}", Network::list(&HostComputeQuery::all()).unwrap());
+    println!("{:#?}", Endpoint::list(&HostComputeQuery::all()).unwrap());
+    println!("{:#?}", Namespace::list(&HostComputeQuery::all()).unwrap());
+    LoadBalancer::list(&HostComputeQuery::all()).unwrap();
+
+    let name = format!("hcs-rs-typed-{}", std::process::id());
+    assert!(Network::find(&name).unwrap().is_none());
+    let network = Network::create_from(&HostComputeNetwork {
+        name: name.clone(),
+        network_type: NetworkType::Private,
+        ..HostComputeNetwork::default()
+    })
+    .unwrap();
+    let network_id = network.id().unwrap();
+    let found = Network::find(&name).unwrap().unwrap();
+    assert_eq!(found.id, Some(network_id));
+    assert_eq!(found.network_type, NetworkType::Private);
+
+    let endpoint = network
+        .add_endpoint(&HostComputeEndpoint::new(&format!("{name}-endpoint")))
+        .unwrap();
+    let endpoint_id = endpoint.id().unwrap();
+    let listed = Endpoint::list(&HostComputeQuery::on_network(&network_id)).unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, Some(endpoint_id));
+    assert_eq!(listed[0].host_compute_network, Some(network_id));
+
+    let acl = EndpointPolicy::Acl(AclPolicy {
+        direction: Direction::Out,
+        remote_addresses: "10.1.2.3".to_owned(),
+        priority: 300,
+        ..AclPolicy::default()
+    });
+    endpoint.change_policies(RequestType::Add, &[acl]).unwrap();
+    let policies = endpoint.document().unwrap().policies;
+    println!("{policies:#?}");
+    assert!(policies.iter().any(|policy| matches!(
+        policy,
+        EndpointPolicy::Acl(acl) if acl.remote_addresses.contains("10.1.2.3")
+    )));
+
+    let namespace = Namespace::create_from(&HostComputeNamespace::default()).unwrap();
+    namespace.add_endpoint(&endpoint_id).unwrap();
+    println!("{}", namespace.properties(None).unwrap());
+    assert_eq!(namespace.document().unwrap().endpoint_ids(), [endpoint_id]);
+    namespace.remove_endpoint(&endpoint_id).unwrap();
+    assert!(namespace.document().unwrap().endpoint_ids().is_empty());
+
+    Namespace::delete(&namespace.id().unwrap()).unwrap();
+    Endpoint::delete(&endpoint_id).unwrap();
+    Network::delete(&network_id).unwrap();
 }

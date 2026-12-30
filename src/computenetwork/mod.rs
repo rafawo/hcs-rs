@@ -13,24 +13,45 @@
 //! VMs to them, network namespaces, load balancers and guest network
 //! services. Each one is identified by a GUID and opened as an owned handle
 //! that closes on drop. Settings and queries are JSON documents from the
-//! [HCN schema](https://learn.microsoft.com/virtualization/api/hcn/hns_schema);
-//! with the `schema` feature, build them with [`crate::netschema`] and
-//! `serde_json`.
+//! [HCN schema](https://learn.microsoft.com/virtualization/api/hcn/hns_schema).
+//!
+//! With the `schema` feature, `create_from`, `list`, `document` and other
+//! calls take and return the types of `netschema` instead. For example, a
+//! container gets on a NAT network with an endpoint in its namespace:
 //!
 //! ```no_run
+//! # #[cfg(feature = "schema")]
 //! # fn main() -> winerror_rs::Result<()> {
-//! use hcs_rs::computenetwork::Network;
+//! use hcs_rs::computenetwork::{Namespace, Network};
+//! use hcs_rs::netschema::{
+//!     EndpointPolicy, HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork, Protocol,
+//! };
 //!
-//! // The IDs of every network on the host, as a JSON array.
-//! println!("{}", Network::enumerate(None)?);
+//! let network = HostComputeNetwork::nat("web", "172.30.0.0/24", "172.30.0.1");
+//! let network = Network::create_from(&network)?;
+//!
+//! // Port 8080 of the host goes to port 80 of the container.
+//! let mut endpoint = HostComputeEndpoint::new("web-1");
+//! endpoint.policies.push(EndpointPolicy::port_mapping(Protocol::TCP, 8080, 80));
+//! let endpoint = network.add_endpoint(&endpoint)?;
+//!
+//! let namespace = Namespace::create_from(&HostComputeNamespace::default())?;
+//! namespace.add_endpoint(&endpoint.id()?)?;
+//! // Give `namespace.id()?` to the container's builder, as its
+//! // `network_namespace`. Everything stays until it is deleted.
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "schema"))]
+//! # fn main() {}
 //! ```
 //!
 //! Every error carries the HCN error record, if there is one, as its detail.
 //! computenetwork.dll is loaded on first use.
 
 #![allow(non_upper_case_globals)]
+
+#[cfg(feature = "schema")]
+mod typed;
 
 use core::ffi::c_void;
 use core::fmt;

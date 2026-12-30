@@ -350,3 +350,57 @@ fn talks_to_the_host_over_a_pipe() {
     running.container.close().unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
+
+/// A container on a NAT network has its endpoint's address and reaches the
+/// host.
+#[test]
+fn networks_with_the_host() {
+    use hcs_rs::computenetwork::{Endpoint, Namespace, Network};
+    use hcs_rs::netschema::{HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork};
+    use std::net::TcpListener;
+
+    let name = format!("hcs-rs-nat-{}", std::process::id());
+    let network = HostComputeNetwork::nat(&name, "172.29.77.0/24", "172.29.77.1");
+    let network = Network::create_from(&network).unwrap();
+    let endpoint = network
+        .add_endpoint(&HostComputeEndpoint::new(&name))
+        .unwrap();
+    let document = endpoint.document().unwrap();
+    println!("{document:#?}");
+    let address = &document.ip_configurations[0].ip_address;
+    assert!(address.starts_with("172.29.77."), "{address}");
+    let namespace = Namespace::create_from(&HostComputeNamespace::default()).unwrap();
+    let (endpoint_id, namespace_id) = (document.id.unwrap(), namespace.id().unwrap());
+    namespace.add_endpoint(&endpoint_id).unwrap();
+
+    let running = start("network", |builder| builder.network_namespace(namespace_id));
+    let output = running.container.command("ipconfig").output().unwrap();
+    println!("{}", text(&output.stdout));
+    assert!(text(&output.stdout).contains(address.as_str()));
+
+    let listener = TcpListener::bind("172.29.77.1:0").unwrap();
+    let url = format!("http://{}/", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = [0; 1024];
+        let len = stream.read(&mut request).unwrap();
+        println!("{}", text(&request[..len]));
+        let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
+        stream.write_all(reply).unwrap();
+    });
+    let output = running
+        .container
+        .command("curl")
+        .args(["--silent", "--show-error", "--max-time", "20", &url])
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "hello");
+    server.join().unwrap();
+
+    running.container.close().unwrap();
+    Namespace::delete(&namespace_id).unwrap();
+    Endpoint::delete(&endpoint_id).unwrap();
+    Network::delete(&network.id().unwrap()).unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
