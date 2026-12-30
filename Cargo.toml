@@ -28,6 +28,9 @@ storage = ["schema", "dep:virtdisk-rs"]
 # Native import and export of Windows image layers as tar archives.
 # Windows only; adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
+# Process-isolated Windows containers and the commands run in them. Windows
+# only.
+containers = ["storage"]
 # futures-io's AsyncRead and AsyncWrite for process pipes. Awaiting HCS calls
 # needs no feature.
 async = ["dep:futures-io"]

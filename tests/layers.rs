@@ -12,17 +12,13 @@
 
 #![cfg(all(windows, feature = "layers"))]
 
+mod common;
+
 use std::path::{Path, PathBuf};
 
+use common::{nanoserver, temp_dir};
 use hcs_rs::layers::{self, BaseLayerImport};
 use tar::{EntryType, Header};
-
-fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("hcs-rs-layers-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
-}
 
 /// A PAX extended header for the entry that follows.
 fn pax(builder: &mut tar::Builder<Vec<u8>>, records: &[(&str, &str)]) {
@@ -508,44 +504,6 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
 
     let _ = hcs_rs::storage::remove_image(&committed);
     let _ = hcs_rs::storage::remove_image(&child);
-}
-
-/// Nano Server from the Microsoft Container Registry (about 120 MB),
-/// downloaded once for the tests that use it.
-fn nanoserver() -> &'static dkreg::StoredImage {
-    use dkreg::{Client, ImageRef, ImageStore, Platform};
-    use std::sync::OnceLock;
-
-    static IMAGE: OnceLock<dkreg::StoredImage> = OnceLock::new();
-    IMAGE.get_or_init(|| {
-        // Process-isolated images match the host's build.
-        let ver = std::process::Command::new("cmd")
-            .args(["/c", "ver"])
-            .output()
-            .unwrap();
-        let ver = String::from_utf8_lossy(&ver.stdout);
-        let build: u32 = ver
-            .split("10.0.")
-            .nth(1)
-            .and_then(|rest| rest.split('.').next())
-            .and_then(|build| build.parse().ok())
-            .unwrap_or_else(|| panic!("no build in {ver:?}"));
-        let tag = if build >= 26100 {
-            "ltsc2025"
-        } else {
-            "ltsc2022"
-        };
-        let store = ImageStore::open(temp_dir("images")).unwrap();
-        let name: ImageRef = format!("mcr.microsoft.com/windows/nanoserver:{tag}")
-            .parse()
-            .unwrap();
-        Client::new()
-            .unwrap()
-            .pull(&name)
-            .platform(Platform::host())
-            .to(&store)
-            .unwrap()
-    })
 }
 
 /// Imports Nano Server's base layer, sets up its container base image, and

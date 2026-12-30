@@ -33,6 +33,8 @@ Other changes:
 - New in `computecore`: `ComputeSystem::wait_for_exit`, `Process::wait_for_exit`, `crash`, `grant_vm_group_access`, `revoke_vm_group_access`, `processor_compatibility_from_saved_state`, the `*_in_namespace` calls, `Operation::add_resource` and `Operation::with_notifications`.
 - Async: every `computecore` call that takes time has an `*_async` form, such as `system.start_async(None).await`, and `wait_for_exit_async` resolves when a compute system or process exits, also on Windows Server 2019. `OperationFuture` awaits any other call that takes an `Operation`. HCS wakes the task itself, so any async runtime works. Several tasks can wait for the same exit, alongside a callback.
 - New `PipeReader` and `PipeWriter`, for a process's standard pipes: `std::io::Read` and `Write` by default, the futures-io traits with the `async` feature, and tokio's with the `tokio` feature. I/O goes through the Windows thread pool, and dropping a reader, writer or future at any point is safe.
+- New `containers` feature (Windows): `Container::builder` sets a process-isolated container's memory, processors, network namespace, and mapped folders and pipes, and creates it on a mounted `Sandbox`. `container.command("cmd").args(["/c", "ver"]).output()` runs a process in it, with an API like `std::process::Command`: exit codes, piped input and output, environment, user, and consoles that can be resized. Every call that waits also has an `*_async` form. Dropping a container stops it and unmounts its sandbox.
+- Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 
 ### 0.9.1 - Jan 6, 2020

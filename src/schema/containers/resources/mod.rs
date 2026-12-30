@@ -22,18 +22,18 @@ pub struct Processor {
     #[serde(default, rename = "Count", skip_serializing_if = "is_default")]
     pub count: Option<u32>,
 
-    // Optional property that limits the share of processor time given to the container
-    // relative to other workloads on the processor.
-    // The processor weight is a value between 0 and 10000.
+    /// Optional property that limits the share of processor time given to the container
+    /// relative to other workloads on the processor.
+    /// The processor weight is a value between 0 and 10000.
     #[serde(default, rename = "Weight", skip_serializing_if = "is_default")]
     pub weight: Option<u64>,
 
-    // Optional property that determines the portion of processor cycles
-    // that the threads in a container can use during each scheduling interval,
-    // as the number of cycles per 10,000 cycles.
-    // Set processor maximum to a percentage times 100.
+    /// Optional property that determines the portion of processor cycles
+    /// that the threads in a container can use during each scheduling interval,
+    /// as the number of cycles per 10,000 cycles.
+    /// Set processor maximum to a percentage times 100.
     #[serde(default, rename = "Maximum", skip_serializing_if = "is_default")]
-    maximum: Option<u64>,
+    pub maximum: Option<u64>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -179,5 +179,5 @@ pub struct RegistryFlushState {
     /// When not enabled, flushes are ignored and changes to the
     /// registry are not preserved.
     #[serde(rename = "Enabled")]
-    enabled: bool,
+    pub enabled: bool,
 }

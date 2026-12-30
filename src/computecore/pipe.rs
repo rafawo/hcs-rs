@@ -18,14 +18,13 @@
 use core::cell::UnsafeCell;
 use core::ffi::c_void;
 use core::fmt;
+use core::future::poll_fn;
 use core::mem::ManuallyDrop;
 use core::ptr;
 use core::task::{Context, Poll, Waker, ready};
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::Wake;
-use std::thread::Thread;
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA,
@@ -36,6 +35,8 @@ use windows_sys::Win32::System::Threading::{
     CancelThreadpoolIo, CloseThreadpoolIo, CreateThreadpoolIo, PTP_CALLBACK_INSTANCE, PTP_IO,
     StartThreadpoolIo,
 };
+
+use super::future::block_on;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
@@ -256,24 +257,6 @@ impl End {
     }
 }
 
-/// Blocks this thread until `poll` is ready.
-fn block_on<T>(mut poll: impl FnMut(&mut Context<'_>) -> Poll<T>) -> T {
-    struct Unpark(Thread);
-    impl Wake for Unpark {
-        fn wake(self: Arc<Self>) {
-            self.0.unpark();
-        }
-    }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
-    let mut context = Context::from_waker(&waker);
-    loop {
-        if let Poll::Ready(value) = poll(&mut context) {
-            return value;
-        }
-        std::thread::park();
-    }
-}
-
 fn os_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
@@ -295,7 +278,7 @@ pub struct PipeReader {
 
 impl PipeReader {
     /// Takes the data that is ready, or waits for more.
-    fn poll_read_into(
+    pub(crate) fn poll_read_into(
         &mut self,
         context: &mut Context<'_>,
         out: &mut [u8],
@@ -413,19 +396,19 @@ impl PipeWriter {
 
 impl Read for PipeReader {
     fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        block_on(|context| self.poll_read_into(context, buffer))
+        block_on(poll_fn(|context| self.poll_read_into(context, buffer)))
     }
 }
 
 impl Write for PipeWriter {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
-        let len = block_on(|context| self.poll_write_from(context, data))?;
+        let len = block_on(poll_fn(|context| self.poll_write_from(context, data)))?;
         self.flush()?;
         Ok(len)
     }
 
     fn flush(&mut self) -> io::Result<()> {
-        block_on(|context| self.poll_written(context))
+        block_on(poll_fn(|context| self.poll_written(context)))
     }
 }
 

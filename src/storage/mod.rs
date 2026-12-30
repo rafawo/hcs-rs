@@ -309,6 +309,7 @@ impl Sandbox {
             Ok(path) => Ok(MountedSandbox {
                 disk: Some(disk),
                 path,
+                layers: layers.clone(),
             }),
             Err(error) => {
                 let _ = disk.detach();
@@ -357,6 +358,7 @@ impl Sandbox {
 pub struct MountedSandbox {
     disk: Option<VirtualDisk>,
     path: PathBuf,
+    layers: LayerData,
 }
 
 impl MountedSandbox {
@@ -364,6 +366,11 @@ impl MountedSandbox {
     /// container's merged file system.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// The layers under the sandbox, as given to [`Sandbox::mount`].
+    pub fn layers(&self) -> &LayerData {
+        &self.layers
     }
 
     /// Detaches the storage filter and the VHD.

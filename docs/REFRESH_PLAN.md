@@ -14,6 +14,7 @@ Done so far:
 - The `storage` feature adds the container storage workflows: base image and utility VM image setup, container sandboxes, image removal and VM group access.
 - The `layers` feature imports and exports layers as tar archives natively, tested on CI with Nano Server from MCR and layers on top of it. `LayerStore` shares unpacked layers between images.
 - HCS calls and exits can be awaited with any async runtime, and process pipes do blocking and async I/O.
+- The `containers` feature runs commands in process-isolated containers, tested on CI with Nano Server.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal
