@@ -28,8 +28,8 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeInfo, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE, PIPE_UNLIMITED_INSTANCES,
-    PIPE_WAIT, WaitNamedPipeW,
+    PIPE_READMODE_MESSAGE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_TYPE_MESSAGE,
+    PIPE_UNLIMITED_INSTANCES, PIPE_WAIT, SetNamedPipeHandleState, WaitNamedPipeW,
 };
 use winutils_rs::security::SecurityDescriptor;
 
@@ -186,13 +186,12 @@ impl NamedPipeListener {
                     } else {
                         0
                     },
-                PIPE_READMODE_BYTE
-                    | PIPE_WAIT
+                PIPE_WAIT
                     | PIPE_REJECT_REMOTE_CLIENTS
                     | if self.message_mode {
-                        PIPE_TYPE_MESSAGE
+                        PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE
                     } else {
-                        PIPE_TYPE_BYTE
+                        PIPE_TYPE_BYTE | PIPE_READMODE_BYTE
                     },
                 PIPE_UNLIMITED_INSTANCES,
                 BUFFER_SIZE,
@@ -362,5 +361,23 @@ fn open(path: &[u16], timeout: Duration) -> io::Result<(OwnedHandle, bool)> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    Ok((handle, flags & PIPE_TYPE_MESSAGE != 0))
+    let message_mode = flags & PIPE_TYPE_MESSAGE != 0;
+    if message_mode {
+        // Clients start out reading bytes, across messages. That would lose
+        // the empty message that ends the data when it is right behind some.
+        // SAFETY: the handle is open and the mode is readable; the rest is
+        // optional.
+        let ok = unsafe {
+            SetNamedPipeHandleState(
+                handle.as_raw_handle(),
+                &PIPE_READMODE_MESSAGE,
+                ptr::null(),
+                ptr::null(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    Ok((handle, message_mode))
 }

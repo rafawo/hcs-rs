@@ -126,6 +126,43 @@ fn message_pipe_ends_one_direction() {
     );
 }
 
+/// The end isn't lost when it is already there, right behind the data.
+#[test]
+fn message_pipe_ends_right_after_the_data() {
+    let path = pipe_path("queued");
+    let mut listener = NamedPipeOptions::new()
+        .message_mode(true)
+        .listen(&path)
+        .unwrap();
+    let mut client = NamedPipeStream::connect(&path, TIMEOUT).unwrap();
+    let mut server = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
+    // Everything is written before the other end reads.
+    client.write_all(b"one").unwrap();
+    client.write_all(b"two").unwrap();
+    client.close_write().unwrap();
+    let mut data = String::new();
+    server.read_to_string(&mut data).unwrap();
+    assert_eq!(data, "onetwo");
+    server.write_all(b"three").unwrap();
+    server.close_write().unwrap();
+    let mut data = String::new();
+    client.read_to_string(&mut data).unwrap();
+    assert_eq!(data, "three");
+
+    // A message that is longer than one read.
+    let long = large()[..200_000].to_vec();
+    let sent = long.clone();
+    let client = std::thread::spawn(move || {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.write_all(&sent)
+    });
+    let mut server = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
+    let mut data = Vec::new();
+    server.read_to_end(&mut data).unwrap();
+    assert!(data == long);
+    client.join().unwrap().unwrap();
+}
+
 #[test]
 fn pipe_errors() {
     let path = pipe_path("errors");
