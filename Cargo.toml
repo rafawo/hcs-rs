@@ -48,6 +48,10 @@ winapi = { version = "0.3", features = ["combaseapi", "winbase"] }
 # windows-sys.
 winutils_legacy = { package = "winutils-rs", version = "0.2.1" }
 
+[target.'cfg(windows)'.dev-dependencies]
+# Creates and attaches the VHDs the storage tests format.
+virtdisk-rs = "3"
+
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
 

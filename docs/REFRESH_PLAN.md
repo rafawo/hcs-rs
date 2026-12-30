@@ -8,7 +8,7 @@ Done so far:
 - Portable schema (day 2, first half): the schema uses `winutils_rs::guid::Guid` and builds and tests on Linux.
 - The `19h1` feature is gone. Schema 2.2 types are always built, and their required fields became `Option`.
 - Errors are `winerror_rs::Error`.
-- `computecore` uses owned handle types, loads computecore.dll at run time, and wraps every computecore function, including the six that were missing (all but `HcsSetupBaseOSVolume`, which is in computestorage.dll).
+- `computecore` uses owned handle types, loads computecore.dll at run time, and wraps every computecore function, including the six that were missing. `computestorage` does the same, and adds `HcsSetupBaseOSVolume`, the seventh.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal

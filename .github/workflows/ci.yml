@@ -7,13 +7,15 @@ on:
 
 env:
   CARGO_TERM_COLOR: always
-  # Until winerror-rs 0.1 and winutils-rs 0.3 are on crates.io, build against
-  # their refresh branches.
+  # Until winerror-rs 0.1, winutils-rs 0.3 and virtdisk-rs 3.0 are on
+  # crates.io, build against their refresh branches.
   PATCH: >-
     --config patch.crates-io.winerror-rs.git="https://github.com/rafawo/winerror-rs"
     --config patch.crates-io.winerror-rs.branch="refresh"
     --config patch.crates-io.winutils-rs.git="https://github.com/rafawo/winutils-rs"
     --config patch.crates-io.winutils-rs.branch="refresh"
+    --config patch.crates-io.virtdisk-rs.git="https://github.com/rafawo/virtdisk-rs"
+    --config patch.crates-io.virtdisk-rs.branch="refresh"
 
 jobs:
   linux:

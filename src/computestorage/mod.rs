@@ -1,195 +1,232 @@
-// Copyright (c) 2019-2020 Rafael Alcaraz Mercado. All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
-// Temporary: this module still uses the hand-written bindings and is
-// rewritten on windows-sys, with documented unsafe blocks, before 0.10.0 is
-// released.
-#![allow(
-    unsafe_op_in_unsafe_fn,
-    non_snake_case,
-    dead_code,
-    clippy::all,
-    clippy::undocumented_unsafe_blocks
-)]
 
-//! Rust abstractions of the computestorage APIs.
-//! These are Rust idiomatic equivalents of the C bindings.
+//! Container layers: the
+//! [computestorage API](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview#layer-storage-apis).
+//!
+//! A container's file system is a stack of layers: read-only image layers,
+//! and one writable layer on top. These functions import and export layers,
+//! set up base OS layers, and attach a layer's storage filter so its files
+//! can be read. The `layer_data` documents are `LayerData` from the HCS
+//! schema: with the `schema` feature, build them with
+//! [`crate::schema::layer_management::LayerData`] and `serde_json`.
+//!
+//! Most of these calls need administrator rights. computestorage.dll is
+//! loaded on first use, as computecore.dll is.
 
-pub(crate) mod bindings;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::path::{Path, PathBuf};
 
-use crate::HcsResult;
-use crate::compute::errorcodes::hresult_to_result_code;
-use crate::computestorage::bindings::*;
-use widestring::WideCString;
-use winutils_legacy::utilities::CoTaskMemWString;
-use winutils_legacy::windefs::*;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::core::{HRESULT, PCWSTR, PWSTR};
+use winerror_rs::Result;
 
-/// Imports a container layer.
-pub fn import_layer(path: &str, source_folder_path: &str, layer_data: &str) -> HcsResult<()> {
-    unsafe {
-        match HcsImportLayer(
-            WideCString::from_str(path).unwrap().as_ptr(),
-            WideCString::from_str(source_folder_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+use crate::dll::{Dll, dll_functions};
+use crate::ffi::{LocalString, WideArg, check};
+
+static COMPUTESTORAGE: Dll = Dll::new(
+    "computestorage.dll",
+    "the Windows Containers or Hyper-V feature (Windows 10 1809 / Server 2019 or later)",
+);
+
+dll_functions! {
+    COMPUTESTORAGE from windows_sys::Win32::System::HostComputeSystem;
+
+    fn HcsAttachLayerStorageFilter(layerpath: PCWSTR, layerdata: PCWSTR) -> HRESULT;
+    fn HcsDestroyLayer(layerpath: PCWSTR) -> HRESULT;
+    fn HcsDetachLayerStorageFilter(layerpath: PCWSTR) -> HRESULT;
+    fn HcsExportLayer(layerpath: PCWSTR, exportfolderpath: PCWSTR, layerdata: PCWSTR, options: PCWSTR) -> HRESULT;
+    fn HcsExportLegacyWritableLayer(writablelayermountpath: PCWSTR, writablelayerfolderpath: PCWSTR, exportfolderpath: PCWSTR, layerdata: PCWSTR) -> HRESULT;
+    fn HcsFormatWritableLayerVhd(vhdhandle: HANDLE) -> HRESULT;
+    fn HcsGetLayerVhdMountPath(vhdhandle: HANDLE, mountpath: *mut PWSTR) -> HRESULT;
+    fn HcsImportLayer(layerpath: PCWSTR, sourcefolderpath: PCWSTR, layerdata: PCWSTR) -> HRESULT;
+    fn HcsInitializeLegacyWritableLayer(writablelayermountpath: PCWSTR, writablelayerfolderpath: PCWSTR, layerdata: PCWSTR, options: PCWSTR) -> HRESULT;
+    fn HcsInitializeWritableLayer(writablelayerpath: PCWSTR, layerdata: PCWSTR, options: PCWSTR) -> HRESULT;
+    fn HcsSetupBaseOSLayer(layerpath: PCWSTR, vhdhandle: HANDLE, options: PCWSTR) -> HRESULT;
+    fn HcsSetupBaseOSVolume(layerpath: PCWSTR, volumepath: PCWSTR, options: PCWSTR) -> HRESULT;
 }
 
-/// Exports a container layer.
+/// Imports the layer in `source_folder`, as written by [`export_layer`], into
+/// `layer_path`. `layer_data` describes its parent layers.
+pub fn import_layer(layer_path: &Path, source_folder: &Path, layer_data: &str) -> Result<()> {
+    let (layer_path, source_folder, layer_data) = (
+        WideArg::path(layer_path),
+        WideArg::path(source_folder),
+        WideArg::new(layer_data),
+    );
+    // SAFETY: the strings are NUL-terminated and live across the call.
+    check(unsafe {
+        HcsImportLayer(
+            layer_path.as_ptr(),
+            source_folder.as_ptr(),
+            layer_data.as_ptr(),
+        )
+    }?)
+}
+
+/// Exports the layer at `layer_path` into `export_folder`. `layer_data`
+/// describes its parent layers, and `options` is an `ExportLayerOptions`
+/// document, if any.
 pub fn export_layer(
-    path: &str,
-    export_folder_path: &str,
+    layer_path: &Path,
+    export_folder: &Path,
     layer_data: &str,
-    options: &str,
-) -> HcsResult<()> {
-    unsafe {
-        match HcsExportLayer(
-            WideCString::from_str(path).unwrap().as_ptr(),
-            WideCString::from_str(export_folder_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-            WideCString::from_str(options).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+    options: Option<&str>,
+) -> Result<()> {
+    let (layer_path, export_folder) = (WideArg::path(layer_path), WideArg::path(export_folder));
+    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    // SAFETY: the strings are NUL-terminated (or null for no options) and
+    // live across the call.
+    check(unsafe {
+        HcsExportLayer(
+            layer_path.as_ptr(),
+            export_folder.as_ptr(),
+            layer_data.as_ptr(),
+            options.as_ptr(),
+        )
+    }?)
 }
 
-/// Exports a legacy container writable layer.
+/// Exports a writable layer in the legacy format, with its registry hives
+/// in `folder`, from the volume mounted at `mount_path`, into
+/// `export_folder`.
 pub fn export_legacy_writable_layer(
-    mount_path: &str,
-    folder_path: &str,
-    export_folder_path: &str,
+    mount_path: &Path,
+    folder: &Path,
+    export_folder: &Path,
     layer_data: &str,
-) -> HcsResult<()> {
-    unsafe {
-        match HcsExportLegacyWritableLayer(
-            WideCString::from_str(mount_path).unwrap().as_ptr(),
-            WideCString::from_str(folder_path).unwrap().as_ptr(),
-            WideCString::from_str(export_folder_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+) -> Result<()> {
+    let (mount_path, folder) = (WideArg::path(mount_path), WideArg::path(folder));
+    let (export_folder, layer_data) = (WideArg::path(export_folder), WideArg::new(layer_data));
+    // SAFETY: the strings are NUL-terminated and live across the call.
+    check(unsafe {
+        HcsExportLegacyWritableLayer(
+            mount_path.as_ptr(),
+            folder.as_ptr(),
+            export_folder.as_ptr(),
+            layer_data.as_ptr(),
+        )
+    }?)
 }
 
-/// Deletes a container layer.
-///
-/// # Note
-/// This is a very powerful API call, since it will take high level privilages
-/// to delete a directory. Misuse of this API could lead to potential deletion
-/// of important files, not revertible.
-pub fn destroy_layer(layer_path: &str) -> HcsResult<()> {
-    unsafe {
-        match HcsDestroyLayer(WideCString::from_str(layer_path).unwrap().as_ptr()) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// Deletes the layer at `layer_path` and everything in it, taking the
+/// privileges needed to remove files that are normally protected. Check the
+/// path: what it deletes can't be recovered.
+pub fn destroy_layer(layer_path: &Path) -> Result<()> {
+    let layer_path = WideArg::path(layer_path);
+    // SAFETY: the string is NUL-terminated and lives across the call.
+    check(unsafe { HcsDestroyLayer(layer_path.as_ptr()) }?)
 }
 
-/// Sets up a layer that contains a base OS for a container.
-pub fn setup_base_os_layer(layer_path: &str, vhd_handle: Handle, options: &str) -> HcsResult<()> {
-    unsafe {
-        match HcsSetupBaseOSLayer(
-            WideCString::from_str(layer_path).unwrap().as_ptr(),
-            vhd_handle,
-            WideCString::from_str(options).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// Sets up the base OS layer at `layer_path` for use by a utility VM, on the
+/// VHD `vhd`, which must be attached. `options` is an `OsLayerOptions`
+/// document, if any.
+pub fn setup_base_os_layer(
+    layer_path: &Path,
+    vhd: BorrowedHandle<'_>,
+    options: Option<&str>,
+) -> Result<()> {
+    let (layer_path, options) = (WideArg::path(layer_path), WideArg::optional(options));
+    // SAFETY: the strings are NUL-terminated (or null) and the handle is
+    // open for the call.
+    check(unsafe {
+        HcsSetupBaseOSLayer(layer_path.as_ptr(), vhd.as_raw_handle(), options.as_ptr())
+    }?)
 }
 
-/// Initializes a writable layer for a container.
+/// Sets up the base OS layer at `layer_path` on the mounted volume
+/// `volume_path`, as [`setup_base_os_layer`] does for a VHD. Added in
+/// Windows Server 2022.
+pub fn setup_base_os_volume(
+    layer_path: &Path,
+    volume_path: &Path,
+    options: Option<&str>,
+) -> Result<()> {
+    let (layer_path, volume_path) = (WideArg::path(layer_path), WideArg::path(volume_path));
+    let options = WideArg::optional(options);
+    // SAFETY: the strings are NUL-terminated (or null) and live across the
+    // call.
+    check(unsafe {
+        HcsSetupBaseOSVolume(layer_path.as_ptr(), volume_path.as_ptr(), options.as_ptr())
+    }?)
+}
+
+/// Initializes the writable layer at `writable_layer_path` on top of the
+/// layers in `layer_data`. `options` is an `OsLayerOptions` document, if
+/// any.
 pub fn initialize_writable_layer(
-    layer_path: &str,
+    writable_layer_path: &Path,
     layer_data: &str,
-    options: &str,
-) -> HcsResult<()> {
-    unsafe {
-        match HcsInitializeWritableLayer(
-            WideCString::from_str(layer_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-            WideCString::from_str(options).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+    options: Option<&str>,
+) -> Result<()> {
+    let writable_layer_path = WideArg::path(writable_layer_path);
+    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    // SAFETY: the strings are NUL-terminated (or null) and live across the
+    // call.
+    check(unsafe {
+        HcsInitializeWritableLayer(
+            writable_layer_path.as_ptr(),
+            layer_data.as_ptr(),
+            options.as_ptr(),
+        )
+    }?)
 }
 
-/// Initializes a writable layer for a container using the legacy hive folder format.
+/// Initializes a writable layer in the legacy format: the volume mounted at
+/// `mount_path`, with its registry hives in `folder`.
 pub fn initialize_legacy_writable_layer(
-    mount_path: &str,
-    folder_path: &str,
+    mount_path: &Path,
+    folder: &Path,
     layer_data: &str,
-    options: &str,
-) -> HcsResult<()> {
-    unsafe {
-        match HcsInitializeLegacyWritableLayer(
-            WideCString::from_str(mount_path).unwrap().as_ptr(),
-            WideCString::from_str(folder_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-            WideCString::from_str(options).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+    options: Option<&str>,
+) -> Result<()> {
+    let (mount_path, folder) = (WideArg::path(mount_path), WideArg::path(folder));
+    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    // SAFETY: the strings are NUL-terminated (or null) and live across the
+    // call.
+    check(unsafe {
+        HcsInitializeLegacyWritableLayer(
+            mount_path.as_ptr(),
+            folder.as_ptr(),
+            layer_data.as_ptr(),
+            options.as_ptr(),
+        )
+    }?)
 }
 
-/// Sets up the layer storage filter on a writable container layer.
-pub fn attach_layer_storage_filter(layer_path: &str, layer_data: &str) -> HcsResult<()> {
-    unsafe {
-        match HcsAttachLayerStorageFilter(
-            WideCString::from_str(layer_path).unwrap().as_ptr(),
-            WideCString::from_str(layer_data).unwrap().as_ptr(),
-        ) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// Attaches the storage filter to the layer at `layer_path`, so its files,
+/// merged with the parent layers in `layer_data`, can be read.
+pub fn attach_layer_storage_filter(layer_path: &Path, layer_data: &str) -> Result<()> {
+    let (layer_path, layer_data) = (WideArg::path(layer_path), WideArg::new(layer_data));
+    // SAFETY: the strings are NUL-terminated and live across the call.
+    check(unsafe { HcsAttachLayerStorageFilter(layer_path.as_ptr(), layer_data.as_ptr()) }?)
 }
 
-/// Detaches the layer storage filter from a writable container layer.
-pub fn detach_layer_storage_filter(layer_path: &str) -> HcsResult<()> {
-    unsafe {
-        match HcsDetachLayerStorageFilter(WideCString::from_str(layer_path).unwrap().as_ptr()) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// Undoes [`attach_layer_storage_filter`].
+pub fn detach_layer_storage_filter(layer_path: &Path) -> Result<()> {
+    let layer_path = WideArg::path(layer_path);
+    // SAFETY: the string is NUL-terminated and lives across the call.
+    check(unsafe { HcsDetachLayerStorageFilter(layer_path.as_ptr()) }?)
 }
 
-/// Formats a virtual disk for the use as a writable container layer.
-pub fn format_writable_layer_vhd(vhd_handle: Handle) -> HcsResult<()> {
-    unsafe {
-        match HcsFormatWritableLayerVhd(vhd_handle) {
-            0 => Ok(()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// Formats the attached VHD `vhd` as a writable layer: one NTFS volume, set
+/// up the way containers expect.
+pub fn format_writable_layer_vhd(vhd: BorrowedHandle<'_>) -> Result<()> {
+    // SAFETY: the handle is open for the call.
+    check(unsafe { HcsFormatWritableLayerVhd(vhd.as_raw_handle()) }?)
 }
 
-/// Returns the volume path for a virtual disk of a writable container layer.
-pub fn get_layer_vhd_mount_path(vhd_handle: Handle) -> HcsResult<String> {
-    unsafe {
-        let mut mount_path = CoTaskMemWString::new();
-
-        match HcsGetLayerVhdMountPath(vhd_handle, mount_path.ptr_mut()) {
-            0 => Ok(mount_path.to_string()),
-            hresult => Err(hresult_to_result_code(&hresult)),
-        }
-    }
+/// The volume path, such as `\\?\Volume{...}\`, of the layer on the
+/// attached VHD `vhd`.
+pub fn layer_vhd_mount_path(vhd: BorrowedHandle<'_>) -> Result<PathBuf> {
+    let mut path = LocalString::new();
+    // SAFETY: the handle is open and `path` receives a string HCS allocates,
+    // which the caller frees with LocalFree, as the reference says.
+    check(unsafe { HcsGetLayerVhdMountPath(vhd.as_raw_handle(), &mut path.0) }?)?;
+    Ok(PathBuf::from(path.take_os()))
 }
