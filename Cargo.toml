@@ -28,8 +28,8 @@ storage = ["schema", "dep:virtdisk-rs"]
 # Native import and export of Windows image layers as tar archives.
 # Windows only; adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
-# Process-isolated Windows containers and the commands run in them. Windows
-# only.
+# Windows containers, process isolated or in utility VMs, and the commands run
+# in them. Windows only.
 containers = ["storage"]
 # Named pipes and Hyper-V sockets. Windows only; adds no dependency.
 sockets = ["windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Pipes"]

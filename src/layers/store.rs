@@ -393,6 +393,13 @@ impl StoredLayer {
         self.chain[0].has_utility_vm
     }
 
+    /// The folder of the utility VM image for containers on this layer: its
+    /// own or the nearest one below. `None` if the image has none.
+    pub fn utility_vm(&self) -> Option<PathBuf> {
+        let layer = self.chain.iter().find(|layer| layer.has_utility_vm)?;
+        Some(self.path_of(layer).join(storage::UTILITY_VM_FOLDER))
+    }
+
     /// The layer's folder. Don't rename it: HCS identifies the layer by it.
     pub fn path(&self) -> PathBuf {
         self.path_of(&self.chain[0])
