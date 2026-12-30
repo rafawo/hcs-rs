@@ -12,6 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::LocalFree;
+use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::core::{HRESULT, PCWSTR, PWSTR};
 use winerror_rs::{Error, HResult, Result};
 use winutils_rs::wide;
@@ -41,37 +42,56 @@ impl WideArg {
     }
 }
 
-/// A string HCS allocated with `LocalAlloc`, freed on drop.
-pub(crate) struct LocalString(pub(crate) PWSTR);
+/// Defines an output string type that frees what the API allocated on drop.
+macro_rules! out_string {
+    ($(#[$doc:meta])* $name:ident, $free:expr) => {
+        $(#[$doc])*
+        pub(crate) struct $name(pub(crate) PWSTR);
 
-impl LocalString {
-    pub(crate) fn new() -> Self {
-        Self(core::ptr::null_mut())
-    }
+        impl $name {
+            pub(crate) fn new() -> Self {
+                Self(core::ptr::null_mut())
+            }
 
-    /// Takes the text as an `OsString`, keeping any unpaired surrogates.
-    pub(crate) fn take_os(&self) -> std::ffi::OsString {
-        // SAFETY: as in `take`.
-        wide::os_from_wide(unsafe { wide::wide_slice(self.0) })
-    }
+            /// Takes the text as an `OsString`, keeping any unpaired
+            /// surrogates.
+            #[allow(dead_code)]
+            pub(crate) fn take_os(&self) -> std::ffi::OsString {
+                // SAFETY: the API returned null or a NUL-terminated string
+                // that lives until it is freed in `drop`.
+                wide::os_from_wide(unsafe { wide::wide_slice(self.0) })
+            }
 
-    /// Takes the text, or an empty string if HCS returned none.
-    pub(crate) fn take(&self) -> String {
-        // SAFETY: HCS returns null or a NUL-terminated string that lives
-        // until it is freed in `drop`.
-        unsafe { wide::from_wide_ptr_lossy(self.0) }
-    }
-}
-
-impl Drop for LocalString {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: HCS allocated the string with LocalAlloc and handed
-            // ownership to the caller; it is freed once.
-            unsafe { LocalFree(self.0.cast()) };
+            /// Takes the text, or an empty string if the API returned none.
+            pub(crate) fn take(&self) -> String {
+                // SAFETY: as in `take_os`.
+                unsafe { wide::from_wide_ptr_lossy(self.0) }
+            }
         }
-    }
+
+        impl Drop for $name {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    // SAFETY: the API allocated the string with the matching
+                    // allocator and handed ownership to the caller; it is
+                    // freed once.
+                    unsafe { $free(self.0.cast()) };
+                }
+            }
+        }
+    };
 }
+
+out_string!(
+    /// A string HCS allocated with `LocalAlloc`, freed on drop.
+    LocalString,
+    LocalFree
+);
+out_string!(
+    /// A string HCN allocated with `CoTaskMemAlloc`, freed on drop.
+    CoTaskString,
+    CoTaskMemFree
+);
 
 /// Turns an HRESULT and the result document that came with it into a
 /// `Result`. On failure the document, if any, becomes the error's detail.

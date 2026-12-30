@@ -9,6 +9,7 @@ Done so far:
 - The `19h1` feature is gone. Schema 2.2 types are always built, and their required fields became `Option`.
 - Errors are `winerror_rs::Error`.
 - `computecore` uses owned handle types, loads computecore.dll at run time, and wraps every computecore function, including the six that were missing. `computestorage` does the same, and adds `HcsSetupBaseOSVolume`, the seventh.
+- `computenetwork` uses owned handle types and run-time loading too, and wraps every computenetwork.dll function, including guest network services, port reservations, endpoint addresses and stats.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal
