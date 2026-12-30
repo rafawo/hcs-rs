@@ -23,6 +23,7 @@ All of them are served by the Host Compute Service (vmcompute.exe). The C declar
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `schema` | yes | The HCS schema types, version 2.0 to 2.2. Builds on every target. |
+| `storage` | no | Container storage workflows: base image and utility VM image setup, container sandboxes, VM group access. Windows only; adds virtdisk-rs. |
 
 ## Example
 
@@ -76,7 +77,7 @@ Breaking changes:
 - Callbacks are closures. `Operation::with_completion` runs once when the call completes; `ComputeSystem::set_callback` and `Process::set_callback` receive an `Event` with its `EventKind` and JSON data. A panic in a callback is caught.
 - `hypervdevicevirtualization` is rewritten, and the `utilities` feature is gone. A `DeviceHost` is initialized for a `ComputeSystem` and tears itself down on drop. Devices implement the `PciDevice` trait, whose methods take `&self` and Rust types (`PciBar`, `PciDetails`, `&[u8]`, `&[String]`), and are added with `host.create_pci_device`. A device reaches its VM through the `DeviceInstance` it gets in `initialize`: guest memory is read and written as bytes (the 0.9 `read_guest_memory<T>`, which could fill any type with arbitrary bytes, is gone), guest memory apertures unmap on drop, and calls after the host is torn down fail with `E_HANDLE` instead of using a stale handle. `HdvRegisterDoorbellPage` and `HdvUnregisterDoorbellPage`, which Windows doesn't export, are replaced by `register_doorbell` and `unregister_doorbell` with a `DoorbellMatch`. `HdvHost`, `HdvPciDeviceBase`, `HdvPciDeviceBaseWrapper` and the `defs` module are gone.
 - `computenetwork` is rewritten around owned types: `Network`, `Endpoint`, `Namespace`, `LoadBalancer` and `GuestNetworkService` close on drop and have `create`, `open`, `enumerate`, `modify`, `properties` and `delete`. An endpoint is created with `network.create_endpoint`. IDs are `Guid`, a `None` query means the default `HostComputeQuery`, and the HCN error record is the error's detail. Notification callbacks are closures that unregister when their `NotificationCallback` is dropped. The free functions, `computenetwork::defs` and the `*Handle` aliases are gone.
-- `computestorage` takes `&Path` for every path and `BorrowedHandle` for VHD handles, takes optional options documents as `Option<&str>`, and returns `layer_vhd_mount_path` (was `get_layer_vhd_mount_path`) as a `PathBuf`.
+- `computestorage` takes `&Path` for every path and `BorrowedHandle` for VHD handles, takes optional options documents as `Option<&str>`, and returns `layer_vhd_mount_path` (was `get_layer_vhd_mount_path`) as a `PathBuf`. `setup_base_os_layer` takes the VHD as `Option<BorrowedHandle>`: `None` for a container layer, the attached VHD for a utility VM layer.
 
 Other changes:
 
@@ -89,6 +90,7 @@ Other changes:
 - computenetwork.dll and computestorage.dll are loaded at run time too, and `computestorage::setup_base_os_volume` is new.
 - vmdevicehost.dll is loaded at run time, and `hypervdevicevirtualization` wraps every function in it: new are `DeviceHost::initialize_with` (`HdvInitializeDeviceHostEx`), section-backed MMIO ranges, and the out-of-process host functions `DeviceHost::initialize_for_proxy` and `proxy_device_host`. A panic in a device callback is caught and returned to HDV as `E_FAIL`.
 - The winapi, widestring and winutils-rs 0.2 dependencies are gone.
+- New `storage` feature (Windows): `prepare_container_base_image` and `prepare_utility_vm_image` set up an imported base layer's VHDs, `Sandbox` creates a container's writable layer and mounts it over its parent layers until the `MountedSandbox` is dropped, `remove_image` deletes a layer, and `grant_vm_group_access` / `revoke_vm_group_access` edit a file's or folder's ACL for the Virtual Machines group on every supported Windows. It uses virtdisk-rs.
 - New in `computecore`: `ComputeSystem::wait_for_exit`, `Process::wait_for_exit`, `crash`, `grant_vm_group_access`, `revoke_vm_group_access`, `processor_compatibility_from_saved_state`, the `*_in_namespace` calls, `Operation::add_resource` and `Operation::with_notifications`.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 
