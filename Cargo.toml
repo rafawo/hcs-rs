@@ -25,7 +25,7 @@ schema = ["dep:serde", "dep:serde_json", "dep:chrono", "dep:base64", "dep:hex", 
 # Container storage workflows: base image and utility VM image setup,
 # container sandboxes, VM group access. Windows only; uses virtdisk-rs.
 storage = ["schema", "dep:virtdisk-rs"]
-# Native import of Windows image layers from their tar or tar.gz archives.
+# Native import and export of Windows image layers as tar archives.
 # Windows only; adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
 
@@ -48,6 +48,7 @@ windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_HostComputeNetwork",
@@ -65,6 +66,8 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 # Creates and attaches the VHDs the storage tests format.
 virtdisk-rs = "3"
+# Compares layer IDs with vmcompute.dll's.
+windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

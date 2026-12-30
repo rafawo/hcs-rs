@@ -6,7 +6,7 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Native layer import. The synthetic archives run everywhere the runner
+//! Native layer import and export. The synthetic archives run everywhere the runner
 //! has administrator rights; the Nano Server test downloads the real base
 //! layer from the Microsoft Container Registry.
 
@@ -229,8 +229,289 @@ fn gzipped_archives_are_detected() {
     );
 }
 
-/// Downloads Nano Server's base layer (about 120 MB), imports it and sets
-/// up its container base image.
+/// The entries of an exported archive: name, kind, link target and data.
+fn entries(archive: &[u8]) -> Vec<(String, EntryType, String, Vec<u8>)> {
+    let mut tar = tar::Archive::new(archive);
+    tar.entries()
+        .unwrap()
+        .map(|entry| {
+            let mut entry = entry.unwrap();
+            let name = String::from_utf8(entry.path_bytes().into_owned()).unwrap();
+            let link = entry
+                .link_name_bytes()
+                .map(|link| String::from_utf8(link.into_owned()).unwrap())
+                .unwrap_or_default();
+            let kind = entry.header().entry_type();
+            let mut data = Vec::new();
+            std::io::Read::read_to_end(&mut entry, &mut data).unwrap();
+            (name, kind, link, data)
+        })
+        .collect()
+}
+
+#[test]
+fn exported_base_layer_imports_again() {
+    let build = |b: &mut tar::Builder<Vec<u8>>| {
+        entry(b, EntryType::Directory, "Files/", None, b"");
+        entry(b, EntryType::Directory, "Files/dir/", None, b"");
+        pax(
+            b,
+            &[
+                ("MSWINDOWS.fileattr", "33"), // READONLY | ARCHIVE
+                ("LIBARCHIVE.creationtime", "1600000000.5"),
+                ("MSWINDOWS.xattr.HCSRSTEST", "dmFsdWU="),
+            ],
+        );
+        entry(b, EntryType::Regular, "Files/dir/a.txt", None, b"hello");
+        entry(b, EntryType::Regular, "Files/dir/a.txt:s", None, b"stream");
+        entry(
+            b,
+            EntryType::Link,
+            "Files/dir/b.txt",
+            Some("Files/dir/a.txt"),
+            b"",
+        );
+        entry(b, EntryType::Regular, "Files/dir/empty", None, b"");
+        entry(b, EntryType::Symlink, "Files/link", Some("dir/a.txt"), b"");
+    };
+    let (layer, result) = import("export", build);
+    result.unwrap();
+
+    let mut first = Vec::new();
+    let exported = layers::export_layer::<&Path>(&layer, &[], &mut first).unwrap();
+    println!("{exported:?}");
+    assert_eq!(exported.files, 6);
+    assert_eq!(exported.bytes, 11);
+    assert_eq!(exported.deleted, 0);
+    let found = entries(&first);
+    for (name, kind, link, data) in &found {
+        println!("{kind:?} {name} {link} {}", data.len());
+    }
+    let find = |name: &str| found.iter().find(|entry| entry.0 == name).unwrap();
+    assert_eq!(find("Files/dir/a.txt").3, b"hello");
+    assert_eq!(find("Files/dir/a.txt:s").3, b"stream");
+    assert_eq!(find("Files/dir/b.txt").1, EntryType::Link);
+    assert_eq!(find("Files/dir/b.txt").2, "Files/dir/a.txt");
+    assert_eq!(find("Files/link").1, EntryType::Symlink);
+    assert_eq!(find("Files/link").2, "dir/a.txt");
+    // Read back from the file, so the extended attribute was really set.
+    let text = String::from_utf8_lossy(&first);
+    assert!(text.contains("MSWINDOWS.xattr.HCSRSTEST=dmFsdWU="));
+    assert!(text.contains("MSWINDOWS.fileattr=33"));
+    assert!(text.contains("LIBARCHIVE.creationtime=1600000000.5"));
+
+    // A second trip changes nothing, times and security included.
+    let again = temp_dir("export-again").join("layer");
+    BaseLayerImport::new()
+        .prepare_images(false)
+        .import(&again, first.as_slice())
+        .unwrap();
+    let mut second = Vec::new();
+    layers::export_layer::<&Path>(&again, &[], &mut second).unwrap();
+    assert_eq!(entries(&second), found);
+}
+
+#[test]
+fn refuses_what_a_layer_on_a_parent_cannot_have() {
+    type Build = fn(&mut tar::Builder<Vec<u8>>);
+    let cases: [(&str, Build); 4] = [
+        ("no layer has the hard link target", |b| {
+            entry(b, EntryType::Link, "Files/a", Some("Files/missing"), b"");
+        }),
+        ("deletion marker", |b| {
+            entry(b, EntryType::Regular, "Files/.wh..wh..opq", None, b"");
+        }),
+        ("can't be deleted", |b| {
+            entry(b, EntryType::Regular, "Hives/.wh.System_Delta", None, b"");
+        }),
+        ("invalid hard link", |b| {
+            entry(b, EntryType::Link, "Files/a", Some("Hives/b"), b"");
+        }),
+    ];
+    let dir = temp_dir("refused");
+    let parent = dir.join("parent");
+    std::fs::create_dir_all(parent.join("Files")).unwrap();
+    for (index, (expected, build)) in cases.into_iter().enumerate() {
+        let mut builder = tar::Builder::new(Vec::new());
+        entry(&mut builder, EntryType::Directory, "Files/", None, b"");
+        build(&mut builder);
+        let archive = builder.into_inner().unwrap();
+        let layer = dir.join(format!("layer{index}"));
+        let error = layers::import_layer(&layer, archive.as_slice(), &[&parent]).unwrap_err();
+        println!("{error:#}");
+        assert!(error.detail().unwrap().contains(expected), "{error:#}");
+    }
+    // Nothing is left of the staging folders.
+    let left: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.contains(".import-"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+}
+
+/// The IDs must be the ones HCS itself makes from the same names.
+#[test]
+fn layer_ids_match_hcs() {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::core::GUID;
+
+    let dll: Vec<u16> = "vmcompute.dll\0".encode_utf16().collect();
+    // SAFETY: `dll` is a NUL-terminated string.
+    let module = unsafe { LoadLibraryW(dll.as_ptr()) };
+    assert!(!module.is_null(), "vmcompute.dll did not load");
+    // SAFETY: the module is loaded, and the name is NUL-terminated.
+    let function = unsafe { GetProcAddress(module, c"NameToGuid".as_ptr().cast()) }.unwrap();
+    // SAFETY: this is the function's signature, as hcsshim declares it.
+    let name_to_guid: unsafe extern "system" fn(*const u16, *mut GUID) -> i32 =
+        unsafe { std::mem::transmute(function) };
+    for name in ["layer", "0123abcd", "caf\u{e9}"] {
+        let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+        let mut id = GUID::from_u128(0);
+        // SAFETY: `wide` is NUL-terminated and `id` is writable.
+        assert_eq!(unsafe { name_to_guid(wide.as_ptr(), &mut id) }, 0);
+        let expected = (u128::from(id.data1) << 96)
+            | (u128::from(id.data2) << 80)
+            | (u128::from(id.data3) << 64)
+            | u128::from(u64::from_be_bytes(id.data4));
+        let ours = layers::layer_id(&Path::new(r"C:\layers").join(name)).unwrap();
+        assert_eq!(ours.to_u128(), expected, "{name}");
+    }
+}
+
+/// Puts a layer on Nano Server, changes files in a container's sandbox on
+/// top of it, and turns the changes into another layer.
+fn layers_on_a_parent(dir: &Path, base: &Path) {
+    use hcs_rs::storage::Sandbox;
+
+    let system32 = base.join(r"Files\Windows\System32");
+    let mut programs: Vec<String> = std::fs::read_dir(&system32)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.to_lowercase().ends_with(".exe"))
+        .collect();
+    programs.sort();
+    let deleted = &programs[0];
+
+    let mut b = tar::Builder::new(Vec::new());
+    for folder in ["Files/", "Files/Windows/", "Files/Windows/System32/"] {
+        entry(&mut b, EntryType::Directory, folder, None, b"");
+    }
+    let whiteout = format!("Files/Windows/System32/.wh.{deleted}");
+    entry(&mut b, EntryType::Regular, &whiteout, None, b"");
+    entry(&mut b, EntryType::Regular, "Files/added.txt", None, b"one");
+    entry(&mut b, EntryType::Regular, "Files/gone.txt", None, b"two");
+    entry(
+        &mut b,
+        EntryType::Link,
+        "Files/added2.txt",
+        Some("Files/added.txt"),
+        b"",
+    );
+    entry(
+        &mut b,
+        EntryType::Link,
+        "Files/linked.dll",
+        Some("Files/Windows/System32/ntdll.dll"),
+        b"",
+    );
+    let has_utility_vm = base.join(r"UtilityVM\Files").is_dir();
+    if has_utility_vm {
+        entry(&mut b, EntryType::Directory, "UtilityVM/", None, b"");
+        entry(&mut b, EntryType::Directory, "UtilityVM/Files/", None, b"");
+        let name = "UtilityVM/Files/added.txt";
+        entry(&mut b, EntryType::Regular, name, None, b"vm");
+    }
+    let archive = b.into_inner().unwrap();
+
+    let child = dir.join("child");
+    let started = std::time::Instant::now();
+    let imported = layers::import_layer(&child, archive.as_slice(), &[base]).unwrap();
+    println!("child: {imported:?} in {:?}", started.elapsed());
+    assert_eq!(imported.has_utility_vm, has_utility_vm);
+    if has_utility_vm {
+        let files = child.join(r"UtilityVM\Files");
+        assert_eq!(std::fs::read(files.join("added.txt")).unwrap(), b"vm");
+        assert!(files.join(r"Windows\System32\ntdll.dll").is_file());
+        assert!(!base.join(r"UtilityVM\Files\added.txt").exists());
+    }
+
+    let ntdll = std::fs::read(system32.join("ntdll.dll")).unwrap();
+    let parents = [child.as_path(), base];
+    let layer_data = layers::layer_data(&parents).unwrap();
+    let sandbox = Sandbox::create(&dir.join("sandbox.vhdx"), base).unwrap();
+    let mounted = sandbox.mount(&layer_data).unwrap();
+    let root = mounted.path();
+    assert_eq!(std::fs::read(root.join("added.txt")).unwrap(), b"one");
+    assert_eq!(std::fs::read(root.join("added2.txt")).unwrap(), b"one");
+    assert!(std::fs::read(root.join("linked.dll")).unwrap() == ntdll);
+    assert!(std::fs::read(root.join(r"Windows\System32\ntdll.dll")).unwrap() == ntdll);
+    assert!(!root.join(r"Windows\System32").join(deleted).exists());
+    assert!(root.join(r"Windows\System32").join(&programs[1]).exists());
+
+    std::fs::remove_file(root.join("gone.txt")).unwrap();
+    std::fs::write(root.join("added.txt"), b"changed").unwrap();
+    std::fs::create_dir(root.join("new")).unwrap();
+    std::fs::write(root.join(r"new\file.txt"), b"three").unwrap();
+    std::fs::write(root.join(r"new\file.txt:s"), b"stream").unwrap();
+
+    mounted.unmount().unwrap();
+
+    let mut changes = Vec::new();
+    let exported = layers::export_sandbox(&sandbox, &parents, &mut changes).unwrap();
+    println!("sandbox: {exported:?}");
+    let found = entries(&changes);
+    for (name, kind, link, data) in found.iter().take(100) {
+        println!("{kind:?} {name} {link} {}", data.len());
+    }
+    // Only the changes, not the parents' files.
+    assert!(exported.files < 100, "{exported:?}");
+    assert!(!found.iter().any(|entry| entry.0.ends_with("ntdll.dll")));
+    let find = |name: &str| {
+        let entry = found.iter().find(|entry| entry.0 == name);
+        entry.unwrap_or_else(|| panic!("no {name}"))
+    };
+    assert_eq!(find("Files/added.txt").3, b"changed");
+    assert_eq!(find("Files/new/file.txt").3, b"three");
+    assert_eq!(find("Files/new/file.txt:s").3, b"stream");
+    assert_eq!(find("Files/new").1, EntryType::Directory);
+    find("Files/.wh.gone.txt");
+    assert!(exported.deleted >= 1);
+
+    let committed = dir.join("committed");
+    let imported = layers::import_layer(&committed, changes.as_slice(), &parents).unwrap();
+    println!("committed: {imported:?}");
+    let parents = [committed.as_path(), &child, base];
+    let layer_data = layers::layer_data(&parents).unwrap();
+    let sandbox = Sandbox::create(&dir.join("sandbox2.vhdx"), base).unwrap();
+    let mounted = sandbox.mount(&layer_data).unwrap();
+    let root = mounted.path();
+    assert_eq!(std::fs::read(root.join("added.txt")).unwrap(), b"changed");
+    let new = root.join(r"new\file.txt");
+    assert_eq!(std::fs::read(&new).unwrap(), b"three");
+    let stream = std::fs::read(root.join(r"new\file.txt:s")).unwrap();
+    assert_eq!(stream, b"stream");
+    assert!(!root.join("gone.txt").exists());
+    assert!(root.join(r"Windows\System32\ntdll.dll").exists());
+    mounted.unmount().unwrap();
+
+    // The layer itself exports with the same files and deletions.
+    let mut archive = Vec::new();
+    let exported = layers::export_layer(&committed, &parents[1..], &mut archive).unwrap();
+    println!("committed again: {exported:?}");
+    let names = |entries: &[(String, EntryType, String, Vec<u8>)]| {
+        let mut names: Vec<_> = entries.iter().map(|entry| entry.0.clone()).collect();
+        names.sort();
+        names
+    };
+    assert_eq!(names(&entries(&archive)), names(&found));
+
+    let _ = hcs_rs::storage::remove_image(&committed);
+    let _ = hcs_rs::storage::remove_image(&child);
+}
+
+/// Downloads Nano Server's base layer (about 120 MB), imports it, sets up
+/// its container base image, and builds layers on top of it.
 #[test]
 fn imports_nanoserver() {
     use dkreg::{Client, ImageRef, ImageStore, Platform};
@@ -276,6 +557,8 @@ fn imports_nanoserver() {
     assert!(layer.join(hcs_rs::storage::CONTAINER_BASE_VHD).is_file());
     assert!(layer.join(hcs_rs::storage::CONTAINER_SCRATCH_VHD).is_file());
     assert!(hcs_rs::storage::is_base_layer(&layer));
+
+    layers_on_a_parent(&dir, &layer);
 
     let _ = hcs_rs::storage::remove_image(&layer);
     let _ = std::fs::remove_dir_all(&dir);
