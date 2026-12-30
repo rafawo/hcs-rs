@@ -15,6 +15,7 @@ Done so far:
 - The `layers` feature imports and exports layers as tar archives natively, tested on CI with Nano Server from MCR and layers on top of it. `LayerStore` shares unpacked layers between images.
 - HCS calls and exits can be awaited with any async runtime, and process pipes do blocking and async I/O.
 - The `containers` feature runs commands in process-isolated containers, tested on CI with Nano Server.
+- The `sockets` feature has named pipes and Hyper-V sockets, tested on CI with a pipe mapped into a container and with Hyper-V socket loopback.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal
