@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 
@@ -124,10 +125,12 @@ pub struct ProcessInfo {
 
 impl ProcessInfo {
     fn from_raw(info: &HCS_PROCESS_INFORMATION) -> Self {
-        let own = |handle: windows_sys::Win32::Foundation::HANDLE| {
+        let own = |handle: HANDLE| {
             // SAFETY: HCS hands the caller new pipe handles, which the caller
-            // must close; null means the pipe wasn't requested.
-            (!handle.is_null()).then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
+            // must close; null or INVALID_HANDLE_VALUE means the pipe wasn't
+            // requested.
+            (!handle.is_null() && handle != INVALID_HANDLE_VALUE)
+                .then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
         };
         Self {
             process_id: info.ProcessId,

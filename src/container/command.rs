@@ -222,6 +222,7 @@ impl<'a> Command<'a> {
         let document =
             serde_json::to_string(&self.parameters).expect("ProcessParameters serializes");
         let (process, info) = self.system.create_process_async(&document).await?;
+        process.watch_exit()?;
         Ok(Child {
             id: info.process_id,
             stdin: info.stdin,

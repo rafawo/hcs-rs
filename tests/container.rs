@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use common::{nanoserver, temp_dir};
-use hcs_rs::computecore::ComputeSystem;
+use hcs_rs::computecore::{ComputeSystem, EventOptions};
 use hcs_rs::container::{Container, ContainerBuilder, Stdio};
 use hcs_rs::layers::{LayerStore, StoredLayer};
 use hcs_rs::storage::Sandbox;
@@ -112,6 +112,37 @@ fn runs_commands() {
 
     let error = container.command("no-such-program").spawn().unwrap_err();
     println!("{error:#}");
+
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// What HCS says about a process before and after it exits, when nothing
+/// listened for the exit.
+#[test]
+fn exits_without_a_listener() {
+    let running = start("exits", |builder| builder);
+    let system = running.container.system();
+    let document = r#"{"CommandLine": "cmd /c ping -n 3 127.0.0.1 & exit 5"}"#;
+    let (mut process, _) = system.create_process(document).unwrap();
+    println!(
+        "running: {:#?}",
+        process.wait_for_exit(Some(Duration::ZERO))
+    );
+    println!("running: {:?}", process.properties(None));
+    println!("blocking wait: {:?}", process.wait_for_exit(Some(TIMEOUT)));
+
+    for delay in [0, 3] {
+        println!("{delay} s after the exit:");
+        std::thread::sleep(Duration::from_secs(delay));
+        println!("  wait: {:?}", process.wait_for_exit(Some(Duration::ZERO)));
+        println!("  properties: {:?}", process.properties(None));
+    }
+    let set = process.set_callback(EventOptions::empty(), |event| {
+        println!("  late event: {:?} {:?}", event.kind(), event.data());
+    });
+    println!("  callback: {set:?}");
+    std::thread::sleep(Duration::from_secs(1));
 
     running.container.close().unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
