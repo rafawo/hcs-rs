@@ -35,6 +35,9 @@ pub mod netschema;
 #[cfg(feature = "schema")]
 pub mod schema;
 
+#[cfg(all(windows, feature = "containers"))]
+pub mod container;
+
 #[cfg(all(windows, feature = "storage"))]
 pub mod storage;
 

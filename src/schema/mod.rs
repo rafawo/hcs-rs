@@ -107,7 +107,7 @@ pub struct Container {
         rename = "AssignedDevices",
         skip_serializing_if = "is_default"
     )]
-    pub assigned_devices: device_assignment::Device,
+    pub assigned_devices: Vec<device_assignment::Device>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
