@@ -39,7 +39,6 @@ pub(crate) const BACKUP_DATA: u32 = 1;
 pub(crate) const BACKUP_EA_DATA: u32 = 2;
 pub(crate) const BACKUP_SECURITY_DATA: u32 = 3;
 pub(crate) const BACKUP_ALTERNATE_DATA: u32 = 4;
-pub(crate) const BACKUP_REPARSE_DATA: u32 = 7;
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;

@@ -22,8 +22,9 @@
 //! paths through a link the archive created are refused, so a malicious
 //! archive can't write outside the layer.
 //!
-//! Importing needs administrator rights: the backup, restore and security
-//! privileges are enabled on the importing thread for the duration.
+//! Importing needs administrator rights: the backup, restore, security and
+//! symbolic link privileges are enabled on the importing thread for the
+//! duration.
 //!
 //! ```no_run
 //! # fn main() -> winerror_rs::Result<()> {
@@ -327,12 +328,9 @@ mod windows {
                             .unwrap_or_default();
                         let reparse = format::encode_reparse_point(&target, meta.mount_point)
                             .map_err(|error| format_error(&name, error))?;
-                        stream.write(&format::stream_header(
-                            format::BACKUP_REPARSE_DATA,
-                            reparse.len() as u64,
-                            "",
-                        ))?;
-                        stream.write(&reparse)?;
+                        stream.set_reparse_point(&reparse).map_err(|error| {
+                            error.set_detail(format!("could not create the link {name}"))
+                        })?;
                     }
                     if kind == EntryType::Regular || kind == EntryType::Continuous {
                         let size = entry.size();

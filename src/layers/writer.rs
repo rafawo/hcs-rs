@@ -27,8 +27,9 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::{
     AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
-    RevertToSelf, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SECURITY_NAME,
-    SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+    RevertToSelf, SE_BACKUP_NAME, SE_CREATE_SYMBOLIC_LINK_NAME, SE_PRIVILEGE_ENABLED,
+    SE_RESTORE_NAME, SE_SECURITY_NAME, SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES,
+    TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BackupWrite, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
@@ -36,12 +37,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileBasicInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
     SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use winerror_rs::{Error, HResult, Result};
 
 use super::format::{BasicInfo, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::ffi::WideArg;
+
+/// `FSCTL_SET_REPARSE_POINT`.
+const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
 
 /// `ACCESS_SYSTEM_SECURITY`: read and write the SACL.
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
@@ -89,7 +93,12 @@ pub(crate) fn with_backup_privileges<T>(f: impl FnOnce() -> Result<T>) -> Result
     }
     // SAFETY: the token was just opened and is owned here.
     let token = unsafe { OwnedHandle::from_raw_handle(token) };
-    for name in [SE_BACKUP_NAME, SE_RESTORE_NAME, SE_SECURITY_NAME] {
+    for name in [
+        SE_BACKUP_NAME,
+        SE_RESTORE_NAME,
+        SE_SECURITY_NAME,
+        SE_CREATE_SYMBOLIC_LINK_NAME,
+    ] {
         let mut luid = LUID {
             LowPart: 0,
             HighPart: 0,
@@ -126,7 +135,7 @@ pub(crate) fn with_backup_privileges<T>(f: impl FnOnce() -> Result<T>) -> Result
                 } else {
                     ERROR_NOT_ALL_ASSIGNED
                 }),
-                "importing a layer needs the backup, restore and security privileges (run as administrator)",
+                "importing a layer needs the backup, restore, security and symbolic link privileges (run as administrator)",
             ));
         }
     }
@@ -189,7 +198,9 @@ pub(crate) enum Open {
     Create { attributes: u32 },
     /// Open an existing directory to update its attributes.
     Directory,
-    /// Open an existing file or directory to link to it.
+    /// Open an existing directory to create entries in it.
+    Parent,
+    /// Open an existing file to give it another name.
     LinkTarget,
 }
 
@@ -278,13 +289,23 @@ impl Root {
                 FILE_OPEN,
                 FILE_DIRECTORY_FILE,
             ),
+            Open::Parent => self.nt_open(
+                parent,
+                last,
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+            ),
+            // Linking needs write-attributes access to the file, as
+            // CreateHardLinkW asks for.
             Open::LinkTarget => self.nt_open(
                 parent,
                 last,
-                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
                 0,
                 FILE_OPEN,
-                0,
+                FILE_NON_DIRECTORY_FILE,
             ),
         }
     }
@@ -294,7 +315,7 @@ impl Root {
         match components.split_last() {
             Some((_, [])) | None => Ok(None),
             Some((_, parents)) => {
-                let dir = self.open_relative(parents, Open::LinkTarget)?;
+                let dir = self.open_relative(parents, Open::Parent)?;
                 if attributes(&dir)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
                     return Err(Error::with_detail(
                         winerror_rs::codes::E_ACCESSDENIED,
@@ -419,6 +440,31 @@ impl BackupStream {
             handle,
             context: ptr::null_mut(),
         }
+    }
+
+    /// Sets the file's reparse point (a symbolic link or junction) from a
+    /// REPARSE_DATA_BUFFER. It is set directly rather than through
+    /// `BackupWrite`, so a failure is reported.
+    pub(crate) fn set_reparse_point(&self, buffer: &[u8]) -> Result<()> {
+        let mut returned = 0u32;
+        // SAFETY: the handle is open for writing and the input buffer has
+        // `buffer.len()` bytes; no output buffer is passed.
+        let ok = unsafe {
+            DeviceIoControl(
+                self.handle.as_raw_handle(),
+                FSCTL_SET_REPARSE_POINT,
+                buffer.as_ptr().cast(),
+                buffer.len() as u32,
+                ptr::null_mut(),
+                0,
+                &mut returned,
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(Error::from_last_error());
+        }
+        Ok(())
     }
 
     pub(crate) fn write(&mut self, mut bytes: &[u8]) -> Result<()> {

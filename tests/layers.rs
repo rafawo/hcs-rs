@@ -159,7 +159,7 @@ fn refuses_names_outside_the_layer() {
             entry(b, EntryType::Regular, name, None, b"x");
         });
         let error = result.unwrap_err();
-        println!("{name}: {error}");
+        println!("{name}: {error:#}");
         assert!(!layer.parent().unwrap().join("evil.txt").exists());
     }
 }
@@ -186,7 +186,8 @@ fn refuses_to_write_through_a_link() {
         entry(b, EntryType::Regular, "Files/out/evil.txt", None, b"x");
     });
     let error = result.unwrap_err();
-    println!("{error}");
+    println!("{error:#}");
+    assert!(error.detail().unwrap().contains("is a link"), "{error:#}");
     assert!(!target.join("evil.txt").exists());
     assert!(layer.join(r"Files\out").exists());
 }
@@ -197,7 +198,8 @@ fn refuses_whiteouts_in_a_base_layer() {
         entry(b, EntryType::Directory, "Files/", None, b"");
         entry(b, EntryType::Regular, "Files/.wh.gone", None, b"");
     });
-    assert!(result.unwrap_err().to_string().contains("base layer"));
+    let error = result.unwrap_err();
+    assert!(error.detail().unwrap().contains("base layer"), "{error:#}");
 }
 
 #[test]
