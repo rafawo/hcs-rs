@@ -181,8 +181,10 @@ impl Drop for Process {
     fn drop(&mut self) {
         // SAFETY: the handle is open and owned by `self`. HCS doesn't call a
         // handle's callback once `HcsCloseProcess` has returned.
-        let _ = unsafe { ffi::HcsCloseProcess(self.handle) };
-        if let Some(events) = &self.events {
+        let closed = unsafe { ffi::HcsCloseProcess(self.handle) }.is_ok();
+        // If the close never ran, HCS may still call back: leave its
+        // reference to the callback alive.
+        if let (true, Some(events)) = (closed, &self.events) {
             // SAFETY: HCS no longer calls back, so its reference from
             // `set_callback` is released.
             unsafe { Arc::decrement_strong_count(Arc::as_ptr(events)) };
