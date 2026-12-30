@@ -16,6 +16,8 @@
 // Only the tests use this off Windows.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::io::{self, Read};
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -39,6 +41,11 @@ pub(crate) const BACKUP_DATA: u32 = 1;
 pub(crate) const BACKUP_EA_DATA: u32 = 2;
 pub(crate) const BACKUP_SECURITY_DATA: u32 = 3;
 pub(crate) const BACKUP_ALTERNATE_DATA: u32 = 4;
+pub(crate) const BACKUP_REPARSE_DATA: u32 = 7;
+pub(crate) const BACKUP_SPARSE_BLOCK: u32 = 9;
+
+/// `STREAM_SPARSE_ATTRIBUTE`, in `WIN32_STREAM_ID::dwStreamAttributes`.
+pub(crate) const STREAM_SPARSE_ATTRIBUTE: u32 = 8;
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
@@ -63,6 +70,31 @@ impl UnixTime {
     pub(crate) fn to_filetime(self) -> i64 {
         (self.seconds + FILETIME_UNIX_EPOCH_SECONDS) * 10_000_000
             + i64::from(self.nanoseconds / 100)
+    }
+
+    /// The time of a FILETIME.
+    pub(crate) fn from_filetime(filetime: i64) -> Self {
+        Self {
+            seconds: filetime.div_euclid(10_000_000) - FILETIME_UNIX_EPOCH_SECONDS,
+            nanoseconds: filetime.rem_euclid(10_000_000) as u32 * 100,
+        }
+    }
+
+    /// The time as a PAX record value, the inverse of [`parse_pax_time`].
+    pub(crate) fn to_pax(self) -> String {
+        let (sign, seconds, nanoseconds) = if self.seconds < 0 && self.nanoseconds > 0 {
+            ("-", -(self.seconds + 1), 1_000_000_000 - self.nanoseconds)
+        } else if self.seconds < 0 {
+            ("-", -self.seconds, 0)
+        } else {
+            ("", self.seconds, self.nanoseconds)
+        };
+        if nanoseconds == 0 {
+            format!("{sign}{seconds}")
+        } else {
+            let text = format!("{sign}{seconds}.{nanoseconds:09}");
+            text.trim_end_matches('0').to_owned()
+        }
     }
 }
 
@@ -204,6 +236,26 @@ impl BasicInfo {
         }
     }
 
+    /// The PAX records of these times and attributes.
+    pub(crate) fn to_pax(self) -> Vec<(String, Vec<u8>)> {
+        let time = |filetime| UnixTime::from_filetime(filetime).to_pax().into_bytes();
+        vec![
+            ("mtime".to_owned(), time(self.last_write_time)),
+            ("atime".to_owned(), time(self.last_access_time)),
+            ("ctime".to_owned(), time(self.change_time)),
+            (PAX_CREATION_TIME.to_owned(), time(self.creation_time)),
+            (
+                PAX_FILE_ATTRIBUTES.to_owned(),
+                self.attributes.to_string().into_bytes(),
+            ),
+        ]
+    }
+
+    /// The modification time in whole seconds, for the tar header.
+    pub(crate) fn header_mtime(&self) -> u64 {
+        UnixTime::from_filetime(self.last_write_time).seconds.max(0) as u64
+    }
+
     pub(crate) fn is_dir(&self) -> bool {
         self.attributes & FILE_ATTRIBUTE_DIRECTORY != 0
     }
@@ -237,6 +289,33 @@ pub(crate) fn encode_extended_attributes(
         out.resize(out.len() + padded - size, 0);
     }
     Ok(out)
+}
+
+/// Decodes a chain of `FILE_FULL_EA_INFORMATION`.
+pub(crate) fn decode_extended_attributes(
+    mut bytes: &[u8],
+) -> Result<Vec<ExtendedAttribute>, FormatError> {
+    let bad = || FormatError("malformed extended attributes".to_owned());
+    let mut eas = Vec::new();
+    while !bytes.is_empty() {
+        let header = bytes.get(..8).ok_or_else(bad)?;
+        let next = u32::from_le_bytes(header[..4].try_into().expect("4 bytes")) as usize;
+        let name_end = 8 + usize::from(header[5]);
+        let value_len = usize::from(u16::from_le_bytes([header[6], header[7]]));
+        let name = bytes.get(8..name_end).ok_or_else(bad)?;
+        let value = bytes
+            .get(name_end + 1..name_end + 1 + value_len)
+            .ok_or_else(bad)?;
+        eas.push(ExtendedAttribute {
+            name: String::from_utf8(name.to_vec()).map_err(|_| bad())?,
+            value: value.to_vec(),
+        });
+        if next == 0 {
+            break;
+        }
+        bytes = bytes.get(next..).ok_or_else(bad)?;
+    }
+    Ok(eas)
 }
 
 fn utf16_nul(text: &str) -> Vec<u16> {
@@ -287,6 +366,307 @@ pub(crate) fn encode_reparse_point(
         out.extend_from_slice(&unit.to_le_bytes());
     }
     Ok(out)
+}
+
+/// Decodes a `REPARSE_DATA_BUFFER` into its target, as the user sees it,
+/// and whether it is a mount point. Only symbolic links and mount points
+/// can be stored in a layer archive.
+pub(crate) fn decode_reparse_point(bytes: &[u8]) -> Result<(String, bool), FormatError> {
+    let bad = || FormatError("malformed reparse point".to_owned());
+    let u16_at = |at: usize| {
+        bytes
+            .get(at..at + 2)
+            .map(|b| usize::from(u16::from_le_bytes([b[0], b[1]])))
+            .ok_or_else(bad)
+    };
+    let tag = bytes.get(..4).ok_or_else(bad)?;
+    let tag = u32::from_le_bytes(tag.try_into().expect("4 bytes"));
+    let (mount_point, names) = match tag {
+        IO_REPARSE_TAG_MOUNT_POINT => (true, 16),
+        IO_REPARSE_TAG_SYMLINK => (false, 20),
+        _ => {
+            return Err(FormatError(format!(
+                "reparse tag {tag:#010x} can't be stored in a layer archive"
+            )));
+        }
+    };
+    let (offset, len) = (u16_at(12)?, u16_at(14)?);
+    let print = bytes
+        .get(names + offset..names + offset + len)
+        .ok_or_else(bad)?;
+    let units: Vec<u16> = print
+        .chunks_exact(2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+        .collect();
+    let target = String::from_utf16(&units).map_err(|_| bad())?;
+    Ok((target, mount_point))
+}
+
+/// One backup stream record's header, as [`BackupReader`] reads it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RecordHeader {
+    pub(crate) id: u32,
+    pub(crate) attributes: u32,
+    /// Bytes of content, without a sparse block's offset.
+    pub(crate) size: u64,
+    /// Where a sparse block's content goes in the file.
+    pub(crate) offset: u64,
+    pub(crate) name: String,
+}
+
+impl RecordHeader {
+    fn is_sparse_data(&self) -> bool {
+        self.size == 0 && self.attributes & STREAM_SPARSE_ATTRIBUTE != 0
+    }
+
+    /// The header as it was in the stream.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let sparse = self.id == BACKUP_SPARSE_BLOCK;
+        let size = self.size + if sparse { 8 } else { 0 };
+        let mut out = stream_header(self.id, size, &self.name);
+        out[4..8].copy_from_slice(&self.attributes.to_le_bytes());
+        if sparse {
+            out.extend_from_slice(&self.offset.to_le_bytes());
+        }
+        out
+    }
+}
+
+/// Splits a Win32 backup stream into its records. Reading gives the content
+/// of the current record.
+pub(crate) struct BackupReader<R> {
+    inner: R,
+    left: u64,
+}
+
+impl<R: Read> BackupReader<R> {
+    pub(crate) fn new(inner: R) -> Self {
+        Self { inner, left: 0 }
+    }
+
+    /// Skips the rest of the current record and reads the next header.
+    pub(crate) fn next_record(&mut self) -> io::Result<Option<RecordHeader>> {
+        io::copy(self, &mut io::sink())?;
+        let mut header = [0u8; 20];
+        let mut filled = 0;
+        while filled < header.len() {
+            match self.inner.read(&mut header[filled..])? {
+                0 if filled == 0 => return Ok(None),
+                0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                read => filled += read,
+            }
+        }
+        let u32_at = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().expect("4"));
+        let id = u32_at(0);
+        let mut size = u64::from_le_bytes(header[8..16].try_into().expect("8 bytes"));
+        let name_len = u32_at(16) as usize;
+        // NTFS stream names are at most 255 units, plus ":" and ":$DATA".
+        if name_len > 4096 || name_len % 2 != 0 {
+            return Err(io::Error::other("malformed backup stream"));
+        }
+        let mut name = vec![0u8; name_len];
+        self.inner.read_exact(&mut name)?;
+        let units: Vec<u16> = name
+            .chunks_exact(2)
+            .map(|b| u16::from_le_bytes([b[0], b[1]]))
+            .collect();
+        let name = String::from_utf16(&units)
+            .map_err(|_| io::Error::other("a stream name is not valid UTF-16"))?;
+        let mut offset = 0;
+        if id == BACKUP_SPARSE_BLOCK {
+            let mut bytes = [0u8; 8];
+            self.inner.read_exact(&mut bytes)?;
+            offset = u64::from_le_bytes(bytes);
+            size = size
+                .checked_sub(8)
+                .ok_or_else(|| io::Error::other("malformed sparse block"))?;
+        }
+        self.left = size;
+        Ok(Some(RecordHeader {
+            id,
+            attributes: u32_at(4),
+            size,
+            offset,
+            name,
+        }))
+    }
+}
+
+impl<R: Read> Read for BackupReader<R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let want = buffer
+            .len()
+            .min(usize::try_from(self.left).unwrap_or(usize::MAX));
+        if want == 0 {
+            return Ok(0);
+        }
+        let read = self.inner.read(&mut buffer[..want])?;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        self.left -= read as u64;
+        Ok(read)
+    }
+}
+
+/// What a file's backup stream says about it, for its tar header.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct StreamMetadata {
+    pub(crate) security_descriptor: Option<Vec<u8>>,
+    pub(crate) extended_attributes: Vec<ExtendedAttribute>,
+    /// The link target, and whether it is a mount point.
+    pub(crate) link: Option<(String, bool)>,
+    /// The logical size of the file's data.
+    pub(crate) size: u64,
+}
+
+impl StreamMetadata {
+    /// Reads a whole backup stream, skipping file data.
+    pub(crate) fn read(stream: impl Read) -> io::Result<Self> {
+        let invalid = |error: FormatError| io::Error::other(error.0);
+        let mut meta = Self::default();
+        let mut stream = BackupReader::new(stream);
+        let mut sparse = false;
+        while let Some(record) = stream.next_record()? {
+            let mut content = Vec::new();
+            match record.id {
+                BACKUP_SECURITY_DATA => {
+                    stream.read_to_end(&mut content)?;
+                    meta.security_descriptor = Some(content);
+                }
+                BACKUP_EA_DATA => {
+                    stream.read_to_end(&mut content)?;
+                    meta.extended_attributes =
+                        decode_extended_attributes(&content).map_err(invalid)?;
+                }
+                BACKUP_REPARSE_DATA => {
+                    stream.read_to_end(&mut content)?;
+                    meta.link = Some(decode_reparse_point(&content).map_err(invalid)?);
+                }
+                BACKUP_DATA => {
+                    sparse = record.is_sparse_data();
+                    meta.size = record.size;
+                }
+                // A sparse file's last block is empty and marks its end.
+                BACKUP_SPARSE_BLOCK if sparse => {
+                    meta.size = meta.size.max(record.offset + record.size);
+                }
+                _ => {}
+            }
+        }
+        Ok(meta)
+    }
+
+    /// The link's target, as a tar entry has it.
+    pub(crate) fn link_target(&self) -> Option<String> {
+        let (target, _) = self.link.as_ref()?;
+        Some(target.replace('\\', "/"))
+    }
+
+    /// The PAX records of the file's tar entry, but for its names.
+    pub(crate) fn to_pax(&self, info: &BasicInfo) -> Vec<(String, Vec<u8>)> {
+        let mut records = info.to_pax();
+        if let Some(descriptor) = &self.security_descriptor {
+            records.push((
+                PAX_RAW_SECURITY_DESCRIPTOR.to_owned(),
+                BASE64.encode(descriptor).into_bytes(),
+            ));
+        }
+        for ea in &self.extended_attributes {
+            records.push((
+                format!("{PAX_EA_PREFIX}{}", ea.name),
+                BASE64.encode(&ea.value).into_bytes(),
+            ));
+        }
+        if matches!(self.link, Some((_, true))) {
+            records.push((PAX_MOUNT_POINT.to_owned(), b"1".to_vec()));
+        }
+        records
+    }
+}
+
+/// The PAX records for a name and a link target that don't fit in a tar
+/// header, which has room for 100 bytes of ASCII.
+pub(crate) fn long_name_records(name: &str, target: Option<&str>) -> Vec<(String, Vec<u8>)> {
+    [("path", Some(name)), ("linkpath", target)]
+        .into_iter()
+        .filter_map(|(key, value)| Some((key, value?)))
+        .filter(|(_, value)| value.len() > 100 || !value.is_ascii())
+        .map(|(key, value)| (key.to_owned(), value.as_bytes().to_vec()))
+        .collect()
+}
+
+/// The logical content of a file's data record, with the gaps between
+/// sparse blocks read as zeros. The backup reader must have just returned
+/// `record`.
+pub(crate) struct FileData<'a, R> {
+    stream: &'a mut BackupReader<R>,
+    sparse: bool,
+    size: u64,
+    position: u64,
+    gap: u64,
+}
+
+impl<'a, R: Read> FileData<'a, R> {
+    pub(crate) fn new(stream: &'a mut BackupReader<R>, record: &RecordHeader, size: u64) -> Self {
+        Self {
+            stream,
+            sparse: record.is_sparse_data(),
+            size,
+            position: 0,
+            gap: 0,
+        }
+    }
+}
+
+impl<R: Read> Read for FileData<'_, R> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        if buffer.is_empty() || self.position == self.size {
+            return Ok(0);
+        }
+        let read = loop {
+            if self.gap > 0 {
+                let zeros = buffer
+                    .len()
+                    .min(usize::try_from(self.gap).unwrap_or(usize::MAX));
+                buffer[..zeros].fill(0);
+                self.gap -= zeros as u64;
+                break zeros;
+            }
+            if self.stream.left > 0 {
+                break self.stream.read(buffer)?;
+            }
+            if !self.sparse {
+                return Ok(0);
+            }
+            let block = match self.stream.next_record()? {
+                Some(block) if block.id == BACKUP_SPARSE_BLOCK => block,
+                _ => return Err(io::Error::other("a sparse file's stream ended early")),
+            };
+            self.gap = block
+                .offset
+                .checked_sub(self.position)
+                .ok_or_else(|| io::Error::other("sparse blocks are out of order"))?;
+            if self.gap == 0 && block.size == 0 {
+                return Ok(0);
+            }
+        };
+        self.position += read as u64;
+        Ok(read)
+    }
+}
+
+/// The deleted paths in the `tombstones.txt` that `HcsExportLayer` writes,
+/// relative to the `Files` folder and with forward slashes.
+pub(crate) fn parse_tombstones(text: &str) -> Result<Vec<String>, FormatError> {
+    let mut lines = text.lines();
+    if lines.next() != Some("\u{feff}Version 1.0") {
+        return Err(FormatError("unknown tombstones.txt version".to_owned()));
+    }
+    Ok(lines
+        .filter_map(|line| line.strip_prefix('\\'))
+        .map(|line| line.replace('\\', "/"))
+        .collect())
 }
 
 /// The header of one backup stream record (`WIN32_STREAM_ID`): 20 bytes,
@@ -553,5 +933,150 @@ mod tests {
         );
         assert_eq!(whiteout_target(".wh.top").as_deref(), Some("top"));
         assert_eq!(whiteout_target("Files/kept"), None);
+    }
+
+    #[test]
+    fn filetimes_and_pax_times_round_trip() {
+        for text in ["0", "1546300800.5", "-12.25", "-3", "1.0000001"] {
+            let time = parse_pax_time(text).unwrap();
+            assert_eq!(time.to_pax(), text);
+            assert_eq!(UnixTime::from_filetime(time.to_filetime()), time);
+        }
+    }
+
+    #[test]
+    fn extended_attributes_round_trip() {
+        let eas = vec![
+            ExtendedAttribute {
+                name: "ONE".into(),
+                value: vec![1, 2, 3],
+            },
+            ExtendedAttribute {
+                name: "B".into(),
+                value: vec![],
+            },
+        ];
+        let bytes = encode_extended_attributes(&eas).unwrap();
+        assert_eq!(decode_extended_attributes(&bytes).unwrap(), eas);
+        assert!(decode_extended_attributes(&bytes[..10]).is_err());
+    }
+
+    #[test]
+    fn reparse_points_round_trip() {
+        for (target, mount_point) in [(r"C:\a\b", true), (r"..\c", false), (r"\\server\x", false)] {
+            let bytes = encode_reparse_point(target, mount_point).unwrap();
+            assert_eq!(
+                decode_reparse_point(&bytes).unwrap(),
+                (target.to_owned(), mount_point)
+            );
+        }
+        assert!(decode_reparse_point(&0x8000_0018u32.to_le_bytes()).is_err());
+    }
+
+    fn record(id: u32, attributes: u32, offset: u64, name: &str, content: &[u8]) -> Vec<u8> {
+        let header = RecordHeader {
+            id,
+            attributes,
+            size: content.len() as u64,
+            offset,
+            name: name.to_owned(),
+        };
+        [header.encode(), content.to_vec()].concat()
+    }
+
+    #[test]
+    fn backup_streams_are_split_into_records() {
+        let stream = [
+            record(BACKUP_SECURITY_DATA, 0, 0, "", b"sd"),
+            record(BACKUP_DATA, 0, 0, "", b"hello"),
+            record(BACKUP_ALTERNATE_DATA, 0, 0, ":s:$DATA", b"alt"),
+        ]
+        .concat();
+        let meta = StreamMetadata::read(stream.as_slice()).unwrap();
+        assert_eq!(meta.security_descriptor.as_deref(), Some(&b"sd"[..]));
+        assert_eq!(meta.size, 5);
+
+        let mut reader = BackupReader::new(stream.as_slice());
+        reader.next_record().unwrap();
+        let data = reader.next_record().unwrap().unwrap();
+        let mut content = String::new();
+        FileData::new(&mut reader, &data, 5)
+            .read_to_string(&mut content)
+            .unwrap();
+        assert_eq!(content, "hello");
+        assert_eq!(reader.next_record().unwrap().unwrap().name, ":s:$DATA");
+        assert!(reader.next_record().unwrap().is_none());
+        assert!(StreamMetadata::read(&stream[..stream.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn sparse_files_read_with_their_gaps() {
+        let stream = [
+            record(BACKUP_DATA, STREAM_SPARSE_ATTRIBUTE, 0, "", b""),
+            record(BACKUP_SPARSE_BLOCK, 0, 2, "", b"ab"),
+            record(BACKUP_SPARSE_BLOCK, 0, 6, "", b"c"),
+            record(BACKUP_SPARSE_BLOCK, 0, 9, "", b""),
+        ]
+        .concat();
+        let meta = StreamMetadata::read(stream.as_slice()).unwrap();
+        assert_eq!(meta.size, 9);
+        let mut reader = BackupReader::new(stream.as_slice());
+        let data = reader.next_record().unwrap().unwrap();
+        let mut content = Vec::new();
+        FileData::new(&mut reader, &data, meta.size)
+            .read_to_end(&mut content)
+            .unwrap();
+        assert_eq!(content, b"\0\0ab\0\0c\0\0");
+        // The end marker is left, and skipping it ends the stream.
+        while reader.next_record().unwrap().is_some() {}
+    }
+
+    #[test]
+    fn exported_metadata_reads_back() {
+        let info = BasicInfo {
+            creation_time: 132_000_000_000_000_001,
+            last_access_time: 132_000_000_000_000_002,
+            last_write_time: 132_000_000_000_000_003,
+            change_time: 132_000_000_000_000_004,
+            attributes: 0x21,
+        };
+        let meta = StreamMetadata {
+            security_descriptor: Some(vec![1, 2]),
+            extended_attributes: vec![ExtendedAttribute {
+                name: "X".into(),
+                value: vec![9],
+            }],
+            link: Some((r"C:\a".into(), true)),
+            size: 0,
+        };
+        let records = meta.to_pax(&info);
+        let read = WindowsMetadata::from_pax(
+            records
+                .iter()
+                .map(|(key, value)| (key.as_str(), value.as_slice())),
+        )
+        .unwrap();
+        assert_eq!(read.security_descriptor, meta.security_descriptor);
+        assert_eq!(read.extended_attributes, meta.extended_attributes);
+        assert!(read.mount_point);
+        assert_eq!(BasicInfo::new(&read, 0, false), info);
+    }
+
+    #[test]
+    fn names_that_need_a_pax_record() {
+        assert!(long_name_records("a", Some("b")).is_empty());
+        let long = "a".repeat(101);
+        let records = long_name_records("caf\u{e9}", Some(&long));
+        assert_eq!(records[0], ("path".into(), "caf\u{e9}".into()));
+        assert_eq!(records[1], ("linkpath".into(), long.into()));
+    }
+
+    #[test]
+    fn tombstones() {
+        assert_eq!(
+            parse_tombstones("\u{feff}Version 1.0\r\n\\a\\b.txt\r\n\\c\r\n").unwrap(),
+            ["a/b.txt", "c"]
+        );
+        assert!(parse_tombstones("Version 2.0\n").is_err());
     }
 }
