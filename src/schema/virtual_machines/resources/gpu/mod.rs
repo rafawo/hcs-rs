@@ -9,15 +9,10 @@
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for GpuAssignmentMode {
-    fn default() -> Self {
-        GpuAssignmentMode::Disabled
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum GpuAssignmentMode {
     /// Do not assign GPU to the guest.
+    #[default]
     Disabled,
     /// Assign the single default GPU to guest, which currently is POST GPU.
     Default,

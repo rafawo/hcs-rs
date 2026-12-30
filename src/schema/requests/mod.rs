@@ -12,14 +12,9 @@ pub mod system;
 
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for ModifyRequestType {
-    fn default() -> Self {
-        ModifyRequestType::Add
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum ModifyRequestType {
+    #[default]
     Add,
     Remove,
     Update,

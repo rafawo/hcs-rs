@@ -10,14 +10,9 @@ use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for CcgTransport {
-    fn default() -> Self {
-        CcgTransport::LRPC
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum CcgTransport {
+    #[default]
     LRPC,
     HvSocket,
 }
@@ -44,7 +39,7 @@ pub struct CcgState {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CcgHvSocketServiceConfig {
     #[serde(rename = "ServiceId")]
-    pub service_id: schema::utils::GuidSerde,
+    pub service_id: schema::utils::Guid,
 
     #[serde(default, rename = "ServiceConfig", skip_serializing_if = "is_default")]
     pub service_config: Option<schema::hvsocket::HvSocketServiceConfig>,
@@ -86,14 +81,9 @@ pub struct CcgRemoveInstanceRequest {
     pub id: String,
 }
 
-impl std::default::Default for CcgModifyOperationType {
-    fn default() -> Self {
-        CcgModifyOperationType::AddInstance
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum CcgModifyOperationType {
+    #[default]
     AddInstance,
     RemoveInstance,
 }
@@ -129,9 +119,8 @@ mod tests {
         assert_eq!(
             &serde_json::to_string(&CcgState {
                 cookie: vec![
-                    0x01, 0x00, 0x00, 0x00, 0x5B, 0x00, 0x0A, 0x00,
-                    0x8A, 0xEC, 0xE8, 0x0E, 0x37, 0x30, 0xCA, 0x44,
-                    0x84, 0x05, 0xFC, 0x42, 0x56, 0x7C, 0xED, 0xC4
+                    0x01, 0x00, 0x00, 0x00, 0x5B, 0x00, 0x0A, 0x00, 0x8A, 0xEC, 0xE8, 0x0E, 0x37,
+                    0x30, 0xCA, 0x44, 0x84, 0x05, 0xFC, 0x42, 0x56, 0x7C, 0xED, 0xC4
                 ],
                 rpc_endpoint: String::from("rpc_endpoint"),
                 transport: CcgTransport::LRPC,

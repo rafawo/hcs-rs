@@ -8,10 +8,10 @@
 
 //! This module contains the Rust FFI bindings for the APIs to interact with storage management in HCS.
 
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 #[link(name = "computestorage")]
-extern "system" {
+unsafe extern "system" {
     /// Imports a container layer.
     pub fn HcsImportLayer(
         layerPath: PCWStr,

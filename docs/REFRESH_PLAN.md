@@ -1,6 +1,13 @@
 # hcs-rs refresh plan
 
-Status: planned, not started (written December 2026).
+Status: in progress (written December 2026).
+
+Done so far:
+
+- Hygiene (day 1): edition 2024, MSRV 1.85, current dependencies, clippy and rustdoc clean, GitHub Actions CI, README with the public docs and a changelog.
+- Portable schema (day 2, first half): the schema uses `winutils_rs::guid::Guid` and builds and tests on Linux.
+- The `19h1` feature is gone. Schema 2.2 types are always built, and their required fields became `Option`.
+- Errors are `winerror_rs::Error`.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal
@@ -20,7 +27,7 @@ Don't try to cover every change since 2020. Prioritize the pieces that matter fo
   - `HcsRevokeVmGroupAccess`
   - `HcsSetupBaseOSVolume`
   - `HcsGetProcessorCompatibilityFromSavedState`
-- Build: `cargo check --target x86_64-pc-windows-msvc --features "schema utilities 19h1"` passes on Rust 1.97, with 23 warnings and no errors. The warnings are mostly non-snake-case locals in `hypervdevicevirtualization`, plus elided lifetimes and one unread field.
+- Build: `cargo check --target x86_64-pc-windows-msvc --all-features` passes on Rust 1.97, with 23 warnings and no errors. The warnings are mostly non-snake-case locals in `hypervdevicevirtualization`, plus elided lifetimes and one unread field.
 - Tests: only 6 unit tests, all serde checks in `schema/common`, `schema/registry` and `schema/containers/credential_guard`.
 - Linux: the crate doesn't build or test on Linux. The schema module's only Windows dependency is the GUID type that `src/schema/utils/mod.rs` takes from `winutils_rs` (`winutils_rs::windefs::Guid` and `parse_guid`). Everything else in `schema` and `netschema` is plain serde.
 - No CI. The README still says HCS docs are unreleased; they are public now.
@@ -68,7 +75,7 @@ How:
 - New fields are `Option<T>` with `#[serde(default, skip_serializing_if = "Option::is_none")]`.
 - `Version` gains constants for 2.0 to 2.6 and implements `Ord`.
 - A validation pass (for example `ComputeSystem::validate_for(target: Version)`) rejects documents that set fields newer than the target version.
-- `19h1` stays as a deprecated no-op feature for one release, so existing users don't break.
+- `19h1` was removed in 0.10.0 rather than kept as a no-op: the release is breaking anyway.
 
 ## Test utilities
 
@@ -101,7 +108,7 @@ These are ordered by value per hour of work.
 
 | Day | Work | Effort |
 |---|---|---|
-| 1 | Hygiene. Move to edition 2021. Bump serde, chrono, base64 (the API changed in 0.21+) and hex. Fix the 23 warnings and the clippy findings. Add GitHub Actions: `cargo check` for the Windows target, and schema tests on Linux. Refresh the README and link the public docs. | 0.5 to 1 day |
+| 1 | Hygiene. Move to edition 2024. Bump serde, chrono, base64 (the API changed in 0.21+) and hex. Fix the 23 warnings and the clippy findings. Add GitHub Actions: `cargo check` for the Windows target, and schema tests on Linux. Refresh the README and link the public docs. | 0.5 to 1 day |
 | 2 | Make the schema portable. Replace the `winutils_rs` GUID in `schema/utils` with `uuid` (or a local newtype with the same serde format), so `schema` builds and tests on Linux. Consider splitting it into an `hcs-schema` crate. Add the golden round-trip tests and the coverage script. | 1 day |
 | 3 | Fake HCS: the trait, the in-memory state machine, operations and callbacks, and fault injection. Add tests that cover the full transition matrix. | 1 to 1.5 days |
 | 4 | The in-scope 2.3 to 2.6 types and fields, plus the runtime schema version gate that replaces `19h1`. | 1 to 1.5 days |
@@ -124,8 +131,8 @@ After that, build the fake HCS.
 ```sh
 # Windows target type-check (works from Linux once the target is installed)
 rustup target add x86_64-pc-windows-msvc
-cargo check --target x86_64-pc-windows-msvc --features "schema utilities 19h1"
+cargo check --target x86_64-pc-windows-msvc --all-features
 
-# Schema tests on Linux (works only after the day-2 portability fix)
-cargo test --features schema
+# Schema tests, on any OS
+cargo test
 ```

@@ -10,28 +10,18 @@ use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for RegistryHive {
-    fn default() -> Self {
-        RegistryHive::System
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum RegistryHive {
+    #[default]
     System,
     Software,
     Security,
     Sam,
 }
 
-impl std::default::Default for RegistryValueType {
-    fn default() -> Self {
-        RegistryValueType::None
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum RegistryValueType {
+    #[default]
     None,
     String,
     ExpandedString,
@@ -169,7 +159,9 @@ mod tests {
                 key: get_sample_regkey(),
                 name: String::from("OtherRegistryName"),
                 value_type: RegistryValueType::ExpandedString,
-                value_data: Some(RegistryValueData::StringValue(String::from("string_val1\0string_val2"))),
+                value_data: Some(RegistryValueData::StringValue(String::from(
+                    "string_val1\0string_val2"
+                ))),
                 custom_type: None,
             })
             .unwrap(),
@@ -229,7 +221,7 @@ mod tests {
                 key: get_sample_regkey(),
                 name: String::from("OtherRegistryName"),
                 value_type: RegistryValueType::CustomType,
-                value_data: Some(RegistryValueData::BinaryValue(vec![1,2,3,4,5])),
+                value_data: Some(RegistryValueData::BinaryValue(vec![1, 2, 3, 4, 5])),
                 custom_type: Some(5),
             })
             .unwrap(),

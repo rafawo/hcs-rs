@@ -8,13 +8,14 @@
 
 //! Rust types that provide convenient functionality built on top of the hypervdevicevirtualiation APIs.
 
+use crate::HcsResult;
 use crate::compute::defs::HcsSystemHandle;
-use crate::compute::errorcodes::{result_code_to_hresult, ResultCode};
+use crate::compute::errorcodes::result_code_to_hresult;
 use crate::hypervdevicevirtualization;
 use crate::hypervdevicevirtualization::defs::*;
-use crate::HcsResult;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
-use winutils_rs::windefs::*;
+use winerror_rs::{Error, codes};
+use winutils_legacy::windefs::*;
 
 /// Trait definition that lists the functions required by an HDV PCI device
 /// to implement to properly handle the device interface callbacks.
@@ -278,7 +279,7 @@ impl HdvPciDeviceBase {
         )
     }
 
-    #[cfg(any(feature = "19h1"))]
+    /// Added in schema 2.2.
     /// Registers a guest PFN to trigger an event on writes. The value of the write
     /// will be discarded.
     pub fn register_doorbell_page(
@@ -295,7 +296,7 @@ impl HdvPciDeviceBase {
         )
     }
 
-    #[cfg(any(feature = "19h1"))]
+    /// Added in schema 2.2.
     /// Unregisters a guest physical page registered via `register_doorbell_page`.
     pub fn unregister_doorbell_page(
         &self,
@@ -331,24 +332,24 @@ impl HdvPciDeviceBaseWrapper {
     }
 
     /// Gets the base device with a read lock.
-    pub fn device_base(&self) -> HcsResult<RwLockReadGuard<HdvPciDeviceBase>> {
+    pub fn device_base(&self) -> HcsResult<RwLockReadGuard<'_, HdvPciDeviceBase>> {
         self.base
             .as_ref()
-            .ok_or(ResultCode::UnknownHResult(winapi::shared::winerror::E_FAIL))
+            .ok_or(Error::new(codes::E_FAIL))
             .map_err(|hresult| hresult)?
             .read()
-            .map_err(|_| ResultCode::UnknownHResult(winapi::shared::winerror::E_FAIL))
+            .map_err(|_| Error::new(codes::E_FAIL))
     }
 
     /// Gets the base device with a write lock.
     /// This is not really necessary, but useful nonetheless.
-    pub fn device_base_mut(&mut self) -> HcsResult<RwLockWriteGuard<HdvPciDeviceBase>> {
+    pub fn device_base_mut(&mut self) -> HcsResult<RwLockWriteGuard<'_, HdvPciDeviceBase>> {
         self.base
             .as_mut()
-            .ok_or(ResultCode::UnknownHResult(winapi::shared::winerror::E_FAIL))
+            .ok_or(Error::new(codes::E_FAIL))
             .map_err(|hresult| hresult)?
             .write()
-            .map_err(|_| ResultCode::UnknownHResult(winapi::shared::winerror::E_FAIL))
+            .map_err(|_| Error::new(codes::E_FAIL))
     }
 }
 

@@ -9,28 +9,18 @@
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for AttachmentType {
-    fn default() -> Self {
-        AttachmentType::VirtualDisk
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum AttachmentType {
+    #[default]
     VirtualDisk,
     Iso,
     PassThru,
 }
 
-impl std::default::Default for CachingMode {
-    fn default() -> Self {
-        CachingMode::Uncached
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum CachingMode {
     /// Use uncached IO to read and write VHD files (default).
+    #[default]
     Uncached,
     /// Use cached IO for all files.
     Cached,
@@ -203,7 +193,7 @@ pub struct Plan9Share {
     #[serde(rename = "Port")]
     pub port: u32,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(default, rename = "AllowedFiles", skip_serializing_if = "is_default")]
     pub allowed_files: Vec<String>,
 }
@@ -223,19 +213,14 @@ pub struct MappedVirtualDisk {
     pub lun: u8,
 }
 
-impl std::default::Default for VirtualPMemImageFormat {
-    fn default() -> Self {
-        VirtualPMemImageFormat::Vhdx
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum VirtualPMemImageFormat {
+    #[default]
     Vhdx,
     Vhd1,
 }
 
-#[cfg(feature = "19h1")]
+/// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtualPMemMapping {
     #[serde(rename = "HostPath")]
@@ -256,23 +241,18 @@ pub struct VirtualPMemDevice {
     #[serde(default, rename = "ImageFormat", skip_serializing_if = "is_default")]
     pub image_format: VirtualPMemImageFormat,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(default, rename = "SizeBytes", skip_serializing_if = "is_default")]
     pub size_bytes: u64,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(default, rename = "Mappings", skip_serializing_if = "is_default")]
     pub mappings: std::collections::HashMap<u64, VirtualPMemMapping>,
 }
 
-impl std::default::Default for VirtualPMemBackingType {
-    fn default() -> Self {
-        VirtualPMemBackingType::Virtual
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum VirtualPMemBackingType {
+    #[default]
     Virtual,
     Physical,
 }

@@ -101,15 +101,10 @@ pub struct ProcessParameters {
     pub use_legacy_console: bool,
 }
 
-impl std::default::Default for ModifyOperation {
-    fn default() -> Self {
-        ModifyOperation::ConsoleSize
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum ModifyOperation {
     /// Update the console size
+    #[default]
     ConsoleSize,
     /// Close one or all of the std handles
     CloseHandle,
@@ -124,14 +119,9 @@ pub struct ConsoleSize {
     pub width: u16,
 }
 
-impl std::default::Default for StdHandle {
-    fn default() -> Self {
-        StdHandle::StdIn
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub enum StdHandle {
+    #[default]
     StdIn,
     StdOut,
     StdErr,

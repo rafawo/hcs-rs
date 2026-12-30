@@ -6,8 +6,8 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+use crate::schema::utils::Guid;
 use crate::schema::utils::is_default;
-use crate::schema::utils::GuidSerde;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -66,7 +66,7 @@ pub struct HvSocketSystemConfig {
         rename = "ServiceTable",
         skip_serializing_if = "std::collections::HashMap::is_empty"
     )]
-    pub service_table: std::collections::HashMap<GuidSerde, HvSocketServiceConfig>,
+    pub service_table: std::collections::HashMap<Guid, HvSocketServiceConfig>,
 }
 
 #[cfg(test)]
@@ -89,12 +89,14 @@ mod tests {
 
     #[test]
     fn hvsocket_service_config_with_strings() {
-        assert_eq!(&serde_json::to_string(&HvSocketServiceConfig {
-            bind_security_descriptor: Some(String::from("SomeBindSecurityDescriptor")),
-            connect_security_descriptor: Some(String::from("SomeConnectSecurityDescriptor")),
-            allow_wildcard_binds: true,
-        }).unwrap(),
-        r#"{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true}"#
+        assert_eq!(
+            &serde_json::to_string(&HvSocketServiceConfig {
+                bind_security_descriptor: Some(String::from("SomeBindSecurityDescriptor")),
+                connect_security_descriptor: Some(String::from("SomeConnectSecurityDescriptor")),
+                allow_wildcard_binds: true,
+            })
+            .unwrap(),
+            r#"{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true}"#
         );
     }
 
@@ -113,10 +115,10 @@ mod tests {
 
     #[test]
     fn hvsocket_system_config_with_strings() {
-        let mut service_table: std::collections::HashMap<GuidSerde, HvSocketServiceConfig> =
+        let mut service_table: std::collections::HashMap<Guid, HvSocketServiceConfig> =
             std::collections::HashMap::new();
         service_table.insert(
-            GuidSerde::new(),
+            Guid::NIL,
             HvSocketServiceConfig {
                 bind_security_descriptor: None,
                 connect_security_descriptor: None,
@@ -142,7 +144,11 @@ mod tests {
         .unwrap();
 
         // Unfortunately, serialization of the map is not deterministic and we should take into account both variations
-        assert!(&hvsocket_system_config_string == r#"{"DefaultBindSecurityDescriptor":"SomeBindSecurityDescriptor","DefaultConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","ServiceTable":{"db20fa3e-c476-447f-94a5-51b8322c4c4f":{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true},"00000000-0000-0000-0000-000000000000":{"AllowWildcardBinds":true}}}"#
-        || &hvsocket_system_config_string == r#"{"DefaultBindSecurityDescriptor":"SomeBindSecurityDescriptor","DefaultConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","ServiceTable":{"00000000-0000-0000-0000-000000000000":{"AllowWildcardBinds":true},"db20fa3e-c476-447f-94a5-51b8322c4c4f":{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true}}}"#);
+        assert!(
+            &hvsocket_system_config_string
+                == r#"{"DefaultBindSecurityDescriptor":"SomeBindSecurityDescriptor","DefaultConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","ServiceTable":{"db20fa3e-c476-447f-94a5-51b8322c4c4f":{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true},"00000000-0000-0000-0000-000000000000":{"AllowWildcardBinds":true}}}"#
+                || &hvsocket_system_config_string
+                    == r#"{"DefaultBindSecurityDescriptor":"SomeBindSecurityDescriptor","DefaultConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","ServiceTable":{"00000000-0000-0000-0000-000000000000":{"AllowWildcardBinds":true},"db20fa3e-c476-447f-94a5-51b8322c4c4f":{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true}}}"#
+        );
     }
 }

@@ -10,14 +10,9 @@ use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for State {
-    fn default() -> Self {
-        State::Created
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum State {
+    #[default]
     Created,
     Running,
     Paused,
@@ -25,39 +20,24 @@ pub enum State {
     SavedAsTemplate,
 }
 
-impl std::default::Default for OsType {
-    fn default() -> Self {
-        OsType::Windows
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum OsType {
+    #[default]
     Windows,
     Linux,
 }
 
-impl std::default::Default for SystemType {
-    fn default() -> Self {
-        SystemType::Container
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum SystemType {
+    #[default]
     Container,
     VirtualMachine,
     Host,
 }
 
-impl std::default::Default for NotificationType {
-    fn default() -> Self {
-        NotificationType::None
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum NotificationType {
+    #[default]
     None,
     GracefulExit,
     ForcedExit,
@@ -281,7 +261,7 @@ pub struct Properties {
     pub owner: String,
 
     #[serde(default, rename = "RuntimeId", skip_serializing_if = "is_default")]
-    pub runtime_id: schema::utils::GuidSerde,
+    pub runtime_id: schema::utils::Guid,
 
     #[serde(
         default,
@@ -342,7 +322,7 @@ pub struct SystemExitStatus {
     #[serde(rename = "Status")]
     pub status: i32,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(default, rename = "ExitType", skip_serializing_if = "is_default")]
     pub exit_type: NotificationType,
 }
@@ -362,14 +342,9 @@ pub struct ProcessStatus {
     pub last_wait_result: i32,
 }
 
-impl std::default::Default for WindowsCrashPhase {
-    fn default() -> Self {
-        WindowsCrashPhase::Inactive
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum WindowsCrashPhase {
+    #[default]
     Inactive,
     CrashValues,
     Starting,
@@ -427,7 +402,7 @@ pub struct CrashReport {
     pub system_id: String,
 
     #[serde(default, rename = "ActivityId", skip_serializing_if = "is_default")]
-    pub activity_id: schema::utils::GuidSerde,
+    pub activity_id: schema::utils::Guid,
 
     #[serde(
         default,

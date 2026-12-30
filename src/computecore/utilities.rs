@@ -11,12 +11,12 @@
 // TODO:rafawo Change the implementations in this file to use strongly typed representations
 // of the JSON API surface of HCS instead of using straight raw strings.
 
+use crate::HcsResult;
 use crate::compute::defs::*;
 use crate::compute::{HcsSafeHandle, HcsWrappedHandleDropPolicy};
 use crate::computecore;
 use crate::hypervdevicevirtualization::utilities::HdvHost;
-use crate::HcsResult;
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 pub const INFINITE: DWord = winapi::um::winbase::INFINITE;
 pub const GENERIC_ALL: DWord = winapi::um::winnt::GENERIC_ALL;

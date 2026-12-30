@@ -7,8 +7,8 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 pub mod resources {
+    use crate::schema::utils::Guid;
     use crate::schema::utils::is_default;
-    use crate::schema::utils::GuidSerde;
     use serde::{Deserialize, Serialize};
 
     #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -20,28 +20,18 @@ pub mod resources {
         pub bandwidth_maximum: u64,
     }
 
-    impl std::default::Default for CacheMode {
-        fn default() -> Self {
-            CacheMode::Disabled
-        }
-    }
-
-    #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+    #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
     pub enum CacheMode {
+        #[default]
         Disabled,
         Enabled,
         Private,
         PrivateAllowSharing,
     }
 
-    impl std::default::Default for PathType {
-        fn default() -> Self {
-            PathType::AbsolutePath
-        }
-    }
-
-    #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+    #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
     pub enum PathType {
+        #[default]
         AbsolutePath,
         VirtualSmbShareName,
     }
@@ -49,7 +39,7 @@ pub mod resources {
     #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
     pub struct Layer {
         #[serde(rename = "Id")]
-        pub id: GuidSerde,
+        pub id: Guid,
 
         #[serde(rename = "Path")]
         pub path: String,
@@ -113,20 +103,22 @@ pub mod resources {
         fn layer() {
             assert_eq!(
                 &serde_json::to_string(&Layer {
-                    id: GuidSerde::new(),
+                    id: Guid::NIL,
                     path: String::from("some\\path"),
                     path_type: PathType::AbsolutePath,
                     cache: None,
-                }).unwrap(),
+                })
+                .unwrap(),
                 r#"{"Id":"00000000-0000-0000-0000-000000000000","Path":"some\\path","PathType":"AbsolutePath"}"#
             );
             assert_eq!(
                 &serde_json::to_string(&Layer {
-                    id: GuidSerde::new(),
+                    id: Guid::NIL,
                     path: String::from("some\\path"),
                     path_type: PathType::VirtualSmbShareName,
                     cache: Some(CacheMode::Enabled),
-                }).unwrap(),
+                })
+                .unwrap(),
                 r#"{"Id":"00000000-0000-0000-0000-000000000000","Path":"some\\path","PathType":"VirtualSmbShareName","Cache":"Enabled"}"#
             );
         }

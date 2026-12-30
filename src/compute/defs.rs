@@ -8,7 +8,7 @@
 
 //! Rust abstractions for the public types and definitions used by the Host Compute APIs.
 
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 #[allow(overflowing_literals)]
 pub const HCS_E_PROCESS_INFO_NOT_AVAILABLE: HResult = 0x8037011D;

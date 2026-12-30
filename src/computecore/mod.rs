@@ -5,25 +5,33 @@
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+// Temporary: this module still uses the hand-written bindings and is
+// rewritten on windows-sys, with documented unsafe blocks, before 0.10.0 is
+// released.
+#![allow(
+    unsafe_op_in_unsafe_fn,
+    non_snake_case,
+    dead_code,
+    clippy::all,
+    clippy::undocumented_unsafe_blocks
+)]
 
 //! Rust abstractions of the computecore APIs.
 //! These are Rust idiomatic equivalents of the C bindings.
 
-#[cfg(not(feature = "bindings"))]
 pub(crate) mod bindings;
-#[cfg(feature = "bindings")]
-pub mod bindings;
 
 #[cfg(feature = "utilities")]
 pub mod utilities;
 
-use crate::compute::defs::*;
-use crate::compute::errorcodes::{hresult_to_result_code, ResultCode};
-use crate::computecore::bindings::*;
 use crate::HcsResult;
+use crate::compute::defs::*;
+use crate::compute::errorcodes::hresult_to_result_code;
+use crate::computecore::bindings::*;
 use widestring::WideCString;
-use winutils_rs::utilities::LocalWString;
-use winutils_rs::windefs::*;
+use winerror_rs::{Error, codes};
+use winutils_legacy::utilities::LocalWString;
+use winutils_legacy::windefs::*;
 
 /// Enumerates all compute systems visible to the caller.
 pub fn enumerate_compute_systems(
@@ -54,7 +62,7 @@ pub fn create_operation(
     unsafe {
         match HcsCreateOperation(context, callback) {
             handle if handle != std::ptr::null_mut() => Ok(handle),
-            _ => Err(ResultCode::Unexpected),
+            _ => Err(Error::new(codes::E_UNEXPECTED)),
         }
     }
 }
@@ -89,7 +97,7 @@ pub fn get_compute_system_from_operation(
     unsafe {
         match HcsGetComputeSystemFromOperation(operation) {
             handle if handle != std::ptr::null_mut() => Ok(handle),
-            _ => Err(ResultCode::HcsSystemNotFound),
+            _ => Err(Error::new(codes::HCS_E_SYSTEM_NOT_FOUND)),
         }
     }
 }
@@ -99,7 +107,7 @@ pub fn get_process_from_operation(operation: HcsOperationHandle) -> HcsResult<Hc
     unsafe {
         match HcsGetProcessFromOperation(operation) {
             handle if handle != std::ptr::null_mut() => Ok(handle),
-            _ => Err(ResultCode::Unexpected),
+            _ => Err(Error::new(codes::E_UNEXPECTED)),
         }
     }
 }
@@ -256,7 +264,7 @@ pub fn create_compute_system(
 /// # Note
 /// Requested access must be a valid `ACCESS_MASK` DWORD value.
 /// `GENERIC_ALL` (0x10000000) is the most common access level to request.
-/// Refer to https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/262970b7-cd4a-41f4-8c4d-5a27f0092aaa
+/// Refer to <https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/262970b7-cd4a-41f4-8c4d-5a27f0092aaa>
 pub fn open_compute_system(id: &str, requested_access: DWord) -> HcsResult<HcsSystemHandle> {
     let mut compute_system_handle: HcsSystemHandle = std::ptr::null_mut();
 
@@ -550,7 +558,7 @@ pub fn create_process(
 /// # Note
 /// Requested access must be a valid `ACCESS_MASK` DWORD value.
 /// `GENERIC_ALL` (0x10000000) is the most common access level to request.
-/// Refer to https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/262970b7-cd4a-41f4-8c4d-5a27f0092aaa
+/// Refer to <https://docs.microsoft.com/en-us/openspecs/windows_protocols/ms-samr/262970b7-cd4a-41f4-8c4d-5a27f0092aaa>
 pub fn open_process(
     compute_system: HcsSystemHandle,
     process_id: DWord,
@@ -741,7 +749,7 @@ pub fn modify_service_settings(settings: &str) -> HcsResult<String> {
 /// Submits a **Windows Error Reporting** report, described by the supplied JSON document.
 ///
 /// # Note
-/// Refer to https://docs.microsoft.com/en-us/windows/desktop/wer/windows-error-reporting
+/// Refer to <https://docs.microsoft.com/en-us/windows/desktop/wer/windows-error-reporting>
 /// for detailed information about WER.
 pub fn submit_wer_report(settings: &str) -> HcsResult<()> {
     unsafe {

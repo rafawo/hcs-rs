@@ -17,7 +17,7 @@ pub struct Devices {
     #[serde(default, rename = "ComPorts", skip_serializing_if = "is_default")]
     pub com_ports: std::collections::HashMap<u32, schema::virtual_machines::resources::ComPort>,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(default, rename = "VirtioSerial", skip_serializing_if = "is_default")]
     pub virtio_serial: Option<schema::virtual_machines::resources::VirtioSerial>,
 
@@ -89,15 +89,10 @@ pub struct Devices {
     pub kernel_integration: Option<schema::virtual_machines::resources::KernelIntegration>,
 }
 
-impl std::default::Default for AppContainerLaunchType {
-    fn default() -> Self {
-        AppContainerLaunchType::Default
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum AppContainerLaunchType {
     /// Use None or global setting.
+    #[default]
     Default,
 
     /// Launch VMWP normally.
@@ -113,14 +108,9 @@ pub struct LaunchOptions {
     pub launch_type: AppContainerLaunchType,
 }
 
-impl std::default::Default for ProcessDumpType {
-    fn default() -> Self {
-        ProcessDumpType::None
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum ProcessDumpType {
+    #[default]
     None,
     Heap,
     Mini,

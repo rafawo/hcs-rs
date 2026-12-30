@@ -9,15 +9,10 @@
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for SaveType {
-    fn default() -> Self {
-        SaveType::ToFile
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum SaveType {
     /// The system's memory and device states are saved to the runtime state file.
+    #[default]
     ToFile,
     /// The system's device state is saved to the runtime state file. The system
     /// is then placed in a state such that other systems can be cloned from it.
@@ -35,29 +30,19 @@ pub struct SaveOptions {
     pub saved_state_filepath: String,
 }
 
-impl std::default::Default for PauseSuspensionLevel {
-    fn default() -> Self {
-        PauseSuspensionLevel::Suspend
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum PauseSuspensionLevel {
+    #[default]
     Suspend,
     MemoryLow,
     MemoryMedium,
     MemoryHigh,
 }
 
-impl std::default::Default for PauseReason {
-    fn default() -> Self {
-        PauseReason::None
-    }
-}
-
 // Pause reason that is indicated to components running in the Virtual Machine.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum PauseReason {
+    #[default]
     None,
     Save,
     Template,
@@ -94,14 +79,9 @@ pub struct ExportLayerOptions {
     pub is_writable_layer: bool,
 }
 
-impl std::default::Default for OsLayerType {
-    fn default() -> Self {
-        OsLayerType::Container
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum OsLayerType {
+    #[default]
     Container,
     Vm,
 }
@@ -119,14 +99,9 @@ pub struct OsLayerOptions {
     pub disable_ci_cache_optimization: bool,
 }
 
-impl std::default::Default for ProcessSignal {
-    fn default() -> Self {
-        ProcessSignal::CtrlC
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum ProcessSignal {
+    #[default]
     CtrlC,
     CtrlBreak,
     CtrlClose,

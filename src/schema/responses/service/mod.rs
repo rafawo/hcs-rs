@@ -36,15 +36,10 @@ pub struct QoSCapabilities {
     pub processor_qo_s_supported: bool,
 }
 
-impl std::default::Default for EventDataType {
-    fn default() -> Self {
-        EventDataType::Empty
-    }
-}
-
 // Data types for event data elements, based on EVT_VARIANT_TYPE
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum EventDataType {
+    #[default]
     Empty,
     String,
     AnsiString,
@@ -83,7 +78,7 @@ pub struct ErrorEvent {
     pub stack_trace: String,
 
     #[serde(rename = "Provider")]
-    pub provider: schema::utils::GuidSerde,
+    pub provider: schema::utils::Guid,
 
     #[serde(rename = "EventId")]
     pub event_id: u16,

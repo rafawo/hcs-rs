@@ -5,21 +5,28 @@
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+// Temporary: this module still uses the hand-written bindings and is
+// rewritten on windows-sys, with documented unsafe blocks, before 0.10.0 is
+// released.
+#![allow(
+    unsafe_op_in_unsafe_fn,
+    non_snake_case,
+    dead_code,
+    clippy::all,
+    clippy::undocumented_unsafe_blocks
+)]
 
 //! Rust abstractions of the computestorage APIs.
 //! These are Rust idiomatic equivalents of the C bindings.
 
-#[cfg(not(feature = "bindings"))]
 pub(crate) mod bindings;
-#[cfg(feature = "bindings")]
-pub mod bindings;
 
+use crate::HcsResult;
 use crate::compute::errorcodes::hresult_to_result_code;
 use crate::computestorage::bindings::*;
-use crate::HcsResult;
 use widestring::WideCString;
-use winutils_rs::utilities::CoTaskMemWString;
-use winutils_rs::windefs::*;
+use winutils_legacy::utilities::CoTaskMemWString;
+use winutils_legacy::windefs::*;
 
 /// Imports a container layer.
 pub fn import_layer(path: &str, source_folder_path: &str, layer_data: &str) -> HcsResult<()> {

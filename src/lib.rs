@@ -1,4 +1,4 @@
-// Copyright (c) 2019-2020 Rafael Alcaraz Mercado. All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,10 +6,23 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! Rust wrappers of the Windows Host Compute Service (HCS) and Host Compute
+//! Network (HCN) APIs, and the typed JSON schema documents they take and
+//! return.
+//!
+//! The API modules are Windows only. The `schema` and `netschema` modules,
+//! behind the default `schema` feature, are portable, so documents can be
+//! built and tested on any OS. Every error is a [`winerror_rs::Error`].
+
+#[cfg(windows)]
 pub mod compute;
+#[cfg(windows)]
 pub mod computecore;
+#[cfg(windows)]
 pub mod computenetwork;
+#[cfg(windows)]
 pub mod computestorage;
+#[cfg(windows)]
 pub mod hypervdevicevirtualization;
 
 #[cfg(feature = "schema")]
@@ -18,4 +31,7 @@ pub mod netschema;
 #[cfg(feature = "schema")]
 pub mod schema;
 
-pub type HcsResult<T> = Result<T, compute::errorcodes::ResultCode>;
+/// The result of an HCS call. Errors are [`winerror_rs::Error`], which
+/// carries the `HRESULT` and, where HCS returns one, the result document as
+/// its detail.
+pub type HcsResult<T> = winerror_rs::Result<T>;

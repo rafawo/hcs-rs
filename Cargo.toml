@@ -1,31 +1,49 @@
 [package]
 name = "hcs-rs"
-version = "0.9.1"
+version = "0.10.0"
 authors = ["rafawo <rafawo1@hotmail.com>"]
-license = "MIT/Apache-2.0"
-edition = "2018"
-description = "Rust abstractions for HCS APIs."
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Safe, idiomatic Rust wrappers of the Windows Host Compute Service (HCS) and Host Compute Network (HCN) APIs, with typed schema documents."
 repository = "https://github.com/rafawo/hcs-rs"
+documentation = "https://docs.rs/hcs-rs"
 readme = "README.md"
-keywords = ["windows", "hcs", "host_compute_service", "hyper-v", "windows-containers"]
-categories = ["api-bindings", "os::windows-apis"]
+keywords = ["windows", "hcs", "hyper-v", "containers", "virtualization"]
+categories = ["api-bindings", "os::windows-apis", "virtualization"]
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
 
 [features]
-bindings = []
-schema = [ "serde", "serde_json", "chrono", "base64", "hex" ]
-19h1 = []
-vb = []
+default = ["schema"]
+# The typed HCS and HCN schema documents. Portable: builds and tests on any OS.
+schema = ["dep:serde", "dep:serde_json", "dep:chrono", "dep:base64", "dep:hex", "winutils-rs/serde"]
+# Self-closing wrappers for compute systems, processes and HDV devices. Being
+# replaced by the owned handle types, which become the default API.
 utilities = []
 
 [dependencies]
-chrono = { version = "0.4.7", features = ["serde"], optional = true }
-base64 = { version = "0.10.1", optional = true }
-hex = { version = "0.3.2", optional = true }
-serde = { version = "1.0.98", features = ["derive"], optional = true }
-serde_json = { version = "1.0.40", optional = true }
-widestring = "0.4.0"
-winapi = { version = "0.3.6", features = [
-    "combaseapi",
-    "winbase",
-] }
-winutils-rs = "0.2.1"
+base64 = { version = "0.22", optional = true }
+chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
+hex = { version = "0.4", optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
+serde_json = { version = "1", optional = true }
+winerror-rs = "0.1"
+winutils-rs = "0.3"
+
+[target.'cfg(windows)'.dependencies]
+widestring = "0.4"
+winapi = { version = "0.3", features = ["combaseapi", "winbase"] }
+# The API modules still use the 0.2 Win32 type aliases until they move to
+# windows-sys.
+winutils_legacy = { package = "winutils-rs", version = "0.2.1" }
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
