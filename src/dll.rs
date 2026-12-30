@@ -92,6 +92,16 @@ impl Dll {
     }
 }
 
+#[cfg(test)]
+impl Dll {
+    /// Whether the DLL exports `name`. Fails if the DLL can't be loaded.
+    pub(crate) fn exports(&self, name: &str) -> Result<bool> {
+        let library = self.library()?;
+        // SAFETY: the pointer is only compared, never called.
+        Ok(unsafe { library.symbol::<unsafe extern "system" fn()>(name) }.is_ok())
+    }
+}
+
 /// Declares crate-private wrappers that call DLL functions loaded at run time.
 ///
 /// Each wrapper is an `unsafe fn` with the same parameters as the export, and

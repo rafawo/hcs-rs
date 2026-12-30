@@ -22,9 +22,6 @@ all-features = true
 default = ["schema"]
 # The typed HCS and HCN schema documents. Portable: builds and tests on any OS.
 schema = ["dep:serde", "dep:serde_json", "dep:chrono", "dep:base64", "dep:hex", "winutils-rs/serde"]
-# Self-closing wrappers for HDV devices. Being replaced by owned handle types,
-# which become the default API.
-utilities = []
 
 [dependencies]
 bitflags = "2"
@@ -43,12 +40,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_Com",
     "Win32_System_HostComputeNetwork",
     "Win32_System_HostComputeSystem",
+    "Win32_System_Hypervisor",
 ] }
-widestring = "0.4"
-winapi = { version = "0.3", features = ["combaseapi", "winbase"] }
-# The API modules still use the 0.2 Win32 type aliases until they move to
-# windows-sys.
-winutils_legacy = { package = "winutils-rs", version = "0.2.1" }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Creates and attaches the VHDs the storage tests format.

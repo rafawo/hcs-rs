@@ -10,6 +10,7 @@ Done so far:
 - Errors are `winerror_rs::Error`.
 - `computecore` uses owned handle types, loads computecore.dll at run time, and wraps every computecore function, including the six that were missing. `computestorage` does the same, and adds `HcsSetupBaseOSVolume`, the seventh.
 - `computenetwork` uses owned handle types and run-time loading too, and wraps every computenetwork.dll function, including guest network services, port reservations, endpoint addresses and stats.
+- `hypervdevicevirtualization` loads vmdevicehost.dll at run time and wraps all of its functions. Devices implement a safe `PciDevice` trait, the host tears down on drop, and guest memory is read and written as bytes. The legacy `compute` module, the `utilities` feature and the winapi, widestring and winutils-rs 0.2 dependencies are gone.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal
