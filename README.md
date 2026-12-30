@@ -76,6 +76,7 @@ Breaking changes:
 - `computecore` is rewritten around owned types. `ComputeSystem`, `Process` and `Operation` close their handles on drop, take and return `&str` and `Path`, and return the HCS result document as a `String`, or as the error's detail on failure. Every call has a blocking form, such as `system.start(None)`, and a `*_with` form that takes an `Operation` to wait on later, cancel, or be called back on. The free functions taking raw handles, `HcsSafeHandle`, `HcsWrappedHandleDropPolicy` and `computecore::utilities` are gone. In 0.9 terms: `HcsSystem`, `HcsProcess` and `HcsOperation` become `ComputeSystem`, `Process` and `Operation`; `set_handle_policy(Ignore)` becomes `into_raw`; `wrap_handle` becomes the unsafe `from_raw`, or `borrow_raw` for a handle someone else owns; `get_result` becomes `result`, and `wait_for_result(ms)` becomes `wait(Some(duration))`.
 - Callbacks are closures. `Operation::with_completion` runs once when the call completes; `ComputeSystem::set_callback` and `Process::set_callback` receive an `Event` with its `EventKind` and JSON data. A panic in a callback is caught.
 - The `utilities` feature now only holds the HDV helpers.
+- `computenetwork` is rewritten around owned types: `Network`, `Endpoint`, `Namespace`, `LoadBalancer` and `GuestNetworkService` close on drop and have `create`, `open`, `enumerate`, `modify`, `properties` and `delete`. An endpoint is created with `network.create_endpoint`. IDs are `Guid`, a `None` query means the default `HostComputeQuery`, and the HCN error record is the error's detail. Notification callbacks are closures that unregister when their `NotificationCallback` is dropped. The free functions, `computenetwork::defs` and the `*Handle` aliases are gone.
 - `computestorage` takes `&Path` for every path and `BorrowedHandle` for VHD handles, takes optional options documents as `Option<&str>`, and returns `layer_vhd_mount_path` (was `get_layer_vhd_mount_path`) as a `PathBuf`.
 
 Other changes:
@@ -85,7 +86,8 @@ Other changes:
 - GitHub Actions CI: tests on Linux and Windows, clippy, rustdoc and the minimum Rust version.
 - Licensed MIT OR Apache-2.0 in the manifest, matching the license files.
 - computecore.dll is loaded, and its functions looked up, at run time. A program using hcs-rs starts on any Windows build; a function that build lacks fails with `ERROR_PROC_NOT_FOUND`, and a host without the DLL fails with `ERROR_MOD_NOT_FOUND`, each with a detail naming what is missing.
-- computestorage.dll is loaded at run time too, and `computestorage::setup_base_os_volume` is new.
+- New in `computenetwork`: `Endpoint::addresses` and `Endpoint::stats`, guest network services with port reservations, and `guest_network_port_reservations`.
+- computenetwork.dll and computestorage.dll are loaded at run time too, and `computestorage::setup_base_os_volume` is new.
 - New in `computecore`: `ComputeSystem::wait_for_exit`, `Process::wait_for_exit`, `crash`, `grant_vm_group_access`, `revoke_vm_group_access`, `processor_compatibility_from_saved_state`, the `*_in_namespace` calls, `Operation::add_resource` and `Operation::with_notifications`.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

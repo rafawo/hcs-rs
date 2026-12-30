@@ -40,6 +40,8 @@ winutils-rs = "0.3"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_HostComputeNetwork",
     "Win32_System_HostComputeSystem",
 ] }
 widestring = "0.4"
