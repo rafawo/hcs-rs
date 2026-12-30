@@ -38,6 +38,9 @@ pub mod schema;
 #[cfg(all(windows, feature = "storage"))]
 pub mod storage;
 
+#[cfg(feature = "layers")]
+pub mod layers;
+
 /// The result of an HCS call. Errors are [`winerror_rs::Error`], which
 /// carries the `HRESULT` and, where HCS returns one, the result document as
 /// its detail.

@@ -1,0 +1,474 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Writing layer files on Windows: opening paths relative to the layer
+//! folder without following links, restoring backup streams, hard links,
+//! and the privileges this needs.
+
+use core::ffi::c_void;
+use core::ptr;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+
+use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+use windows_sys::Wdk::Storage::FileSystem::{
+    FILE_CREATE, FILE_DIRECTORY_FILE, FILE_LINK_INFORMATION, FILE_NON_DIRECTORY_FILE, FILE_OPEN,
+    FILE_OPEN_FOR_BACKUP_INTENT, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT,
+    FileLinkInformation, NtCreateFile, NtSetInformationFile,
+};
+use windows_sys::Win32::Foundation::{
+    ERROR_NOT_ALL_ASSIGNED, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, LUID, NTSTATUS,
+    OBJ_CASE_INSENSITIVE, UNICODE_STRING,
+};
+use windows_sys::Win32::Security::{
+    AdjustTokenPrivileges, ImpersonateSelf, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW,
+    RevertToSelf, SE_BACKUP_NAME, SE_PRIVILEGE_ENABLED, SE_RESTORE_NAME, SE_SECURITY_NAME,
+    SecurityImpersonation, TOKEN_ADJUST_PRIVILEGES, TOKEN_PRIVILEGES, TOKEN_QUERY,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BackupWrite, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
+    FileBasicInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
+    SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+use winerror_rs::{Error, HResult, Result};
+
+use super::format::{BasicInfo, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
+use crate::ffi::WideArg;
+
+/// `ACCESS_SYSTEM_SECURITY`: read and write the SACL.
+const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+
+fn nt(status: NTSTATUS, what: &str, name: &str) -> Result<()> {
+    if status >= 0 {
+        Ok(())
+    } else {
+        Err(Error::with_detail(
+            HResult::from_nt(status),
+            format!("{what} {name}"),
+        ))
+    }
+}
+
+/// Runs `f` with the backup, restore and security privileges enabled on
+/// this thread only, by impersonating the process's own token.
+pub(crate) fn with_backup_privileges<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    // SAFETY: no pointers; it gives this thread an impersonation token.
+    if unsafe { ImpersonateSelf(SecurityImpersonation) } == 0 {
+        return Err(Error::from_last_error());
+    }
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // SAFETY: undoes the ImpersonateSelf above, on the same thread.
+            unsafe { RevertToSelf() };
+        }
+    }
+    let _revert = Revert;
+
+    let mut token: HANDLE = ptr::null_mut();
+    // SAFETY: the pseudo handle names this thread; `token` is a valid out
+    // pointer.
+    if unsafe {
+        OpenThreadToken(
+            GetCurrentThread(),
+            TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY,
+            1,
+            &mut token,
+        )
+    } == 0
+    {
+        return Err(Error::from_last_error());
+    }
+    // SAFETY: the token was just opened and is owned here.
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    for name in [SE_BACKUP_NAME, SE_RESTORE_NAME, SE_SECURITY_NAME] {
+        let mut luid = LUID {
+            LowPart: 0,
+            HighPart: 0,
+        };
+        // SAFETY: the name is a NUL-terminated constant.
+        if unsafe { LookupPrivilegeValueW(ptr::null(), name, &mut luid) } == 0 {
+            return Err(Error::from_last_error());
+        }
+        let privileges = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES {
+                Luid: luid,
+                Attributes: SE_PRIVILEGE_ENABLED,
+            }],
+        };
+        // SAFETY: the token is open with TOKEN_ADJUST_PRIVILEGES; one
+        // privilege is passed and no previous state asked for.
+        let adjusted = unsafe {
+            AdjustTokenPrivileges(
+                token.as_raw_handle(),
+                0,
+                &privileges,
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        // SAFETY: reads this thread's last error.
+        let last = unsafe { GetLastError() };
+        if adjusted == 0 || last == ERROR_NOT_ALL_ASSIGNED {
+            return Err(Error::with_detail(
+                HResult::from_win32(if adjusted == 0 {
+                    last
+                } else {
+                    ERROR_NOT_ALL_ASSIGNED
+                }),
+                "importing a layer needs the backup, restore and security privileges (run as administrator)",
+            ));
+        }
+    }
+    f()
+}
+
+/// Sets the times and attributes of `handle`. The reparse point attribute
+/// is left to the reparse data itself.
+pub(crate) fn set_basic_info(handle: &OwnedHandle, info: &BasicInfo) -> Result<()> {
+    let raw = FILE_BASIC_INFO {
+        CreationTime: info.creation_time,
+        LastAccessTime: info.last_access_time,
+        LastWriteTime: info.last_write_time,
+        ChangeTime: info.change_time,
+        FileAttributes: info.attributes & !FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+    // SAFETY: the handle is open with FILE_WRITE_ATTRIBUTES and `raw` is a
+    // FILE_BASIC_INFO of the size passed.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&raw as *const FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(Error::from_last_error());
+    }
+    Ok(())
+}
+
+fn attributes(handle: &OwnedHandle) -> Result<u32> {
+    let mut info = FILE_BASIC_INFO::default();
+    // SAFETY: `info` is a writable FILE_BASIC_INFO of the size passed.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle.as_raw_handle(),
+            FileBasicInfo,
+            (&mut info as *mut FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(Error::from_last_error());
+    }
+    Ok(info.FileAttributes)
+}
+
+/// The layer folder, which every entry is opened relative to.
+pub(crate) struct Root {
+    handle: OwnedHandle,
+}
+
+/// How [`Root::open`] opens the last component.
+#[derive(Clone, Copy)]
+pub(crate) enum Open {
+    /// Create a new file or directory with these attributes; fail if it
+    /// exists.
+    Create { attributes: u32 },
+    /// Open an existing directory to update its attributes.
+    Directory,
+    /// Open an existing file or directory to link to it.
+    LinkTarget,
+}
+
+impl Root {
+    pub(crate) fn open(path: &Path) -> Result<Self> {
+        let wide = WideArg::path(path);
+        // SAFETY: the path is NUL-terminated; a directory needs
+        // FILE_FLAG_BACKUP_SEMANTICS.
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                ptr::null(),
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS,
+                ptr::null_mut(),
+            )
+        };
+        if handle as isize == -1 {
+            return Err(
+                Error::from_last_error().set_detail(format!("could not open {}", path.display()))
+            );
+        }
+        // SAFETY: the handle was just opened and is owned here.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+        Ok(Self { handle })
+    }
+
+    /// Opens `components` (already checked by `split_name`) relative to the
+    /// layer folder. Every parent is opened without following reparse
+    /// points and must not be one, so no entry can be placed outside the
+    /// layer through a link the archive made earlier.
+    pub(crate) fn open_relative(&self, components: &[&str], open: Open) -> Result<OwnedHandle> {
+        let (last, parents) = components.split_last().expect("names have a component");
+        let mut parent: Option<OwnedHandle> = None;
+        for component in parents {
+            let dir = self.nt_open(
+                parent.as_ref().unwrap_or(&self.handle),
+                component,
+                FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+            )?;
+            if attributes(&dir)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                return Err(Error::with_detail(
+                    winerror_rs::codes::E_ACCESSDENIED,
+                    format!(
+                        "{} is a link; nothing is written through it",
+                        components.join("/")
+                    ),
+                ));
+            }
+            parent = Some(dir);
+        }
+        let parent = parent.as_ref().unwrap_or(&self.handle);
+        match open {
+            Open::Create { attributes } => {
+                let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+                let create_attributes =
+                    attributes & !(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+                self.nt_open(
+                    parent,
+                    last,
+                    GENERIC_READ
+                        | GENERIC_WRITE
+                        | WRITE_DAC
+                        | WRITE_OWNER
+                        | ACCESS_SYSTEM_SECURITY
+                        | SYNCHRONIZE,
+                    create_attributes,
+                    FILE_CREATE,
+                    if is_dir {
+                        FILE_DIRECTORY_FILE
+                    } else {
+                        FILE_NON_DIRECTORY_FILE
+                    },
+                )
+            }
+            Open::Directory => self.nt_open(
+                parent,
+                last,
+                FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_OPEN,
+                FILE_DIRECTORY_FILE,
+            ),
+            Open::LinkTarget => self.nt_open(
+                parent,
+                last,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_OPEN,
+                0,
+            ),
+        }
+    }
+
+    /// Opens the parent folder of `components` for creating a link in it.
+    fn open_parent(&self, components: &[&str]) -> Result<Option<OwnedHandle>> {
+        match components.split_last() {
+            Some((_, [])) | None => Ok(None),
+            Some((_, parents)) => {
+                let dir = self.open_relative(parents, Open::LinkTarget)?;
+                if attributes(&dir)? & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+                    return Err(Error::with_detail(
+                        winerror_rs::codes::E_ACCESSDENIED,
+                        format!(
+                            "{} is a link; nothing is written through it",
+                            parents.join("/")
+                        ),
+                    ));
+                }
+                Ok(Some(dir))
+            }
+        }
+    }
+
+    fn nt_open(
+        &self,
+        parent: &OwnedHandle,
+        name: &str,
+        access: u32,
+        attributes: u32,
+        disposition: u32,
+        options: u32,
+    ) -> Result<OwnedHandle> {
+        let mut wide: Vec<u16> = name.encode_utf16().collect();
+        let bytes = u16::try_from(wide.len() * 2).map_err(|_| {
+            Error::with_detail(
+                winerror_rs::codes::E_INVALIDARG,
+                format!("{name} is too long"),
+            )
+        })?;
+        let unicode = UNICODE_STRING {
+            Length: bytes,
+            MaximumLength: bytes,
+            Buffer: wide.as_mut_ptr(),
+        };
+        let object = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32,
+            RootDirectory: parent.as_raw_handle(),
+            ObjectName: &unicode,
+            Attributes: OBJ_CASE_INSENSITIVE,
+            SecurityDescriptor: ptr::null(),
+            SecurityQualityOfService: ptr::null(),
+        };
+        let mut handle: HANDLE = ptr::null_mut();
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: every pointer is valid for the call, and the name is a
+        // single component relative to the open parent handle.
+        let result = unsafe {
+            NtCreateFile(
+                &mut handle,
+                access,
+                &object,
+                &mut status,
+                ptr::null(),
+                attributes,
+                FILE_SHARE_READ,
+                disposition,
+                options
+                    | FILE_OPEN_REPARSE_POINT
+                    | FILE_OPEN_FOR_BACKUP_INTENT
+                    | FILE_SYNCHRONOUS_IO_NONALERT,
+                ptr::null(),
+                0,
+            )
+        };
+        nt(result, "could not open", name)?;
+        // SAFETY: NtCreateFile succeeded, so the handle is open and owned.
+        Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+    }
+
+    /// Creates `name` as a hard link to `target`, both relative to the
+    /// layer folder.
+    pub(crate) fn link(&self, name: &[&str], target: &[&str]) -> Result<()> {
+        let target_handle = self.open_relative(target, Open::LinkTarget)?;
+        let parent = self.open_parent(name)?;
+        let last: Vec<u16> = name
+            .last()
+            .expect("names have a component")
+            .encode_utf16()
+            .collect();
+        // FILE_LINK_INFORMATION ends in a variable-length name.
+        let header = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
+        let size = header + last.len() * 2;
+        let mut buffer = vec![0u64; size.div_ceil(8)];
+        let info = buffer.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
+        // SAFETY: the buffer is 8-byte aligned and large enough for the
+        // header and the name.
+        unsafe {
+            (*info).RootDirectory = parent.as_ref().unwrap_or(&self.handle).as_raw_handle();
+            (*info).FileNameLength = (last.len() * 2) as u32;
+            ptr::copy_nonoverlapping(
+                last.as_ptr(),
+                ptr::addr_of_mut!((*info).FileName).cast(),
+                last.len(),
+            );
+        }
+        let mut status = IO_STATUS_BLOCK::default();
+        // SAFETY: the target handle is open and the information buffer is
+        // `size` bytes.
+        let result = unsafe {
+            NtSetInformationFile(
+                target_handle.as_raw_handle(),
+                &mut status,
+                info.cast_const().cast(),
+                size as u32,
+                FileLinkInformation,
+            )
+        };
+        nt(result, "could not create the hard link", &name.join("/"))
+    }
+}
+
+/// Restores backup stream records to a file with `BackupWrite`.
+pub(crate) struct BackupStream {
+    handle: OwnedHandle,
+    context: *mut c_void,
+}
+
+impl BackupStream {
+    pub(crate) fn new(handle: OwnedHandle) -> Self {
+        Self {
+            handle,
+            context: ptr::null_mut(),
+        }
+    }
+
+    pub(crate) fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+        while !bytes.is_empty() {
+            let chunk = bytes.len().min(1 << 30);
+            let mut written = 0u32;
+            // SAFETY: the handle is open for writing, the buffer has `chunk`
+            // bytes, and `context` is BackupWrite's own state for this file.
+            if unsafe {
+                BackupWrite(
+                    self.handle.as_raw_handle(),
+                    bytes.as_ptr(),
+                    chunk as u32,
+                    &mut written,
+                    0,
+                    1,
+                    &mut self.context,
+                )
+            } == 0
+            {
+                return Err(Error::from_last_error());
+            }
+            if written == 0 {
+                return Err(Error::with_detail(
+                    winerror_rs::codes::E_FAIL,
+                    "BackupWrite wrote nothing",
+                ));
+            }
+            bytes = &bytes[written as usize..];
+        }
+        Ok(())
+    }
+}
+
+impl Drop for BackupStream {
+    fn drop(&mut self) {
+        if !self.context.is_null() {
+            let mut written = 0u32;
+            // SAFETY: a call with bAbort set frees BackupWrite's context.
+            unsafe {
+                BackupWrite(
+                    self.handle.as_raw_handle(),
+                    ptr::null(),
+                    0,
+                    &mut written,
+                    1,
+                    1,
+                    &mut self.context,
+                )
+            };
+        }
+    }
+}
