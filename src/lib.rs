@@ -15,8 +15,6 @@
 //! built and tested on any OS. Every error is a [`winerror_rs::Error`].
 
 #[cfg(windows)]
-pub mod compute;
-#[cfg(windows)]
 pub mod computecore;
 #[cfg(windows)]
 pub mod computenetwork;
