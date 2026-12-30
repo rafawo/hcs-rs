@@ -41,7 +41,7 @@ pub(crate) const BACKUP_DATA: u32 = 1;
 pub(crate) const BACKUP_EA_DATA: u32 = 2;
 pub(crate) const BACKUP_SECURITY_DATA: u32 = 3;
 pub(crate) const BACKUP_ALTERNATE_DATA: u32 = 4;
-pub(crate) const BACKUP_REPARSE_DATA: u32 = 7;
+pub(crate) const BACKUP_REPARSE_DATA: u32 = 8;
 pub(crate) const BACKUP_SPARSE_BLOCK: u32 = 9;
 
 /// `STREAM_SPARSE_ATTRIBUTE`, in `WIN32_STREAM_ID::dwStreamAttributes`.

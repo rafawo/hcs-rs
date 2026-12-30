@@ -43,15 +43,25 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileIdBothDirectoryRestartInfo, FileIdInfo, FileStandardInfo, GetFileInformationByHandleEx,
     OPEN_EXISTING, SYNCHRONIZE, SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
-use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
+use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
 use winerror_rs::{Error, HResult, Result};
 
 use super::format::{BasicInfo, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::ffi::WideArg;
 
-/// `FSCTL_SET_REPARSE_POINT`.
-const FSCTL_SET_REPARSE_POINT: u32 = 0x0009_00A4;
+// The portable format module has its own copies of these.
+const _: () = {
+    use super::format;
+    use windows_sys::Win32::Storage::FileSystem as win32;
+
+    assert!(format::BACKUP_DATA == win32::BACKUP_DATA);
+    assert!(format::BACKUP_EA_DATA == win32::BACKUP_EA_DATA);
+    assert!(format::BACKUP_SECURITY_DATA == win32::BACKUP_SECURITY_DATA);
+    assert!(format::BACKUP_ALTERNATE_DATA == win32::BACKUP_ALTERNATE_DATA);
+    assert!(format::BACKUP_REPARSE_DATA == win32::BACKUP_REPARSE_DATA);
+    assert!(format::BACKUP_SPARSE_BLOCK == win32::BACKUP_SPARSE_BLOCK);
+};
 
 /// `ACCESS_SYSTEM_SECURITY`: read and write the SACL.
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
@@ -433,6 +443,11 @@ impl Root {
         }
     }
 
+    /// The layer folder itself.
+    pub(crate) fn handle(&self) -> &OwnedHandle {
+        &self.handle
+    }
+
     /// The attributes of `components`, or `None` if nothing is there.
     pub(crate) fn attributes(&self, components: &[&str]) -> Result<Option<u32>> {
         match self.open_relative(components, Open::Read) {
@@ -710,31 +725,6 @@ impl BackupStream {
 
     pub(crate) fn handle(&self) -> &OwnedHandle {
         &self.handle
-    }
-
-    /// Sets the file's reparse point (a symbolic link or junction) from a
-    /// REPARSE_DATA_BUFFER. It is set directly rather than through
-    /// `BackupWrite`, so a failure is reported.
-    pub(crate) fn set_reparse_point(&self, buffer: &[u8]) -> Result<()> {
-        let mut returned = 0u32;
-        // SAFETY: the handle is open for writing and the input buffer has
-        // `buffer.len()` bytes; no output buffer is passed.
-        let ok = unsafe {
-            DeviceIoControl(
-                self.handle.as_raw_handle(),
-                FSCTL_SET_REPARSE_POINT,
-                buffer.as_ptr().cast(),
-                buffer.len() as u32,
-                ptr::null_mut(),
-                0,
-                &mut returned,
-                ptr::null_mut(),
-            )
-        };
-        if ok == 0 {
-            return Err(Error::from_last_error());
-        }
-        Ok(())
     }
 
     /// Writes the next bytes of the stream; `what` names the record they

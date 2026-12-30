@@ -167,6 +167,7 @@ pub fn import_layer<P: AsRef<Path>>(
         };
         let mut imported = unpack(archive, &mut target)?;
         imported.has_utility_vm = target.has_utility_vm;
+        target.add_missing_folders()?;
         // Folders that are links were left out while unpacking, so nothing
         // could be written through them.
         for folder in &target.link_folders {
@@ -303,18 +304,6 @@ impl Output {
             Self::Raw(file) => file
                 .write_all(bytes)
                 .map_err(|error| io_error(error, Path::new(what))),
-        }
-    }
-
-    fn set_reparse_point(&mut self, buffer: &[u8]) -> Result<()> {
-        match self {
-            Self::Restore(stream) => stream.set_reparse_point(buffer),
-            Self::Raw(_) => {
-                let header =
-                    format::stream_header(format::BACKUP_REPARSE_DATA, buffer.len() as u64, "");
-                self.write(&header, "link")?;
-                self.write(buffer, "link")
-            }
         }
     }
 }
@@ -465,6 +454,21 @@ fn is_boot_configuration(name: &str) -> bool {
 }
 
 impl ChildLayer {
+    /// Stages the two top folders if the archive had no entry for them:
+    /// `HcsImportLayer` needs both, even for a layer without hives.
+    fn add_missing_folders(&mut self) -> Result<()> {
+        for name in ["Files", "Hives"] {
+            if !self.added.contains(&name.to_lowercase()) {
+                let info = BasicInfo {
+                    attributes: FILE_ATTRIBUTE_DIRECTORY,
+                    ..basic_info(self.staging.handle())?
+                };
+                self.create(&[name], &info, false)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Clones the utility VM image of the topmost parent into the layer.
     fn clone_utility_vm(&mut self) -> Result<()> {
         if self.has_utility_vm {
@@ -515,12 +519,6 @@ impl ChildLayer {
         let read_error = |error| io_error(error, Path::new(&name));
         let mut records = BackupReader::new(FileBackup::new(&source, true));
         while let Some(record) = records.next_record().map_err(read_error)? {
-            if record.id == format::BACKUP_REPARSE_DATA {
-                let mut buffer = Vec::new();
-                records.read_to_end(&mut buffer).map_err(read_error)?;
-                copy.set_reparse_point(&buffer)?;
-                continue;
-            }
             copy.write(&record.encode(), "backup stream")?;
             let mut buffer = vec![0u8; record.size.min(1 << 20) as usize];
             loop {
@@ -812,9 +810,15 @@ fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<ImportedLayer> 
                         .unwrap_or_default();
                     let reparse = format::encode_reparse_point(&target, meta.mount_point)
                         .map_err(|error| format_error(&name, error))?;
-                    stream.set_reparse_point(&reparse).map_err(|error| {
-                        error.set_detail(format!("could not create the link {name}"))
-                    })?;
+                    stream.write(
+                        &format::stream_header(
+                            format::BACKUP_REPARSE_DATA,
+                            reparse.len() as u64,
+                            "",
+                        ),
+                        "link",
+                    )?;
+                    stream.write(&reparse, "link")?;
                 }
                 if kind == EntryType::Regular || kind == EntryType::Continuous {
                     let size = entry.size();
