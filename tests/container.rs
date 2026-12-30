@@ -351,6 +351,43 @@ fn talks_to_the_host_over_a_pipe() {
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
+/// Lets the containers in a subnet connect to this computer, whose firewall
+/// drops that otherwise. The rule is removed on drop.
+struct FirewallRule(String);
+
+impl FirewallRule {
+    fn new(name: &str, subnet: &str) -> Self {
+        let rule = format!("name={name}");
+        netsh(&["show", "allprofiles", "state"]);
+        netsh(&[
+            "firewall",
+            "add",
+            "rule",
+            &rule,
+            "dir=in",
+            "action=allow",
+            "protocol=TCP",
+            &format!("remoteip={subnet}"),
+        ]);
+        Self(rule)
+    }
+}
+
+impl Drop for FirewallRule {
+    fn drop(&mut self) {
+        netsh(&["firewall", "delete", "rule", &self.0]);
+    }
+}
+
+fn netsh(args: &[&str]) {
+    let output = std::process::Command::new("netsh")
+        .arg("advfirewall")
+        .args(args)
+        .output()
+        .unwrap();
+    println!("netsh {args:?}: {}", text(&output.stdout));
+}
+
 /// A container on a NAT network has its endpoint's address and reaches the
 /// host.
 #[test]
@@ -378,6 +415,7 @@ fn networks_with_the_host() {
     println!("{}", text(&output.stdout));
     assert!(text(&output.stdout).contains(address.as_str()));
 
+    let _rule = FirewallRule::new(&name, "172.29.77.0/24");
     let listener = TcpListener::bind("172.29.77.1:0").unwrap();
     let url = format!("http://{}/", listener.local_addr().unwrap());
     let server = std::thread::spawn(move || {
