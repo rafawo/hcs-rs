@@ -25,6 +25,8 @@ pub mod computestorage;
 #[cfg(windows)]
 mod dll;
 #[cfg(windows)]
+mod ffi;
+#[cfg(windows)]
 pub mod handle;
 #[cfg(windows)]
 pub mod hypervdevicevirtualization;
