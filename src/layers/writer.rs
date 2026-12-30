@@ -434,13 +434,16 @@ impl Root {
 pub(crate) struct BackupStream {
     handle: OwnedHandle,
     context: *mut c_void,
+    name: String,
 }
 
 impl BackupStream {
-    pub(crate) fn new(handle: OwnedHandle) -> Self {
+    /// `name` is the entry's name, for errors.
+    pub(crate) fn new(handle: OwnedHandle, name: &str) -> Self {
         Self {
             handle,
             context: ptr::null_mut(),
+            name: name.to_owned(),
         }
     }
 
@@ -473,7 +476,9 @@ impl BackupStream {
         Ok(())
     }
 
-    pub(crate) fn write(&mut self, mut bytes: &[u8]) -> Result<()> {
+    /// Writes the next bytes of the stream; `what` names the record they
+    /// belong to, for errors.
+    pub(crate) fn write(&mut self, mut bytes: &[u8], what: &str) -> Result<()> {
         while !bytes.is_empty() {
             let chunk = bytes.len().min(1 << 30);
             let mut written = 0u32;
@@ -491,7 +496,8 @@ impl BackupStream {
                 )
             } == 0
             {
-                return Err(Error::from_last_error());
+                return Err(Error::from_last_error()
+                    .set_detail(format!("could not restore the {what} of {}", self.name)));
             }
             if written == 0 {
                 return Err(Error::with_detail(

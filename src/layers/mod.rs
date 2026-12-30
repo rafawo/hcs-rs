@@ -202,7 +202,11 @@ mod windows {
         size: u64,
         reader: &mut impl Read,
     ) -> Result<u64> {
-        stream.write(&format::stream_header(id, size, stream_name))?;
+        let what = match id {
+            format::BACKUP_DATA => "data".to_owned(),
+            _ => format!("stream {stream_name}"),
+        };
+        stream.write(&format::stream_header(id, size, stream_name), &what)?;
         let mut buffer = vec![0u8; 1 << 20];
         let mut left = size;
         while left > 0 {
@@ -213,7 +217,7 @@ mod windows {
             if read == 0 {
                 return Err(archive_error(io::ErrorKind::UnexpectedEof.into()));
             }
-            stream.write(&buffer[..read])?;
+            stream.write(&buffer[..read], &what)?;
             left -= read as u64;
         }
         Ok(size)
@@ -313,24 +317,26 @@ mod windows {
                             attributes: info.attributes,
                         },
                     )?;
-                    let mut stream = BackupStream::new(handle);
+                    let mut stream = BackupStream::new(handle, &name);
                     if let Some(descriptor) = &meta.security_descriptor {
-                        stream.write(&format::stream_header(
-                            format::BACKUP_SECURITY_DATA,
-                            descriptor.len() as u64,
-                            "",
-                        ))?;
-                        stream.write(descriptor)?;
+                        stream.write(
+                            &format::stream_header(
+                                format::BACKUP_SECURITY_DATA,
+                                descriptor.len() as u64,
+                                "",
+                            ),
+                            "security descriptor",
+                        )?;
+                        stream.write(descriptor, "security descriptor")?;
                     }
                     if !meta.extended_attributes.is_empty() {
                         let eas = format::encode_extended_attributes(&meta.extended_attributes)
                             .map_err(|error| format_error(&name, error))?;
-                        stream.write(&format::stream_header(
-                            format::BACKUP_EA_DATA,
-                            eas.len() as u64,
-                            "",
-                        ))?;
-                        stream.write(&eas)?;
+                        stream.write(
+                            &format::stream_header(format::BACKUP_EA_DATA, eas.len() as u64, ""),
+                            "extended attributes",
+                        )?;
+                        stream.write(&eas, "extended attributes")?;
                     }
                     if kind == EntryType::Symlink {
                         let target = entry
