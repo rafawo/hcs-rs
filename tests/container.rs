@@ -125,7 +125,7 @@ fn exits_without_a_listener() {
     let document = r#"{"CommandLine": "cmd /c echo done& exit 5", "CreateStdOutPipe": true}"#;
     for delay in [0, 50, 2000] {
         println!("asked {delay} ms after the output ended:");
-        for ask in ["wait", "properties", "callback"] {
+        for ask in ["wait", "properties", "callback", "async"] {
             let (mut process, info) = system.create_process(document).unwrap();
             let mut text = String::new();
             info.stdout.unwrap().read_to_string(&mut text).unwrap();
@@ -134,6 +134,14 @@ fn exits_without_a_listener() {
             match ask {
                 "wait" => println!("  wait: {:?}", process.wait_for_exit(Some(TIMEOUT))),
                 "properties" => println!("  properties: {:?}", process.properties(None)),
+                "async" => {
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    let document = runtime.block_on(process.wait_for_exit_async()).unwrap();
+                    println!("  async: {document}");
+                    assert!(document.contains(r#""ExitCode":5"#));
+                }
                 _ => {
                     let (sender, receiver) = std::sync::mpsc::channel();
                     let set = process.set_callback(EventOptions::empty(), move |event| {
@@ -141,6 +149,9 @@ fn exits_without_a_listener() {
                     });
                     let event = receiver.recv_timeout(Duration::from_secs(5));
                     println!("  callback: {set:?}, {event:?}");
+                    assert!(event.unwrap().starts_with("ProcessExited"));
+                    let wait = process.wait_for_exit(Some(Duration::ZERO));
+                    println!("  wait after the callback: {wait:?}");
                 }
             }
             println!("    after {:?}", begin.elapsed());

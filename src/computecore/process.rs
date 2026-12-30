@@ -167,15 +167,6 @@ impl Process {
             .await
     }
 
-    /// Has HCS report the exit from now on, so that
-    /// [`wait_for_exit_async`](Self::wait_for_exit_async) works even once HCS
-    /// has forgotten the process.
-    #[cfg(feature = "containers")]
-    pub(crate) fn watch_exit(&self) -> Result<()> {
-        self.events
-            .watch(|options, context| register(self.handle, options, context))
-    }
-
     /// Calls `callback` for the process's events, such as
     /// [`ProcessExited`](super::EventKind::ProcessExited), until the handle
     /// is closed. Calls come from HCS threads, one at a time. A panic in the

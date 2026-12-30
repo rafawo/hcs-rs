@@ -185,9 +185,6 @@ struct Exit {
     result: Option<Result<String>>,
     /// Whether it was checked that no exit came before the registration.
     checked: bool,
-    /// Whether the registration was made as soon as there was a handle, so
-    /// the exit event is sure to come.
-    watched: bool,
     wakers: Vec<Waker>,
 }
 
@@ -249,17 +246,6 @@ impl Events {
         Ok(())
     }
 
-    /// Registers for the exit event as soon as the handle exists.
-    #[cfg(feature = "containers")]
-    pub(crate) fn watch(
-        &self,
-        register: impl FnOnce(EventOptions, *const c_void) -> Result<()>,
-    ) -> Result<()> {
-        self.register(EventOptions::empty(), register)?;
-        lock(&self.shared.exit).watched = true;
-        Ok(())
-    }
-
     /// Sets the caller's callback.
     pub(crate) fn set_callback<F>(
         &mut self,
@@ -310,12 +296,8 @@ impl Events {
                         exit.result = document.map(Ok);
                     }
                 }
-                // HCS forgets a process that exited, sometimes before it
-                // reports the exit.
-                Err(error)
-                    if exit.watched && error.code() == HResult::from_win32(ERROR_NOT_FOUND) => {}
                 Err(error) if exit.result.is_none() => return Err(error),
-                // The event came while asking, or is about to.
+                // The event came while asking.
                 Err(_) => {}
             }
         }
@@ -358,12 +340,15 @@ pub(crate) async fn already_exited(
         Ok(document) => return Ok(Some(document)),
         Err(error) => error,
     };
-    let running = [
+    let event_will_come = [
         codes::HCS_E_OPERATION_TIMEOUT,
         HResult::from_win32(WAIT_TIMEOUT),
         HResult::from_win32(ERROR_TIMEOUT),
+        // It exited, and the wait leaves that to the callback, which HCS
+        // calls even if it was registered after the exit.
+        HResult::from_win32(ERROR_NOT_FOUND),
     ];
-    if running.contains(&error.code()) {
+    if event_will_come.contains(&error.code()) {
         return Ok(None);
     }
     if error.code() != HResult::from_win32(ERROR_PROC_NOT_FOUND) {
