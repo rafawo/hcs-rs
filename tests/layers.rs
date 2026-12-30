@@ -510,44 +510,55 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
     let _ = hcs_rs::storage::remove_image(&child);
 }
 
-/// Downloads Nano Server's base layer (about 120 MB), imports it, sets up
-/// its container base image, and builds layers on top of it.
+/// Nano Server from the Microsoft Container Registry (about 120 MB),
+/// downloaded once for the tests that use it.
+fn nanoserver() -> &'static dkreg::StoredImage {
+    use dkreg::{Client, ImageRef, ImageStore, Platform};
+    use std::sync::OnceLock;
+
+    static IMAGE: OnceLock<dkreg::StoredImage> = OnceLock::new();
+    IMAGE.get_or_init(|| {
+        // Process-isolated images match the host's build.
+        let ver = std::process::Command::new("cmd")
+            .args(["/c", "ver"])
+            .output()
+            .unwrap();
+        let ver = String::from_utf8_lossy(&ver.stdout);
+        let build: u32 = ver
+            .split("10.0.")
+            .nth(1)
+            .and_then(|rest| rest.split('.').next())
+            .and_then(|build| build.parse().ok())
+            .unwrap_or_else(|| panic!("no build in {ver:?}"));
+        let tag = if build >= 26100 {
+            "ltsc2025"
+        } else {
+            "ltsc2022"
+        };
+        let store = ImageStore::open(temp_dir("images")).unwrap();
+        let name: ImageRef = format!("mcr.microsoft.com/windows/nanoserver:{tag}")
+            .parse()
+            .unwrap();
+        Client::new()
+            .unwrap()
+            .pull(&name)
+            .platform(Platform::host())
+            .to(&store)
+            .unwrap()
+    })
+}
+
+/// Imports Nano Server's base layer, sets up its container base image, and
+/// builds layers on top of it.
 #[test]
 fn imports_nanoserver() {
-    use dkreg::{Client, ImageRef, ImageStore, Platform};
-
-    // Process-isolated images match the host's build.
-    let ver = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output()
-        .unwrap();
-    let ver = String::from_utf8_lossy(&ver.stdout);
-    let build: u32 = ver
-        .split("10.0.")
-        .nth(1)
-        .and_then(|rest| rest.split('.').next())
-        .and_then(|build| build.parse().ok())
-        .unwrap_or_else(|| panic!("no build in {ver:?}"));
-    let tag = if build >= 26100 {
-        "ltsc2025"
-    } else {
-        "ltsc2022"
-    };
-
-    let dir = temp_dir("nanoserver");
-    let store = ImageStore::open(dir.join("store")).unwrap();
-    let name: ImageRef = format!("mcr.microsoft.com/windows/nanoserver:{tag}")
-        .parse()
-        .unwrap();
-    let image = Client::new()
-        .unwrap()
-        .pull(&name)
-        .platform(Platform::host())
-        .to(&store)
-        .unwrap();
-    let base = image.layers().next().expect("Nano Server has a layer");
+    let base = nanoserver()
+        .layers()
+        .next()
+        .expect("Nano Server has a layer");
     let archive = base.open().unwrap();
 
+    let dir = temp_dir("nanoserver");
     let layer = dir.join("layer");
     let started = std::time::Instant::now();
     let imported = layers::import_base_layer(&layer, archive).unwrap();
@@ -561,5 +572,85 @@ fn imports_nanoserver() {
     layers_on_a_parent(&dir, &layer);
 
     let _ = hcs_rs::storage::remove_image(&layer);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn layer_store_shares_layers() {
+    use hcs_rs::layers::{LayerStore, chain_id};
+
+    let dir = temp_dir("store");
+    let store = LayerStore::open(&dir.join("layers")).unwrap();
+    let nano = nanoserver().layers().next().unwrap();
+    let diff_id = nano.diff_id().to_string();
+
+    // Two imports at once: one does the work, the other waits for it.
+    let (base, other) = std::thread::scope(|scope| {
+        let import = || {
+            let started = std::time::Instant::now();
+            let layer = store.import(&diff_id, None, nano.open().unwrap());
+            println!("base in {:?}", started.elapsed());
+            layer
+        };
+        let other = scope.spawn(import);
+        (import().unwrap(), other.join().unwrap().unwrap())
+    });
+    assert_eq!(base, other);
+    assert_eq!(base.chain_id(), nano.chain_id().to_string());
+    assert_eq!(base.parent_chain_id(), None);
+    // The archive isn't read when the layer is there.
+    let again = store.import(&diff_id, None, b"not a tar".as_slice());
+    assert_eq!(again.unwrap(), base);
+
+    // Content that isn't what the diff ID says leaves nothing behind.
+    let mut b = tar::Builder::new(Vec::new());
+    entry(&mut b, EntryType::Directory, "Files/", None, b"");
+    entry(&mut b, EntryType::Regular, "Files/a.txt", None, b"a");
+    let archive = b.into_inner().unwrap();
+    let error = store
+        .import(&diff_id, Some(&base), archive.as_slice())
+        .unwrap_err();
+    println!("{error:#}");
+    assert!(error.detail().unwrap().contains("digest"), "{error:#}");
+    let refused = chain_id(&diff_id, Some(base.chain_id())).unwrap();
+    assert_eq!(store.get(&refused).unwrap(), None);
+    assert!(!store.root().join(&refused["sha256:".len()..]).exists());
+
+    // A container's changes become a layer.
+    let sandbox = base.create_sandbox(&dir.join("one.vhdx")).unwrap();
+    let mounted = sandbox.mount(&base.layer_data().unwrap()).unwrap();
+    std::fs::write(mounted.path().join("new.txt"), b"new").unwrap();
+    mounted.unmount().unwrap();
+    let top = store.commit(&sandbox, &base).unwrap();
+    println!("{} on {:?}", top.chain_id(), top.parent_chain_id());
+    assert_eq!(top.parent_chain_id(), Some(base.chain_id()));
+    let expected = chain_id(top.diff_id(), Some(base.chain_id())).unwrap();
+    assert_eq!(top.chain_id(), expected);
+    assert_eq!(top.paths(), [top.path(), base.path()]);
+
+    let two = top.create_sandbox(&dir.join("two.vhdx")).unwrap();
+    let mounted = two.mount(&top.layer_data().unwrap()).unwrap();
+    let new = std::fs::read(mounted.path().join("new.txt")).unwrap();
+    assert_eq!(new, b"new");
+    mounted.unmount().unwrap();
+
+    // A new handle sees the same layers.
+    let store = LayerStore::open(store.root()).unwrap();
+    assert_eq!(store.get(top.chain_id()).unwrap().as_ref(), Some(&top));
+    assert_eq!(store.list().unwrap().len(), 2);
+
+    let error = store.remove(&base).unwrap_err();
+    assert!(error.detail().unwrap().contains(top.chain_id()));
+    std::fs::remove_file(two.vhd()).unwrap();
+    std::fs::remove_file(sandbox.vhd()).unwrap();
+    store.remove(&top).unwrap();
+    store.remove(&base).unwrap();
+    assert!(store.list().unwrap().is_empty());
+    let left: Vec<_> = std::fs::read_dir(store.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| !name.ends_with(".lock"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
