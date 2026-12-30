@@ -11,8 +11,10 @@
 //! Events HCS reports about compute systems, processes and operations.
 
 use core::ffi::c_void;
+use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winutils_rs::wide;
@@ -102,41 +104,71 @@ impl Event<'_> {
 
 type EventFn = Box<dyn FnMut(&Event<'_>) + Send + 'static>;
 
-/// The context of an event callback. It lives in an `Arc`: one reference is
-/// kept by the owner of the handle, and one is given to HCS for as long as
-/// HCS may call back.
-pub(crate) struct EventContext {
+/// A registered event callback.
+struct EventContext {
     callback: Mutex<EventFn>,
+    /// For an operation's notifications: unregister after the completion
+    /// event, the last one the operation reports.
+    release_on_completion: bool,
 }
 
-impl EventContext {
-    pub(crate) fn new<F>(callback: F) -> Self
+/// Every live event callback, by the key HCS gets as its context. HCS never
+/// sees a pointer: the callback looks its key up here, so an event that
+/// arrives after a callback was unregistered finds nothing and is ignored.
+static LIVE: Mutex<BTreeMap<usize, Arc<EventContext>>> = Mutex::new(BTreeMap::new());
+static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
+
+fn live() -> MutexGuard<'static, BTreeMap<usize, Arc<EventContext>>> {
+    LIVE.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// An event callback in [`LIVE`]. Dropping it unregisters the callback.
+pub(crate) struct Registration {
+    key: usize,
+}
+
+impl Registration {
+    pub(crate) fn new<F>(callback: F, release_on_completion: bool) -> Self
     where
         F: FnMut(&Event<'_>) + Send + 'static,
     {
-        Self {
+        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
+        let context = EventContext {
             callback: Mutex::new(Box::new(callback)),
-        }
+            release_on_completion,
+        };
+        live().insert(key, Arc::new(context));
+        Self { key }
+    }
+
+    /// The context value to give HCS with [`event_callback`].
+    pub(crate) fn context(&self) -> *const c_void {
+        self.key as *const c_void
+    }
+
+    /// Keeps the callback registered after this value is gone: until the
+    /// completion event for an operation's notifications, or for good.
+    pub(crate) fn keep(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl Drop for Registration {
+    fn drop(&mut self) {
+        live().remove(&self.key);
     }
 }
 
 /// Registers `callback` with HCS through `register`, which gets the context
-/// pointer to pass. Returns the context to keep alive with the handle.
-pub(crate) fn register<F, R>(callback: F, register: R) -> winerror_rs::Result<Arc<EventContext>>
+/// to pass. If `register` fails, the callback is unregistered again.
+pub(crate) fn register<F, R>(callback: F, register: R) -> winerror_rs::Result<Registration>
 where
     F: FnMut(&Event<'_>) + Send + 'static,
     R: FnOnce(*const c_void) -> winerror_rs::Result<()>,
 {
-    let context = Arc::new(EventContext::new(callback));
-    let raw = Arc::into_raw(Arc::clone(&context));
-    match register(raw.cast()) {
-        Ok(()) => Ok(context),
-        Err(error) => {
-            // SAFETY: registration failed, so HCS doesn't hold the reference.
-            unsafe { Arc::decrement_strong_count(raw) };
-            Err(error)
-        }
-    }
+    let registration = Registration::new(callback, false);
+    register(registration.context())?;
+    Ok(registration)
 }
 
 /// The `HCS_EVENT_CALLBACK` every event callback in this crate goes through.
@@ -144,14 +176,16 @@ pub(crate) unsafe extern "system" fn event_callback(
     event: *const HCS_EVENT,
     context: *const c_void,
 ) {
-    if event.is_null() || context.is_null() {
+    if event.is_null() {
         return;
     }
+    let key = context as usize;
+    // An unknown key is a callback that was already unregistered.
+    let Some(entry) = live().get(&key).cloned() else {
+        return;
+    };
     // SAFETY: HCS passes a valid event for the duration of the call.
     let raw = unsafe { &*event };
-    // SAFETY: `context` is the reference handed to HCS at registration,
-    // which stays alive until it is released below or by the handle's owner.
-    let context_ref = unsafe { &*context.cast::<EventContext>() };
     let kind = EventKind::from_raw(raw.Type);
     let event = Event {
         kind,
@@ -163,7 +197,10 @@ pub(crate) unsafe extern "system" fn event_callback(
         operation: (!raw.Operation.is_null())
             .then(|| unsafe { Operation::borrow_raw(raw.Operation) }),
     };
-    if let Ok(mut callback) = context_ref.callback.lock() {
+    if let Ok(mut callback) = entry.callback.lock() {
         let _ = catch_unwind(AssertUnwindSafe(|| callback(&event)));
+    }
+    if entry.release_on_completion && kind == EventKind::OperationCallback {
+        live().remove(&key);
     }
 }

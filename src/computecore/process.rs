@@ -9,13 +9,12 @@
 //! Processes running in a compute system.
 
 use core::fmt;
-use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 
-use super::event::{Event, EventContext, EventOptions, event_callback, register};
+use super::event::{Event, EventOptions, Registration, event_callback, register};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::operation::{Operation, ProcessInfo};
 use super::system::options_call;
@@ -29,7 +28,7 @@ use crate::handle::{Borrowed, RawHcsHandle};
 /// [`ComputeSystem::open_process`]: super::ComputeSystem::open_process
 pub struct Process {
     handle: HCS_PROCESS,
-    events: Option<Arc<EventContext>>,
+    events: Option<Registration>,
 }
 
 // SAFETY: HCS process handles can be used from any thread, and the callback
@@ -124,8 +123,8 @@ impl Process {
         }
         let handle = self.handle;
         self.events = Some(register(callback, |context| {
-            // SAFETY: the handle is open and `context` lives until the
-            // handle is closed.
+            // SAFETY: the handle is open; the context is a registry key,
+            // and a late event with it is ignored.
             check(unsafe {
                 ffi::HcsSetProcessCallback(handle, options.bits(), context, Some(event_callback))
             }?)
@@ -140,8 +139,11 @@ impl Process {
     /// firing until then, and what it captures is never freed.
     pub fn into_raw(self) -> RawHcsHandle {
         let mut this = core::mem::ManuallyDrop::new(self);
-        // HCS's reference to the callback is left alive on purpose.
-        drop(this.events.take());
+        // HCS may call back for as long as the handle is open, so the
+        // callback stays registered on purpose.
+        if let Some(events) = this.events.take() {
+            events.keep();
+        }
         this.handle
     }
 
@@ -182,12 +184,12 @@ impl Drop for Process {
         // SAFETY: the handle is open and owned by `self`. HCS doesn't call a
         // handle's callback once `HcsCloseProcess` has returned.
         let closed = unsafe { ffi::HcsCloseProcess(self.handle) }.is_ok();
-        // If the close never ran, HCS may still call back: leave its
-        // reference to the callback alive.
-        if let (true, Some(events)) = (closed, &self.events) {
-            // SAFETY: HCS no longer calls back, so its reference from
-            // `set_callback` is released.
-            unsafe { Arc::decrement_strong_count(Arc::as_ptr(events)) };
+        // If the close never ran, HCS may still call back: keep the callback
+        // registered. Otherwise dropping `events` unregisters it.
+        if !closed {
+            if let Some(events) = self.events.take() {
+                events.keep();
+            }
         }
     }
 }

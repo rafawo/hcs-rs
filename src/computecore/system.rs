@@ -10,13 +10,12 @@
 
 use core::fmt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
-use std::sync::Arc;
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 
-use super::event::{Event, EventContext, EventOptions, event_callback, register};
+use super::event::{Event, EventOptions, Registration, event_callback, register};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::operation::{Operation, ProcessInfo};
 use super::process::Process;
@@ -42,7 +41,7 @@ pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
 /// that field, a drop only closes the handle and the system keeps running.
 pub struct ComputeSystem {
     handle: HCS_SYSTEM,
-    events: Option<Arc<EventContext>>,
+    events: Option<Registration>,
 }
 
 // SAFETY: HCS compute system handles can be used from any thread, and the
@@ -336,8 +335,8 @@ impl ComputeSystem {
         }
         let handle = self.handle;
         self.events = Some(register(callback, |context| {
-            // SAFETY: the handle is open and `context` lives until the
-            // handle is closed.
+            // SAFETY: the handle is open; the context is a registry key,
+            // and a late event with it is ignored.
             check(unsafe {
                 ffi::HcsSetComputeSystemCallback(
                     handle,
@@ -403,10 +402,10 @@ impl ComputeSystem {
     /// firing until then, and what it captures is never freed.
     pub fn into_raw(self) -> RawHcsHandle {
         let mut this = core::mem::ManuallyDrop::new(self);
+        // HCS may call back for as long as the handle is open, so the
+        // callback stays registered on purpose.
         if let Some(events) = this.events.take() {
-            // HCS may call back for as long as the handle is open, so its
-            // reference is left alive on purpose.
-            drop(events);
+            events.keep();
         }
         this.handle
     }
@@ -443,12 +442,12 @@ impl Drop for ComputeSystem {
         // SAFETY: the handle is open and owned by `self`. HCS doesn't call
         // a handle's callback once `HcsCloseComputeSystem` has returned.
         let closed = unsafe { ffi::HcsCloseComputeSystem(self.handle) }.is_ok();
-        // If the close never ran, HCS may still call back: leave its
-        // reference to the callback alive.
-        if let (true, Some(events)) = (closed, &self.events) {
-            // SAFETY: HCS no longer calls back, so its reference from
-            // `set_callback` is released.
-            unsafe { Arc::decrement_strong_count(Arc::as_ptr(events)) };
+        // If the close never ran, HCS may still call back: keep the callback
+        // registered. Otherwise dropping `events` unregisters it.
+        if !closed {
+            if let Some(events) = self.events.take() {
+                events.keep();
+            }
         }
     }
 }

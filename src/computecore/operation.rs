@@ -21,7 +21,7 @@ use std::time::Duration;
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 
-use super::event::{Event, EventContext, event_callback};
+use super::event::{Event, Registration, event_callback};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::process::Process;
 use super::system::ComputeSystem;
@@ -169,7 +169,7 @@ struct Completion(Mutex<Option<CompletionFn>>);
 pub struct Operation {
     handle: HCS_OPERATION,
     completion: Option<Arc<Completion>>,
-    events: Option<Arc<EventContext>>,
+    events: Option<Registration>,
     started: AtomicBool,
 }
 
@@ -224,9 +224,9 @@ impl Operation {
     /// come from HCS threads, one at a time. A panic in it is caught and
     /// ignored. Added in Windows Server 2022.
     ///
-    /// HCS doesn't say which event is its last, so once the operation has
-    /// started a call, the callback and what it captures are never freed: a
-    /// small, fixed amount of memory per operation.
+    /// The callback is freed after the completion event, or on drop if the
+    /// operation never started a call. Any event after the completion is
+    /// ignored.
     pub fn with_notifications<F>(progress: bool, callback: F) -> Result<Self>
     where
         F: FnMut(&Event<'_>) + Send + 'static,
@@ -236,26 +236,24 @@ impl Operation {
         } else {
             HcsOperationOptionNone
         };
-        let events = Arc::new(EventContext::new(callback));
-        let context = Arc::into_raw(Arc::clone(&events));
-        // SAFETY: `context` stays valid for as long as HCS may call back.
+        let events = Registration::new(callback, true);
+        // SAFETY: the context is a registry key, not a pointer; a late
+        // event with it is ignored.
         let handle = unsafe {
-            ffi::HcsCreateOperationWithNotifications(options, context.cast(), Some(event_callback))
-        };
-        match handle {
-            Ok(handle) if !handle.is_null() => Self::created(handle, None, Some(events)),
-            other => {
-                // SAFETY: HCS didn't take the reference; give it back.
-                unsafe { Arc::decrement_strong_count(context) };
-                Self::created(other?, None, None)
-            }
-        }
+            ffi::HcsCreateOperationWithNotifications(
+                options,
+                events.context(),
+                Some(event_callback),
+            )
+        }?;
+        // On failure, `events` is dropped and unregistered.
+        Self::created(handle, None, Some(events))
     }
 
     fn created(
         handle: HCS_OPERATION,
         completion: Option<Arc<Completion>>,
-        events: Option<Arc<EventContext>>,
+        events: Option<Registration>,
     ) -> Result<Self> {
         if handle.is_null() {
             return Err(ffi::null_handle("HcsCreateOperation"));
@@ -406,9 +404,11 @@ impl Operation {
     /// A callback stays registered, and its context is freed when it runs.
     pub fn into_raw(self) -> RawHcsHandle {
         let mut this = core::mem::ManuallyDrop::new(self);
-        // The callback contexts' own references stay with HCS; drop ours.
+        // The completion context's own reference stays with HCS; drop ours.
         drop(this.completion.take());
-        drop(this.events.take());
+        if let Some(events) = this.events.take() {
+            events.keep();
+        }
         this.handle
     }
 
@@ -456,10 +456,11 @@ impl Drop for Operation {
                 // SAFETY: the reference made in `with_completion` is unused.
                 unsafe { Arc::decrement_strong_count(Arc::as_ptr(completion)) };
             }
-            if let Some(events) = &self.events {
-                // SAFETY: the reference made in `with_notifications` is unused.
-                unsafe { Arc::decrement_strong_count(Arc::as_ptr(events)) };
-            }
+            // Dropping `events` unregisters the notification callback.
+        } else if let Some(events) = self.events.take() {
+            // HCS may still report on the call: the callback stays
+            // registered until its completion event.
+            events.keep();
         }
     }
 }

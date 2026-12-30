@@ -107,6 +107,11 @@ fn notifications_report_completion() {
     ComputeSystem::enumerate_with(&operation, None).unwrap();
     let kind = receiver.recv_timeout(CALLBACK_TIMEOUT).unwrap();
     assert_eq!(kind, EventKind::OperationCallback);
+    // The completion event freed the callback, and its sender with it.
+    assert_eq!(
+        receiver.recv_timeout(CALLBACK_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
 }
 
 #[test]
