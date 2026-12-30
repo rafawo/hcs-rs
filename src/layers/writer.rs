@@ -32,9 +32,9 @@ use windows_sys::Win32::Security::{
     TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    BackupWrite, CreateFileW, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, FILE_WRITE_ATTRIBUTES,
-    FileBasicInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
+    BackupWrite, CreateFileW, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+    FILE_WRITE_ATTRIBUTES, FileBasicInfo, GetFileInformationByHandleEx, OPEN_EXISTING, SYNCHRONIZE,
     SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
@@ -261,8 +261,12 @@ impl Root {
         match open {
             Open::Create { attributes } => {
                 let is_dir = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
-                let create_attributes =
-                    attributes & !(FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT);
+                // Read-only is set when the file is finished: a read-only
+                // file can't take its alternate data streams.
+                let create_attributes = attributes
+                    & !(FILE_ATTRIBUTE_DIRECTORY
+                        | FILE_ATTRIBUTE_REPARSE_POINT
+                        | FILE_ATTRIBUTE_READONLY);
                 self.nt_open(
                     parent,
                     last,
