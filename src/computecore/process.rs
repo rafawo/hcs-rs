@@ -50,12 +50,18 @@ impl fmt::Debug for Process {
 impl Process {
     options_call!(
         /// Stops the process at once.
-        terminate, terminate_with, HcsTerminateProcess, handle
+        terminate,
+        terminate_with,
+        HcsTerminateProcess,
+        handle
     );
     options_call!(
         /// Sends the process a signal. `options` is a `SignalProcessOptions`
         /// document, such as `{"Signal": "CtrlC"}`.
-        signal, signal_with, HcsSignalProcess, handle
+        signal,
+        signal_with,
+        HcsSignalProcess,
+        handle
     );
 
     /// The process ID and new handles to its standard pipes, if it was

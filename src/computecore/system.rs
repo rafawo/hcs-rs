@@ -206,33 +206,54 @@ impl ComputeSystem {
 
     options_call!(
         /// Starts the compute system.
-        start, start_with, HcsStartComputeSystem, handle
+        start,
+        start_with,
+        HcsStartComputeSystem,
+        handle
     );
     options_call!(
         /// Asks the guest to shut down cleanly.
-        shutdown, shutdown_with, HcsShutDownComputeSystem, handle
+        shutdown,
+        shutdown_with,
+        HcsShutDownComputeSystem,
+        handle
     );
     options_call!(
         /// Stops the compute system at once.
-        terminate, terminate_with, HcsTerminateComputeSystem, handle
+        terminate,
+        terminate_with,
+        HcsTerminateComputeSystem,
+        handle
     );
     options_call!(
         /// Pauses the compute system. `options` is a `PauseOptions` document.
-        pause, pause_with, HcsPauseComputeSystem, handle
+        pause,
+        pause_with,
+        HcsPauseComputeSystem,
+        handle
     );
     options_call!(
         /// Resumes a paused compute system.
-        resume, resume_with, HcsResumeComputeSystem, handle
+        resume,
+        resume_with,
+        HcsResumeComputeSystem,
+        handle
     );
     options_call!(
         /// Saves the compute system's state. `options` is a `SaveOptions`
         /// document.
-        save, save_with, HcsSaveComputeSystem, handle
+        save,
+        save_with,
+        HcsSaveComputeSystem,
+        handle
     );
     options_call!(
         /// Crashes the guest, for a crash dump. `options` is a
         /// `CrashOptions` document. Added in Windows Server 2022.
-        crash, crash_with, HcsCrashComputeSystem, handle
+        crash,
+        crash_with,
+        HcsCrashComputeSystem,
+        handle
     );
 
     /// The compute system's properties, as a `Properties` document.
