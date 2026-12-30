@@ -1,0 +1,453 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Compute systems: containers and virtual machines.
+
+use core::fmt;
+use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::time::Duration;
+
+use windows_sys::Win32::System::HostComputeSystem::*;
+use winerror_rs::{Error, Result, codes};
+
+use super::event::{Event, EventOptions, Registration, event_callback, register};
+use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
+use super::operation::{Operation, ProcessInfo};
+use super::process::Process;
+use crate::handle::{Borrowed, RawHcsHandle};
+
+/// `GENERIC_ALL`, the access every open in this crate asks for.
+pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
+
+/// A compute system: a container or a virtual machine. Closed on drop.
+///
+/// Every call takes and returns JSON documents from the
+/// [HCS schema](https://learn.microsoft.com/virtualization/api/hcs/schemareference),
+/// as text. With the `schema` feature, build them with
+/// [`crate::schema`] and `serde_json`.
+///
+/// # Closing the last handle
+///
+/// Dropping a `ComputeSystem` closes its handle. If the document it was
+/// created from sets `ShouldTerminateOnLastHandleClosed`, closing the last
+/// handle also terminates the system, so dropping the value stops a running
+/// container or VM. Use [`into_raw`](Self::into_raw) for a system that must
+/// outlive the value, or [`open`](Self::open) for a second handle. Without
+/// that field, a drop only closes the handle and the system keeps running.
+pub struct ComputeSystem {
+    handle: HCS_SYSTEM,
+    events: Option<Registration>,
+}
+
+// SAFETY: HCS compute system handles can be used from any thread, and the
+// callback is `Send`.
+unsafe impl Send for ComputeSystem {}
+// SAFETY: as above; every `&self` method is a thread-safe HCS call.
+unsafe impl Sync for ComputeSystem {}
+
+impl fmt::Debug for ComputeSystem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ComputeSystem")
+            .field("handle", &self.handle)
+            .field("callback", &self.events.is_some())
+            .finish()
+    }
+}
+
+/// Defines a blocking method and its `*_with` form for a call that takes a
+/// handle, an operation and an optional options document.
+macro_rules! options_call {
+    ($(#[$doc:meta])* $name:ident, $name_with:ident, $function:ident, $handle:ident) => {
+        $(#[$doc])*
+        ///
+        /// Blocks until the call completes.
+        pub fn $name(&self, options: Option<&str>) -> Result<()> {
+            let operation = Operation::new()?;
+            self.$name_with(&operation, options)?;
+            operation.wait(None).map(drop)
+        }
+
+        $(#[$doc])*
+        ///
+        /// Starts the call on `operation` and returns without waiting.
+        pub fn $name_with(&self, operation: &Operation, options: Option<&str>) -> Result<()> {
+            let options = WideArg::optional(options);
+            // SAFETY: both handles are open and `options` is null or
+            // NUL-terminated.
+            check(unsafe { ffi::$function(self.$handle, operation.start()?, options.as_ptr()) }?)
+        }
+    };
+}
+pub(crate) use options_call;
+
+impl ComputeSystem {
+    /// Creates a compute system with `id` from a `ComputeSystem` document.
+    /// Blocks until the system is created; it isn't started yet.
+    pub fn create(id: &str, configuration: &str) -> Result<Self> {
+        let operation = Operation::new()?;
+        let system = Self::create_with(&operation, id, configuration)?;
+        operation.wait(None)?;
+        Ok(system)
+    }
+
+    /// Starts creating a compute system on `operation`. The handle is
+    /// usable once the operation completes.
+    pub fn create_with(operation: &Operation, id: &str, configuration: &str) -> Result<Self> {
+        let id = WideArg::new(id);
+        let configuration = WideArg::new(configuration);
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: the strings are NUL-terminated, the operation is open, a
+        // null security descriptor means the default one, and `handle`
+        // receives the new handle.
+        check(unsafe {
+            ffi::HcsCreateComputeSystem(
+                id.as_ptr(),
+                configuration.as_ptr(),
+                operation.start()?,
+                core::ptr::null(),
+                &mut handle,
+            )
+        }?)?;
+        Ok(Self::owned(handle))
+    }
+
+    /// Starts creating a compute system in the namespace `namespace` on
+    /// `operation`. Added in Windows Server 2022.
+    pub fn create_in_namespace_with(
+        operation: &Operation,
+        namespace: &str,
+        id: &str,
+        configuration: &str,
+    ) -> Result<Self> {
+        let namespace = WideArg::new(namespace);
+        let id = WideArg::new(id);
+        let configuration = WideArg::new(configuration);
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: as in `create_with`; null options mean the defaults.
+        check(unsafe {
+            ffi::HcsCreateComputeSystemInNamespace(
+                namespace.as_ptr(),
+                id.as_ptr(),
+                configuration.as_ptr(),
+                operation.start()?,
+                core::ptr::null(),
+                &mut handle,
+            )
+        }?)?;
+        Ok(Self::owned(handle))
+    }
+
+    /// Opens the existing compute system `id`.
+    pub fn open(id: &str) -> Result<Self> {
+        let id = WideArg::new(id);
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: `id` is NUL-terminated and `handle` receives the handle.
+        check(unsafe { ffi::HcsOpenComputeSystem(id.as_ptr(), GENERIC_ALL, &mut handle) }?)?;
+        Ok(Self::owned(handle))
+    }
+
+    /// Opens the existing compute system `id` in the namespace `namespace`.
+    /// Added in Windows Server 2022.
+    pub fn open_in_namespace(namespace: &str, id: &str) -> Result<Self> {
+        let namespace = WideArg::new(namespace);
+        let id = WideArg::new(id);
+        let mut handle = core::ptr::null_mut();
+        // SAFETY: as in `open`.
+        check(unsafe {
+            ffi::HcsOpenComputeSystemInNamespace(
+                namespace.as_ptr(),
+                id.as_ptr(),
+                GENERIC_ALL,
+                &mut handle,
+            )
+        }?)?;
+        Ok(Self::owned(handle))
+    }
+
+    /// Lists the compute systems the caller can see, as a JSON array of
+    /// `Properties` documents. `query` is a `SystemQuery` document; `None`
+    /// lists them all.
+    pub fn enumerate(query: Option<&str>) -> Result<String> {
+        let operation = Operation::new()?;
+        Self::enumerate_with(&operation, query)?;
+        operation.wait(None)
+    }
+
+    /// Starts listing the compute systems on `operation`; its result is the
+    /// list.
+    pub fn enumerate_with(operation: &Operation, query: Option<&str>) -> Result<()> {
+        let query = WideArg::new(query.unwrap_or("{}"));
+        // SAFETY: `query` is NUL-terminated and the operation is open.
+        check(unsafe { ffi::HcsEnumerateComputeSystems(query.as_ptr(), operation.start()?) }?)
+    }
+
+    /// Lists the compute systems in the namespace `namespace`, as
+    /// [`enumerate`](Self::enumerate) does. Added in Windows Server 2022.
+    pub fn enumerate_in_namespace(namespace: &str, query: Option<&str>) -> Result<String> {
+        let operation = Operation::new()?;
+        let namespace = WideArg::new(namespace);
+        let query = WideArg::new(query.unwrap_or("{}"));
+        // SAFETY: the strings are NUL-terminated and the operation is open.
+        check(unsafe {
+            ffi::HcsEnumerateComputeSystemsInNamespace(
+                namespace.as_ptr(),
+                query.as_ptr(),
+                operation.start()?,
+            )
+        }?)?;
+        operation.wait(None)
+    }
+
+    options_call!(
+        /// Starts the compute system.
+        start,
+        start_with,
+        HcsStartComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Asks the guest to shut down cleanly.
+        shutdown,
+        shutdown_with,
+        HcsShutDownComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Stops the compute system at once.
+        terminate,
+        terminate_with,
+        HcsTerminateComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Pauses the compute system. `options` is a `PauseOptions` document.
+        pause,
+        pause_with,
+        HcsPauseComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Resumes a paused compute system.
+        resume,
+        resume_with,
+        HcsResumeComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Saves the compute system's state. `options` is a `SaveOptions`
+        /// document.
+        save,
+        save_with,
+        HcsSaveComputeSystem,
+        handle
+    );
+    options_call!(
+        /// Crashes the guest, for a crash dump. `options` is a
+        /// `CrashOptions` document. Added in Windows Server 2022.
+        crash,
+        crash_with,
+        HcsCrashComputeSystem,
+        handle
+    );
+
+    /// The compute system's properties, as a `Properties` document.
+    /// `query` is a `System_PropertyQuery` document; `None` returns the
+    /// basic properties.
+    pub fn properties(&self, query: Option<&str>) -> Result<String> {
+        let operation = Operation::new()?;
+        self.properties_with(&operation, query)?;
+        operation.wait(None)
+    }
+
+    /// Starts a property query on `operation`; its result is the
+    /// `Properties` document.
+    pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
+        let query = WideArg::optional(query);
+        // SAFETY: both handles are open and `query` is null or NUL-terminated.
+        check(unsafe {
+            ffi::HcsGetComputeSystemProperties(self.handle, operation.start()?, query.as_ptr())
+        }?)
+    }
+
+    /// Changes the running compute system with a `ModifySettingRequest`
+    /// document. Blocks until the change is made.
+    pub fn modify(&self, configuration: &str) -> Result<()> {
+        let operation = Operation::new()?;
+        self.modify_with(&operation, configuration, None)?;
+        operation.wait(None).map(drop)
+    }
+
+    /// Starts a change on `operation`. `identity` is a token handle the
+    /// change runs as, if any.
+    pub fn modify_with(
+        &self,
+        operation: &Operation,
+        configuration: &str,
+        identity: Option<BorrowedHandle<'_>>,
+    ) -> Result<()> {
+        let configuration = WideArg::new(configuration);
+        let identity = identity.map_or(core::ptr::null_mut(), |handle| handle.as_raw_handle());
+        // SAFETY: the handles are open (or the identity is null) and the
+        // configuration is NUL-terminated.
+        check(unsafe {
+            ffi::HcsModifyComputeSystem(
+                self.handle,
+                operation.start()?,
+                configuration.as_ptr(),
+                identity,
+            )
+        }?)
+    }
+
+    /// Waits for the compute system to stop, forever if `timeout` is
+    /// `None`, and returns its `SystemExitStatus` document. Added in
+    /// Windows Server 2022.
+    pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
+        let mut document = LocalString::new();
+        // SAFETY: the handle is open and `document` receives a string HCS
+        // allocates.
+        let hresult = unsafe {
+            ffi::HcsWaitForComputeSystemExit(self.handle, timeout_ms(timeout), &mut document.0)
+        }?;
+        check_with_document(hresult, &document)
+    }
+
+    /// Calls `callback` for the compute system's events, such as
+    /// [`SystemExited`](super::EventKind::SystemExited), until the handle is
+    /// closed. Calls come from HCS threads, one at a time. A panic in the
+    /// callback is caught and ignored.
+    ///
+    /// HCS allows one callback per handle; a second call fails with
+    /// `HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET`.
+    pub fn set_callback<F>(&mut self, options: EventOptions, callback: F) -> Result<()>
+    where
+        F: FnMut(&Event<'_>) + Send + 'static,
+    {
+        if self.events.is_some() {
+            return Err(Error::new(
+                codes::HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET,
+            ));
+        }
+        let handle = self.handle;
+        self.events = Some(register(callback, |context| {
+            // SAFETY: the handle is open; the context is a registry key,
+            // and a late event with it is ignored.
+            check(unsafe {
+                ffi::HcsSetComputeSystemCallback(
+                    handle,
+                    options.bits(),
+                    context,
+                    Some(event_callback),
+                )
+            }?)
+        })?);
+        Ok(())
+    }
+
+    /// Starts a process in the compute system from a `ProcessParameters`
+    /// document, and waits until it has started.
+    pub fn create_process(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
+        let operation = Operation::new()?;
+        let process = self.create_process_with(&operation, parameters)?;
+        let (info, _) = operation.wait_with_process_info(None)?;
+        Ok((process, info))
+    }
+
+    /// Starts creating a process on `operation`. Its pipes come from
+    /// [`Operation::wait_with_process_info`] once it completes.
+    pub fn create_process_with(&self, operation: &Operation, parameters: &str) -> Result<Process> {
+        let parameters = WideArg::new(parameters);
+        let mut process = core::ptr::null_mut();
+        // SAFETY: both handles are open, the parameters are NUL-terminated,
+        // a null security descriptor means the default, and `process`
+        // receives the handle.
+        check(unsafe {
+            ffi::HcsCreateProcess(
+                self.handle,
+                parameters.as_ptr(),
+                operation.start()?,
+                core::ptr::null(),
+                &mut process,
+            )
+        }?)?;
+        // SAFETY: HCS returned a new process handle the caller owns.
+        Ok(unsafe { Process::from_raw(process) })
+    }
+
+    /// Opens the process `process_id` in the compute system.
+    pub fn open_process(&self, process_id: u32) -> Result<Process> {
+        let mut process = core::ptr::null_mut();
+        // SAFETY: the handle is open and `process` receives the handle.
+        check(unsafe { ffi::HcsOpenProcess(self.handle, process_id, GENERIC_ALL, &mut process) }?)?;
+        // SAFETY: HCS returned a new process handle the caller owns.
+        Ok(unsafe { Process::from_raw(process) })
+    }
+
+    fn owned(handle: HCS_SYSTEM) -> Self {
+        Self {
+            handle,
+            events: None,
+        }
+    }
+
+    /// Gives up ownership of the handle. Nothing closes it; close it later
+    /// with `HcsCloseComputeSystem`.
+    ///
+    /// A callback set with [`set_callback`](Self::set_callback) keeps
+    /// firing until then, and what it captures is never freed.
+    pub fn into_raw(self) -> RawHcsHandle {
+        let mut this = core::mem::ManuallyDrop::new(self);
+        // HCS may call back for as long as the handle is open, so the
+        // callback stays registered on purpose.
+        if let Some(events) = this.events.take() {
+            events.keep();
+        }
+        this.handle
+    }
+
+    /// Takes ownership of a compute system handle.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be an open `HCS_SYSTEM` that nobody else owns. It is
+    /// closed on drop.
+    pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
+        Self::owned(handle)
+    }
+
+    /// The raw handle, for a call this crate doesn't wrap. `self` keeps
+    /// owning it.
+    pub fn as_raw(&self) -> RawHcsHandle {
+        self.handle
+    }
+
+    /// A view of a compute system handle the caller doesn't own.
+    ///
+    /// # Safety
+    ///
+    /// `handle` must be an open `HCS_SYSTEM` that stays open for `'a`.
+    pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
+        Borrowed::new(Self::owned(handle))
+    }
+}
+
+impl Drop for ComputeSystem {
+    /// Closes the handle. See [Closing the last handle](ComputeSystem#closing-the-last-handle).
+    fn drop(&mut self) {
+        // SAFETY: the handle is open and owned by `self`. HCS doesn't call
+        // a handle's callback once `HcsCloseComputeSystem` has returned.
+        let closed = unsafe { ffi::HcsCloseComputeSystem(self.handle) }.is_ok();
+        // If the close never ran, HCS may still call back: keep the callback
+        // registered. Otherwise dropping `events` unregisters it.
+        if !closed {
+            if let Some(events) = self.events.take() {
+                events.keep();
+            }
+        }
+    }
+}

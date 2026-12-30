@@ -1,0 +1,167 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Run-time loading of the HCS DLLs.
+//!
+//! The HCS functions are looked up when they are first called, not imported
+//! when the program loads. A program built with hcs-rs therefore always
+//! starts, even on a Windows build that lacks a newer function or on a host
+//! without the Containers or Hyper-V feature. Calling a missing function
+//! returns an error instead.
+
+use std::sync::OnceLock;
+
+use winerror_rs::{Error, HResult, Result};
+use winutils_rs::library::Library;
+
+const ERROR_MOD_NOT_FOUND: u32 = 126;
+const ERROR_PROC_NOT_FOUND: u32 = 127;
+
+/// A system DLL that is loaded from System32 on first use and kept loaded.
+pub(crate) struct Dll {
+    name: &'static str,
+    provided_by: &'static str,
+    library: OnceLock<Result<Library>>,
+}
+
+impl Dll {
+    /// `provided_by` names what installs the DLL, for the error message.
+    pub(crate) const fn new(name: &'static str, provided_by: &'static str) -> Self {
+        Self {
+            name,
+            provided_by,
+            library: OnceLock::new(),
+        }
+    }
+
+    fn library(&self) -> Result<&Library> {
+        self.library
+            .get_or_init(|| {
+                Library::load_system(self.name).map_err(|error| {
+                    let code = if error.code() == HResult::from_win32(ERROR_MOD_NOT_FOUND) {
+                        error.code()
+                    } else {
+                        HResult::from_win32(ERROR_MOD_NOT_FOUND)
+                    };
+                    Error::with_detail(
+                        code,
+                        format!(
+                            "{} could not be loaded ({}); it comes with {}",
+                            self.name,
+                            error.message().trim_end(),
+                            self.provided_by
+                        ),
+                    )
+                })
+            })
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
+    /// Looks up `name` once and caches the result in `cache`.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be the exact function pointer type of the export.
+    pub(crate) unsafe fn function<F: Copy + Send + Sync>(
+        &self,
+        cache: &OnceLock<Result<F>>,
+        name: &'static str,
+    ) -> Result<F> {
+        cache
+            .get_or_init(|| {
+                let library = self.library()?;
+                // SAFETY: the caller guarantees `F` matches the export, and
+                // the library stays loaded for the life of the process.
+                unsafe { library.symbol::<F>(name) }.map_err(|_| {
+                    Error::with_detail(
+                        HResult::from_win32(ERROR_PROC_NOT_FOUND),
+                        format!(
+                            "{name} is not available in {} on this version of Windows",
+                            self.name
+                        ),
+                    )
+                })
+            })
+            .clone()
+    }
+}
+
+/// Declares crate-private wrappers that call DLL functions loaded at run time.
+///
+/// Each wrapper is an `unsafe fn` with the same parameters as the export, and
+/// returns `Result` of the export's return type: an error when the DLL or the
+/// function is missing. Its pointer type is checked at compile time against
+/// the windows-sys declaration of the same name, so a wrong signature fails to
+/// build.
+macro_rules! dll_functions {
+    (
+        $dll:ident from $sys:path;
+        $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*
+    ) => {
+        use $sys as windows_sys_declarations;
+        $(
+            #[allow(non_snake_case, clippy::too_many_arguments)]
+            pub(crate) unsafe fn $name($($arg: $ty),*) -> winerror_rs::Result<dll_functions!(@ret $($ret)?)> {
+                type F = unsafe extern "system" fn($($ty),*) $(-> $ret)?;
+                // Fails to compile if `F` differs from the windows-sys declaration.
+                const _: F = windows_sys_declarations::$name;
+                static CACHE: std::sync::OnceLock<winerror_rs::Result<F>> = std::sync::OnceLock::new();
+                // SAFETY: `F` matches the windows-sys declaration, checked above.
+                let function = unsafe { $dll.function::<F>(&CACHE, stringify!($name)) }?;
+                // SAFETY: the caller upholds the contract of the export.
+                Ok(unsafe { function($($arg),*) })
+            }
+        )*
+    };
+    (@ret) => { () };
+    (@ret $ret:ty) => { $ret };
+}
+
+pub(crate) use dll_functions;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    type GetTickCount = unsafe extern "system" fn() -> u32;
+
+    #[test]
+    fn missing_dll_names_it() {
+        static DLL: Dll = Dll::new("hcs-rs-no-such.dll", "nothing");
+        static CACHE: OnceLock<Result<GetTickCount>> = OnceLock::new();
+        // SAFETY: the type is never called.
+        let error = unsafe { DLL.function::<GetTickCount>(&CACHE, "GetTickCount") }.unwrap_err();
+        assert_eq!(error.code(), HResult::from_win32(ERROR_MOD_NOT_FOUND));
+        assert!(error.detail().unwrap().contains("hcs-rs-no-such.dll"));
+    }
+
+    #[test]
+    fn missing_function_names_it() {
+        static DLL: Dll = Dll::new("kernel32.dll", "Windows");
+        static CACHE: OnceLock<Result<GetTickCount>> = OnceLock::new();
+        // SAFETY: the type is never called.
+        let error =
+            unsafe { DLL.function::<GetTickCount>(&CACHE, "HcsRsNoSuchFunction") }.unwrap_err();
+        assert_eq!(error.code(), HResult::from_win32(ERROR_PROC_NOT_FOUND));
+        assert!(error.detail().unwrap().contains("HcsRsNoSuchFunction"));
+    }
+
+    #[test]
+    fn present_function_is_found_and_cached() {
+        static DLL: Dll = Dll::new("kernel32.dll", "Windows");
+        static CACHE: OnceLock<Result<GetTickCount>> = OnceLock::new();
+        // SAFETY: GetTickCount takes nothing and returns a DWORD.
+        let first = unsafe { DLL.function::<GetTickCount>(&CACHE, "GetTickCount") }.unwrap();
+        // SAFETY: as above.
+        let second = unsafe { DLL.function::<GetTickCount>(&CACHE, "GetTickCount") }.unwrap();
+        assert_eq!(first as usize, second as usize);
+        // SAFETY: the pointer is GetTickCount.
+        assert!(unsafe { first() } > 0);
+    }
+}

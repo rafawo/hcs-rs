@@ -22,11 +22,12 @@ all-features = true
 default = ["schema"]
 # The typed HCS and HCN schema documents. Portable: builds and tests on any OS.
 schema = ["dep:serde", "dep:serde_json", "dep:chrono", "dep:base64", "dep:hex", "winutils-rs/serde"]
-# Self-closing wrappers for compute systems, processes and HDV devices. Being
-# replaced by the owned handle types, which become the default API.
+# Self-closing wrappers for HDV devices. Being replaced by owned handle types,
+# which become the default API.
 utilities = []
 
 [dependencies]
+bitflags = "2"
 base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
 hex = { version = "0.4", optional = true }
@@ -36,6 +37,11 @@ winerror-rs = "0.1"
 winutils-rs = "0.3"
 
 [target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_HostComputeSystem",
+] }
 widestring = "0.4"
 winapi = { version = "0.3", features = ["combaseapi", "winbase"] }
 # The API modules still use the 0.2 Win32 type aliases until they move to

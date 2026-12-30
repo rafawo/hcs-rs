@@ -52,6 +52,12 @@ jobs:
       - run: cargo doc $PATCH --no-deps --all-features --target x86_64-pc-windows-msvc
         env:
           RUSTDOCFLAGS: -D warnings
+      - name: No windows-sys type in the public API
+        run: |
+          if grep -rl "windows_sys" target/x86_64-pc-windows-msvc/doc/hcs_rs/; then
+            echo "windows-sys appears in the public documentation" >&2
+            exit 1
+          fi
 
   msrv:
     name: MSRV (1.85)
