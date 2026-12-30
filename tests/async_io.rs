@@ -1,0 +1,279 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Awaiting HCS calls, and blocking and async I/O on pipes like the ones a
+//! container process gets.
+
+#![cfg(windows)]
+
+use std::future::Future;
+use std::io::{ErrorKind, Read, Write};
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::pin::pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::task::{Context, Poll, Wake, Waker};
+use std::time::Duration;
+
+use hcs_rs::computecore::{ComputeSystem, OperationFuture, PipeReader, PipeWriter, Process};
+use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_OVERLAPPED, OPEN_EXISTING, PIPE_ACCESS_INBOUND,
+};
+use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
+use winerror_rs::codes;
+
+/// The smallest possible runtime: one future, on this thread.
+fn block_on<F: Future>(future: F) -> F::Output {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut future = pin!(future);
+    loop {
+        if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return output;
+        }
+        std::thread::park_timeout(Duration::from_secs(60));
+    }
+}
+
+/// A pipe's read and write ends, opened with `flags`.
+fn raw_pipe(flags: u32) -> (OwnedHandle, OwnedHandle) {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!(r"\\.\pipe\hcs-rs-test-{}-{number}", std::process::id());
+    let name: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: the name is NUL-terminated, and the handles are checked and
+    // owned by nobody else.
+    unsafe {
+        let reader = CreateNamedPipeW(
+            name.as_ptr(),
+            PIPE_ACCESS_INBOUND | flags,
+            0,
+            1,
+            4096,
+            4096,
+            0,
+            std::ptr::null(),
+        );
+        assert_ne!(reader, INVALID_HANDLE_VALUE);
+        let reader = OwnedHandle::from_raw_handle(reader);
+        let writer = CreateFileW(
+            name.as_ptr(),
+            GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        );
+        assert_ne!(writer, INVALID_HANDLE_VALUE);
+        (reader, OwnedHandle::from_raw_handle(writer))
+    }
+}
+
+fn pipe() -> (PipeReader, PipeWriter) {
+    let (reader, writer) = raw_pipe(FILE_FLAG_OVERLAPPED);
+    (reader.into(), writer.into())
+}
+
+/// More than the pipe and the buffers in this crate hold.
+fn big() -> Vec<u8> {
+    (0..1_000_000u32).map(|n| (n % 251) as u8).collect()
+}
+
+#[test]
+fn awaits_calls() {
+    let systems = block_on(ComputeSystem::enumerate_async(None)).unwrap();
+    assert!(systems.trim_start().starts_with('['), "{systems}");
+
+    // Started together, awaited in the other order.
+    let start = || {
+        OperationFuture::start(|operation| ComputeSystem::enumerate_with(operation, None)).unwrap()
+    };
+    let (first, second) = (start(), start());
+    block_on(second).unwrap();
+    block_on(first).unwrap();
+    // Dropping one that may still be running is fine.
+    drop(start());
+}
+
+#[test]
+fn awaited_call_reports_the_error() {
+    let create = ComputeSystem::create_async("hcs-rs-test-invalid", r#"{"NotAField":1}"#);
+    let error = block_on(create).unwrap_err();
+    println!("{error:#}");
+    let start = OperationFuture::start(|_| Err(codes::E_ACCESSDENIED.into()));
+    assert_eq!(start.unwrap_err().code(), codes::E_ACCESSDENIED);
+}
+
+/// Multithreaded runtimes move futures between threads.
+#[test]
+fn futures_are_send() {
+    fn send<T: Send>(value: T) -> T {
+        value
+    }
+    #[allow(dead_code)]
+    async fn all(system: &ComputeSystem, process: &Process) {
+        drop(send(system.start_async(None)));
+        drop(send(system.modify_async("{}")));
+        drop(send(system.create_process_async("{}")));
+        drop(send(system.wait_for_exit_async()));
+        drop(send(process.info_async()));
+        drop(send(process.wait_for_exit_async()));
+    }
+    drop(send(ComputeSystem::create_async("id", "{}")));
+}
+
+#[test]
+fn blocking_io() {
+    let (mut reader, mut writer) = pipe();
+    let data = big();
+    let sent = data.clone();
+    let thread = std::thread::spawn(move || writer.write_all(&sent).unwrap());
+    let mut received = Vec::new();
+    // The writer is dropped at the end, which ends the stream.
+    reader.read_to_end(&mut received).unwrap();
+    thread.join().unwrap();
+    assert!(received == data);
+}
+
+#[test]
+fn small_reads_get_everything() {
+    let (mut reader, mut writer) = pipe();
+    writer.write_all(b"hello").unwrap();
+    let mut buffer = [0; 2];
+    assert_eq!(reader.read(&mut buffer).unwrap(), 2);
+    assert_eq!(&buffer, b"he");
+    let mut rest = [0; 3];
+    reader.read_exact(&mut rest).unwrap();
+    assert_eq!(&rest, b"llo");
+    drop(writer);
+    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+    assert_eq!(reader.read(&mut buffer).unwrap(), 0);
+}
+
+#[test]
+fn writing_to_a_closed_pipe_fails() {
+    let (reader, mut writer) = pipe();
+    drop(reader);
+    let error = writer.write_all(b"x").unwrap_err();
+    println!("{error}");
+    assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+}
+
+#[test]
+fn handles_without_overlapped_io_are_refused() {
+    let (reader, _writer) = raw_pipe(0);
+    let raw = reader.as_raw_handle();
+    let mut reader = PipeReader::from(reader);
+    let error = reader.read(&mut [0; 1]).unwrap_err();
+    println!("{error}");
+    // Nothing was lost: the handle comes back.
+    assert_eq!(reader.into_handle().unwrap().as_raw_handle(), raw);
+}
+
+#[test]
+fn used_pipes_keep_their_handle() {
+    let (reader, mut writer) = pipe();
+    writer.write_all(b"x").unwrap();
+    assert!(writer.into_handle().is_err());
+    assert!(reader.into_handle().is_ok());
+}
+
+#[cfg(feature = "async")]
+mod futures_io_traits {
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
+    use futures_util::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{Future, big, block_on, pipe};
+
+    #[test]
+    fn both_ends_on_one_thread() {
+        let (mut reader, mut writer) = pipe();
+        let data = big();
+        let mut received = Vec::new();
+        block_on(async {
+            let write = async {
+                writer.write_all(&data).await.unwrap();
+                writer.close().await.unwrap();
+                assert!(writer.write(b"x").await.is_err());
+            };
+            let read = reader.read_to_end(&mut received);
+            futures_util::future::join(write, read).await.1.unwrap();
+        });
+        assert!(received == data);
+    }
+
+    #[test]
+    fn dropping_at_any_point_is_safe() {
+        for _ in 0..200 {
+            let (mut reader, mut writer) = pipe();
+            let mut context = Context::from_waker(Waker::noop());
+            let mut buffer = [0; 16];
+            {
+                let read = pin!(reader.read(&mut buffer));
+                assert!(read.poll(&mut context).is_pending());
+            }
+            // The read goes on without its future, so it isn't lost.
+            block_on(writer.write_all(b"kept")).unwrap();
+            assert_eq!(block_on(reader.read(&mut buffer)).unwrap(), 4);
+            assert_eq!(&buffer[..4], b"kept");
+            // Now drop the pipe itself while the kernel has a read.
+            {
+                let read = pin!(reader.read(&mut buffer));
+                assert!(read.poll(&mut context).is_pending());
+            }
+            drop(reader);
+        }
+    }
+
+    #[test]
+    fn dropped_writer_finishes_its_write() {
+        let (mut reader, mut writer) = pipe();
+        // More than the pipe holds, so the write can't be done yet.
+        let data = vec![7; 60_000];
+        assert_eq!(block_on(writer.write(&data)).unwrap(), data.len());
+        drop(writer);
+        let mut received = Vec::new();
+        block_on(reader.read_to_end(&mut received)).unwrap();
+        assert!(received == data);
+    }
+}
+
+#[cfg(feature = "tokio")]
+#[test]
+fn tokio_traits() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (mut reader, mut writer) = pipe();
+    let data = big();
+    let sent = data.clone();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let received = runtime.block_on(async {
+        let write = tokio::spawn(async move {
+            AsyncWriteExt::write_all(&mut writer, &sent).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        let mut received = Vec::new();
+        AsyncReadExt::read_to_end(&mut reader, &mut received)
+            .await
+            .unwrap();
+        write.await.unwrap();
+        received
+    });
+    assert!(received == data);
+}

@@ -23,6 +23,7 @@ use winerror_rs::{Error, Result, codes};
 
 use super::event::{Event, Registration, event_callback};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
+use super::pipe::{PipeReader, PipeWriter};
 use super::process::Process;
 use super::system::ComputeSystem;
 use crate::handle::{Borrowed, RawHcsHandle};
@@ -112,13 +113,13 @@ pub struct ProcessInfo {
     pub process_id: u32,
     /// The write end of the process's standard input, if it was requested
     /// with `CreateStdInPipe`.
-    pub stdin: Option<OwnedHandle>,
+    pub stdin: Option<PipeWriter>,
     /// The read end of the process's standard output, if it was requested
     /// with `CreateStdOutPipe`.
-    pub stdout: Option<OwnedHandle>,
+    pub stdout: Option<PipeReader>,
     /// The read end of the process's standard error, if it was requested
     /// with `CreateStdErrPipe`.
-    pub stderr: Option<OwnedHandle>,
+    pub stderr: Option<PipeReader>,
 }
 
 impl ProcessInfo {
@@ -130,9 +131,9 @@ impl ProcessInfo {
         };
         Self {
             process_id: info.ProcessId,
-            stdin: own(info.StdInput),
-            stdout: own(info.StdOutput),
-            stderr: own(info.StdError),
+            stdin: own(info.StdInput).map(PipeWriter::from),
+            stdout: own(info.StdOutput).map(PipeReader::from),
+            stderr: own(info.StdError).map(PipeReader::from),
         }
     }
 }
@@ -150,7 +151,8 @@ struct Completion(Mutex<Option<CompletionFn>>);
 ///
 /// Most methods in this crate have a blocking form that makes and waits on
 /// an operation itself, and a `*_with` form that takes one, for callers that
-/// want to wait later, cancel, or be called back:
+/// want to wait later, cancel, or be called back. To await a call instead,
+/// see the `*_async` methods and [`OperationFuture`](super::OperationFuture).
 ///
 /// ```no_run
 /// # fn main() -> winerror_rs::Result<()> {

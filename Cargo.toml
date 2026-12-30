@@ -28,6 +28,11 @@ storage = ["schema", "dep:virtdisk-rs"]
 # Native import and export of Windows image layers as tar archives.
 # Windows only; adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
+# futures-io's AsyncRead and AsyncWrite for process pipes. Awaiting HCS calls
+# needs no feature.
+async = ["dep:futures-io"]
+# tokio's AsyncRead and AsyncWrite for process pipes.
+tokio = ["dep:tokio"]
 
 [dependencies]
 bitflags = "2"
@@ -41,6 +46,8 @@ winutils-rs = "0.3"
 
 [target.'cfg(windows)'.dependencies]
 flate2 = { version = "1", optional = true }
+futures-io = { version = "0.3", optional = true }
+tokio = { version = "1", default-features = false, optional = true }
 tar = { version = "0.4", default-features = false, optional = true }
 windows-sys = { version = "0.101", features = [
     "Wdk_Foundation",
@@ -63,11 +70,13 @@ virtdisk-rs = { version = "3", optional = true }
 # Pulls the Nano Server image the layer import test imports.
 dkreg = "0.1"
 flate2 = "1"
+futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
 tar = { version = "0.4", default-features = false }
+tokio = { version = "1", default-features = false, features = ["io-util", "rt"] }
 # Creates and attaches the VHDs the storage tests format.
 virtdisk-rs = "3"
-# Compares layer IDs with vmcompute.dll's.
-windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader"] }
+# Compares layer IDs with vmcompute.dll's, and makes pipes to test with.
+windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader", "Win32_System_Pipes"] }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

@@ -8,15 +8,17 @@
 
 //! Compute systems: containers and virtual machines.
 
+use core::ffi::c_void;
 use core::fmt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle};
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
-use super::event::{Event, EventOptions, Registration, event_callback, register};
+use super::event::{Event, EventOptions, Events, already_exited, event_callback};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
+use super::future::OperationFuture;
 use super::operation::{Operation, ProcessInfo};
 use super::process::Process;
 use crate::handle::{Borrowed, RawHcsHandle};
@@ -41,7 +43,7 @@ pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
 /// that field, a drop only closes the handle and the system keeps running.
 pub struct ComputeSystem {
     handle: HCS_SYSTEM,
-    events: Option<Registration>,
+    events: Events,
 }
 
 // SAFETY: HCS compute system handles can be used from any thread, and the
@@ -54,15 +56,15 @@ impl fmt::Debug for ComputeSystem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ComputeSystem")
             .field("handle", &self.handle)
-            .field("callback", &self.events.is_some())
+            .field("callback", &self.events.has_callback())
             .finish()
     }
 }
 
-/// Defines a blocking method and its `*_with` form for a call that takes a
+/// Defines a blocking method and its `*_with` and `*_async` forms for a call that takes a
 /// handle, an operation and an optional options document.
 macro_rules! options_call {
-    ($(#[$doc:meta])* $name:ident, $name_with:ident, $function:ident, $handle:ident) => {
+    ($(#[$doc:meta])* $name:ident, $name_with:ident, $name_async:ident, $function:ident, $handle:ident) => {
         $(#[$doc])*
         ///
         /// Blocks until the call completes.
@@ -81,6 +83,15 @@ macro_rules! options_call {
             // NUL-terminated.
             check(unsafe { ffi::$function(self.$handle, operation.start()?, options.as_ptr()) }?)
         }
+
+        $(#[$doc])*
+        ///
+        /// Resolves when the call completes.
+        pub async fn $name_async(&self, options: Option<&str>) -> Result<()> {
+            OperationFuture::start(|operation| self.$name_with(operation, options))?
+                .await
+                .map(drop)
+        }
     };
 }
 pub(crate) use options_call;
@@ -93,6 +104,18 @@ impl ComputeSystem {
         let system = Self::create_with(&operation, id, configuration)?;
         operation.wait(None)?;
         Ok(system)
+    }
+
+    /// Creates a compute system as [`create`](Self::create) does. Resolves
+    /// when it is created.
+    pub async fn create_async(id: &str, configuration: &str) -> Result<Self> {
+        let mut system = None;
+        OperationFuture::start(|operation| {
+            system = Some(Self::create_with(operation, id, configuration)?);
+            Ok(())
+        })?
+        .await?;
+        Ok(system.expect("the call returned a handle"))
     }
 
     /// Starts creating a compute system on `operation`. The handle is
@@ -178,6 +201,12 @@ impl ComputeSystem {
         operation.wait(None)
     }
 
+    /// Lists the compute systems as [`enumerate`](Self::enumerate) does.
+    /// Resolves to the list.
+    pub async fn enumerate_async(query: Option<&str>) -> Result<String> {
+        OperationFuture::start(|operation| Self::enumerate_with(operation, query))?.await
+    }
+
     /// Starts listing the compute systems on `operation`; its result is the
     /// list.
     pub fn enumerate_with(operation: &Operation, query: Option<&str>) -> Result<()> {
@@ -207,6 +236,7 @@ impl ComputeSystem {
         /// Starts the compute system.
         start,
         start_with,
+        start_async,
         HcsStartComputeSystem,
         handle
     );
@@ -214,6 +244,7 @@ impl ComputeSystem {
         /// Asks the guest to shut down cleanly.
         shutdown,
         shutdown_with,
+        shutdown_async,
         HcsShutDownComputeSystem,
         handle
     );
@@ -221,6 +252,7 @@ impl ComputeSystem {
         /// Stops the compute system at once.
         terminate,
         terminate_with,
+        terminate_async,
         HcsTerminateComputeSystem,
         handle
     );
@@ -228,6 +260,7 @@ impl ComputeSystem {
         /// Pauses the compute system. `options` is a `PauseOptions` document.
         pause,
         pause_with,
+        pause_async,
         HcsPauseComputeSystem,
         handle
     );
@@ -235,6 +268,7 @@ impl ComputeSystem {
         /// Resumes a paused compute system.
         resume,
         resume_with,
+        resume_async,
         HcsResumeComputeSystem,
         handle
     );
@@ -243,6 +277,7 @@ impl ComputeSystem {
         /// document.
         save,
         save_with,
+        save_async,
         HcsSaveComputeSystem,
         handle
     );
@@ -251,6 +286,7 @@ impl ComputeSystem {
         /// `CrashOptions` document. Added in Windows Server 2022.
         crash,
         crash_with,
+        crash_async,
         HcsCrashComputeSystem,
         handle
     );
@@ -262,6 +298,12 @@ impl ComputeSystem {
         let operation = Operation::new()?;
         self.properties_with(&operation, query)?;
         operation.wait(None)
+    }
+
+    /// Resolves to the compute system's properties, as
+    /// [`properties`](Self::properties) returns them.
+    pub async fn properties_async(&self, query: Option<&str>) -> Result<String> {
+        OperationFuture::start(|operation| self.properties_with(operation, query))?.await
     }
 
     /// Starts a property query on `operation`; its result is the
@@ -280,6 +322,14 @@ impl ComputeSystem {
         let operation = Operation::new()?;
         self.modify_with(&operation, configuration, None)?;
         operation.wait(None).map(drop)
+    }
+
+    /// Changes the running compute system as [`modify`](Self::modify) does.
+    /// Resolves when the change is made.
+    pub async fn modify_async(&self, configuration: &str) -> Result<()> {
+        OperationFuture::start(|operation| self.modify_with(operation, configuration, None))?
+            .await
+            .map(drop)
     }
 
     /// Starts a change on `operation`. `identity` is a token handle the
@@ -317,6 +367,31 @@ impl ComputeSystem {
         check_with_document(hresult, &document)
     }
 
+    /// Resolves when the compute system stops, to its `SystemExitStatus`
+    /// document. Works on every supported Windows. Any number of tasks can
+    /// wait, before or after the exit.
+    ///
+    /// On Windows Server 2019, if the system stopped before the first wait
+    /// on this value, the result is its `Properties` document instead.
+    ///
+    /// To also use [`set_callback`](Self::set_callback) with options, call
+    /// that first.
+    pub async fn wait_for_exit_async(&self) -> Result<String> {
+        self.events
+            .exit(
+                |options, context| register(self.handle, options, context),
+                async {
+                    already_exited(
+                        self.wait_for_exit(Some(Duration::ZERO)),
+                        self.properties_async(None),
+                        r#""State":"Stopped""#,
+                    )
+                    .await
+                },
+            )
+            .await
+    }
+
     /// Calls `callback` for the compute system's events, such as
     /// [`SystemExited`](super::EventKind::SystemExited), until the handle is
     /// closed. Calls come from HCS threads, one at a time. A panic in the
@@ -328,25 +403,11 @@ impl ComputeSystem {
     where
         F: FnMut(&Event<'_>) + Send + 'static,
     {
-        if self.events.is_some() {
-            return Err(Error::new(
-                codes::HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET,
-            ));
-        }
         let handle = self.handle;
-        self.events = Some(register(callback, |context| {
-            // SAFETY: the handle is open; the context is a registry key,
-            // and a late event with it is ignored.
-            check(unsafe {
-                ffi::HcsSetComputeSystemCallback(
-                    handle,
-                    options.bits(),
-                    context,
-                    Some(event_callback),
-                )
-            }?)
-        })?);
-        Ok(())
+        self.events
+            .set_callback(options, callback, |options, context| {
+                register(handle, options, context)
+            })
     }
 
     /// Starts a process in the compute system from a `ProcessParameters`
@@ -356,6 +417,19 @@ impl ComputeSystem {
         let process = self.create_process_with(&operation, parameters)?;
         let (info, _) = operation.wait_with_process_info(None)?;
         Ok((process, info))
+    }
+
+    /// Starts a process as [`create_process`](Self::create_process) does.
+    /// Resolves when it has started.
+    pub async fn create_process_async(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
+        let mut process = None;
+        let (info, _) = OperationFuture::start(|operation| {
+            process = Some(self.create_process_with(operation, parameters)?);
+            Ok(())
+        })?
+        .with_process_info()
+        .await?;
+        Ok((process.expect("the call returned a handle"), info))
     }
 
     /// Starts creating a process on `operation`. Its pipes come from
@@ -391,7 +465,7 @@ impl ComputeSystem {
     fn owned(handle: HCS_SYSTEM) -> Self {
         Self {
             handle,
-            events: None,
+            events: Events::default(),
         }
     }
 
@@ -404,9 +478,7 @@ impl ComputeSystem {
         let mut this = core::mem::ManuallyDrop::new(self);
         // HCS may call back for as long as the handle is open, so the
         // callback stays registered on purpose.
-        if let Some(events) = this.events.take() {
-            events.keep();
-        }
+        this.events.keep();
         this.handle
     }
 
@@ -445,9 +517,16 @@ impl Drop for ComputeSystem {
         // If the close never ran, HCS may still call back: keep the callback
         // registered. Otherwise dropping `events` unregisters it.
         if !closed {
-            if let Some(events) = self.events.take() {
-                events.keep();
-            }
+            self.events.keep();
         }
     }
+}
+
+/// Has HCS report the handle's events to the callback with key `context`.
+fn register(handle: HCS_SYSTEM, options: EventOptions, context: *const c_void) -> Result<()> {
+    // SAFETY: the handle is open; the context is a registry key, and a late
+    // event with it is ignored.
+    check(unsafe {
+        ffi::HcsSetComputeSystemCallback(handle, options.bits(), context, Some(event_callback))
+    }?)
 }

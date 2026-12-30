@@ -23,6 +23,17 @@
 //! # }
 //! ```
 //!
+//! # Async
+//!
+//! Calls that take time also have an `*_async` form, and
+//! [`Process::wait_for_exit_async`] and [`ComputeSystem::wait_for_exit_async`]
+//! resolve on exit. They work with any async runtime. A process's standard
+//! pipes are [`PipeReader`] and [`PipeWriter`], which block by default and
+//! implement the futures-io traits with the `async` feature and tokio's with
+//! the `tokio` feature.
+//!
+//! # Windows versions
+//!
 //! Every function loads computecore.dll and looks itself up on first use, so
 //! a program using this crate starts on any Windows build. A function the
 //! running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`, and a host
@@ -31,13 +42,17 @@
 
 mod event;
 mod ffi;
+mod future;
 mod operation;
+mod pipe;
 mod process;
 mod service;
 mod system;
 
 pub use event::{Event, EventKind, EventOptions};
+pub use future::OperationFuture;
 pub use operation::{Operation, OperationType, ProcessInfo, ResourceType};
+pub use pipe::{PipeReader, PipeWriter};
 pub use process::Process;
 pub use service::*;
 pub use system::ComputeSystem;

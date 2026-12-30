@@ -8,14 +8,16 @@
 
 //! Processes running in a compute system.
 
+use core::ffi::c_void;
 use core::fmt;
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
-use super::event::{Event, EventOptions, Registration, event_callback, register};
+use super::event::{Event, EventOptions, Events, already_exited, event_callback};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
+use super::future::OperationFuture;
 use super::operation::{Operation, ProcessInfo};
 use super::system::options_call;
 use crate::handle::{Borrowed, RawHcsHandle};
@@ -28,7 +30,7 @@ use crate::handle::{Borrowed, RawHcsHandle};
 /// [`ComputeSystem::open_process`]: super::ComputeSystem::open_process
 pub struct Process {
     handle: HCS_PROCESS,
-    events: Option<Registration>,
+    events: Events,
 }
 
 // SAFETY: HCS process handles can be used from any thread, and the callback
@@ -41,7 +43,7 @@ impl fmt::Debug for Process {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Process")
             .field("handle", &self.handle)
-            .field("callback", &self.events.is_some())
+            .field("callback", &self.events.has_callback())
             .finish()
     }
 }
@@ -51,6 +53,7 @@ impl Process {
         /// Stops the process at once.
         terminate,
         terminate_with,
+        terminate_async,
         HcsTerminateProcess,
         handle
     );
@@ -59,6 +62,7 @@ impl Process {
         /// document, such as `{"Signal": "CtrlC"}`.
         signal,
         signal_with,
+        signal_async,
         HcsSignalProcess,
         handle
     );
@@ -72,28 +76,61 @@ impl Process {
         Ok(operation.wait_with_process_info(None)?.0)
     }
 
+    /// Resolves to what [`info`](Self::info) returns.
+    pub async fn info_async(&self) -> Result<ProcessInfo> {
+        let info = OperationFuture::start(|operation| {
+            // SAFETY: both handles are open.
+            check(unsafe { ffi::HcsGetProcessInfo(self.handle, operation.start()?) }?)
+        })?
+        .with_process_info()
+        .await?;
+        Ok(info.0)
+    }
+
     /// The process's properties, as a `ProcessStatus` document. `query` is a
     /// `ProcessPropertyQuery` document, if any.
     pub fn properties(&self, query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
+        self.properties_with(&operation, query)?;
+        operation.wait(None)
+    }
+
+    /// Resolves to what [`properties`](Self::properties) returns.
+    pub async fn properties_async(&self, query: Option<&str>) -> Result<String> {
+        OperationFuture::start(|operation| self.properties_with(operation, query))?.await
+    }
+
+    /// Starts a property query on `operation`; its result is the
+    /// `ProcessStatus` document.
+    pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::optional(query);
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
         check(unsafe {
             ffi::HcsGetProcessProperties(self.handle, operation.start()?, query.as_ptr())
-        }?)?;
-        operation.wait(None)
+        }?)
     }
 
     /// Changes the process with a `ProcessModifyRequest` document, for
     /// example to resize its console or close its standard input.
     pub fn modify(&self, settings: &str) -> Result<()> {
         let operation = Operation::new()?;
+        self.modify_with(&operation, settings)?;
+        operation.wait(None).map(drop)
+    }
+
+    /// Changes the process as [`modify`](Self::modify) does. Resolves when
+    /// the change is made.
+    pub async fn modify_async(&self, settings: &str) -> Result<()> {
+        OperationFuture::start(|operation| self.modify_with(operation, settings))?
+            .await
+            .map(drop)
+    }
+
+    /// Starts a change on `operation`.
+    pub fn modify_with(&self, operation: &Operation, settings: &str) -> Result<()> {
         let settings = WideArg::new(settings);
         // SAFETY: both handles are open and `settings` is NUL-terminated.
-        check(unsafe {
-            ffi::HcsModifyProcess(self.handle, operation.start()?, settings.as_ptr())
-        }?)?;
-        operation.wait(None).map(drop)
+        check(unsafe { ffi::HcsModifyProcess(self.handle, operation.start()?, settings.as_ptr()) }?)
     }
 
     /// Waits for the process to exit, forever if `timeout` is `None`, and
@@ -108,6 +145,28 @@ impl Process {
         check_with_document(hresult, &document)
     }
 
+    /// Resolves when the process exits, to its `ProcessStatus` document.
+    /// Works on every supported Windows. Any number of tasks can wait,
+    /// before or after the exit.
+    ///
+    /// To also use [`set_callback`](Self::set_callback) with options, call
+    /// that first.
+    pub async fn wait_for_exit_async(&self) -> Result<String> {
+        self.events
+            .exit(
+                |options, context| register(self.handle, options, context),
+                async {
+                    already_exited(
+                        self.wait_for_exit(Some(Duration::ZERO)),
+                        self.properties_async(None),
+                        r#""Exited":true"#,
+                    )
+                    .await
+                },
+            )
+            .await
+    }
+
     /// Calls `callback` for the process's events, such as
     /// [`ProcessExited`](super::EventKind::ProcessExited), until the handle
     /// is closed. Calls come from HCS threads, one at a time. A panic in the
@@ -116,20 +175,11 @@ impl Process {
     where
         F: FnMut(&Event<'_>) + Send + 'static,
     {
-        if self.events.is_some() {
-            return Err(Error::new(
-                codes::HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET,
-            ));
-        }
         let handle = self.handle;
-        self.events = Some(register(callback, |context| {
-            // SAFETY: the handle is open; the context is a registry key,
-            // and a late event with it is ignored.
-            check(unsafe {
-                ffi::HcsSetProcessCallback(handle, options.bits(), context, Some(event_callback))
-            }?)
-        })?);
-        Ok(())
+        self.events
+            .set_callback(options, callback, |options, context| {
+                register(handle, options, context)
+            })
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
@@ -141,9 +191,7 @@ impl Process {
         let mut this = core::mem::ManuallyDrop::new(self);
         // HCS may call back for as long as the handle is open, so the
         // callback stays registered on purpose.
-        if let Some(events) = this.events.take() {
-            events.keep();
-        }
+        this.events.keep();
         this.handle
     }
 
@@ -156,7 +204,7 @@ impl Process {
     pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
         Self {
             handle,
-            events: None,
+            events: Events::default(),
         }
     }
 
@@ -174,7 +222,7 @@ impl Process {
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
         Borrowed::new(Self {
             handle,
-            events: None,
+            events: Events::default(),
         })
     }
 }
@@ -187,9 +235,16 @@ impl Drop for Process {
         // If the close never ran, HCS may still call back: keep the callback
         // registered. Otherwise dropping `events` unregisters it.
         if !closed {
-            if let Some(events) = self.events.take() {
-                events.keep();
-            }
+            self.events.keep();
         }
     }
+}
+
+/// Has HCS report the handle's events to the callback with key `context`.
+fn register(handle: HCS_PROCESS, options: EventOptions, context: *const c_void) -> Result<()> {
+    // SAFETY: the handle is open; the context is a registry key, and a late
+    // event with it is ignored.
+    check(unsafe {
+        ffi::HcsSetProcessCallback(handle, options.bits(), context, Some(event_callback))
+    }?)
 }
