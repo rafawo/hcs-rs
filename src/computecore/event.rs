@@ -17,9 +17,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Poll, Waker};
 
-use windows_sys::Win32::Foundation::{
-    ERROR_NOT_FOUND, ERROR_PROC_NOT_FOUND, ERROR_TIMEOUT, WAIT_TIMEOUT,
-};
+use windows_sys::Win32::Foundation::{ERROR_PROC_NOT_FOUND, ERROR_TIMEOUT, WAIT_TIMEOUT};
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::wide;
@@ -340,15 +338,12 @@ pub(crate) async fn already_exited(
         Ok(document) => return Ok(Some(document)),
         Err(error) => error,
     };
-    let event_will_come = [
+    let running = [
         codes::HCS_E_OPERATION_TIMEOUT,
         HResult::from_win32(WAIT_TIMEOUT),
         HResult::from_win32(ERROR_TIMEOUT),
-        // It exited, and the wait leaves that to the callback, which HCS
-        // calls even if it was registered after the exit.
-        HResult::from_win32(ERROR_NOT_FOUND),
     ];
-    if event_will_come.contains(&error.code()) {
+    if running.contains(&error.code()) {
         return Ok(None);
     }
     if error.code() != HResult::from_win32(ERROR_PROC_NOT_FOUND) {
