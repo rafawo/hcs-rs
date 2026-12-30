@@ -23,7 +23,29 @@ All of them are served by the Host Compute Service (vmcompute.exe). The C declar
 | Feature | Default | What it adds |
 | --- | --- | --- |
 | `schema` | yes | The HCS schema types, version 2.0 to 2.2. Builds on every target. |
-| `utilities` | no | Higher-level types on top of the wrappers, such as compute systems and processes that close their handles on drop. |
+| `utilities` | no | Higher-level types for HDV device emulation. Being replaced by owned types, as in `computecore`. |
+
+## Example
+
+```rust,no_run
+use hcs_rs::computecore::{self, ComputeSystem, EventKind, EventOptions};
+
+println!("{}", computecore::service_properties(None)?);
+
+// Open a running container and watch for it to stop.
+let mut system = ComputeSystem::open("my-container")?;
+system.set_callback(EventOptions::empty(), |event| {
+    if event.kind() == EventKind::SystemExited {
+        println!("exited: {:?}", event.data());
+    }
+})?;
+system.shutdown(None)?;
+# Ok::<(), winerror_rs::Error>(())
+```
+
+Handles close on drop. Each handle type can also give up its handle (`into_raw`), take over one (`from_raw`), lend it (`as_raw`), or be a `Borrowed` view of a handle someone else owns (`borrow_raw`).
+
+The HCS DLLs are loaded at run time, so a program using hcs-rs starts on any Windows build. A function the running Windows lacks returns `ERROR_PROC_NOT_FOUND`.
 
 ## Requirements
 
@@ -51,6 +73,9 @@ Breaking changes:
 - The schema uses `winutils_rs::guid::Guid`, re-exported as `schema::utils::Guid`. `GuidSerde` is a deprecated alias. The JSON format is unchanged.
 - The `19h1` feature is gone. Schema 2.2 types are always available, and the 2.2 fields that were required are now `Option`: `Device::device_type`, `Device::location_path`, `Memory::pin_backing_pages` and `Memory::forbid_small_backing_pages`.
 - The `bindings` feature is gone; the C declarations are private.
+- `computecore` is rewritten around owned types. `ComputeSystem`, `Process` and `Operation` close their handles on drop, take and return `&str` and `Path`, and return the HCS result document as a `String`, or as the error's detail on failure. Every call has a blocking form, such as `system.start(None)`, and a `*_with` form that takes an `Operation` to wait on later, cancel, or be called back on. The free functions taking raw handles, `HcsSafeHandle`, `HcsWrappedHandleDropPolicy` and `computecore::utilities` are gone. In 0.9 terms: `HcsSystem`, `HcsProcess` and `HcsOperation` become `ComputeSystem`, `Process` and `Operation`; `set_handle_policy(Ignore)` becomes `into_raw`; `wrap_handle` becomes the unsafe `from_raw`, or `borrow_raw` for a handle someone else owns; `get_result` becomes `result`, and `wait_for_result(ms)` becomes `wait(Some(duration))`.
+- Callbacks are closures. `Operation::with_completion` runs once when the call completes; `ComputeSystem::set_callback` and `Process::set_callback` receive an `Event` with its `EventKind` and JSON data. A panic in a callback is caught.
+- The `utilities` feature now only holds the HDV helpers.
 
 Other changes:
 
@@ -58,6 +83,9 @@ Other changes:
 - Dependencies updated: base64 0.22, hex 0.4, chrono 0.4 without default features.
 - GitHub Actions CI: tests on Linux and Windows, clippy, rustdoc and the minimum Rust version.
 - Licensed MIT OR Apache-2.0 in the manifest, matching the license files.
+- computecore.dll is loaded, and its functions looked up, at run time. A program using hcs-rs starts on any Windows build; a function that build lacks fails with `ERROR_PROC_NOT_FOUND`, and a host without the DLL fails with `ERROR_MOD_NOT_FOUND`, each with a detail naming what is missing.
+- New in `computecore`: `ComputeSystem::wait_for_exit`, `Process::wait_for_exit`, `crash`, `grant_vm_group_access`, `revoke_vm_group_access`, `processor_compatibility_from_saved_state`, the `*_in_namespace` calls, `Operation::add_resource` and `Operation::with_notifications`.
+- Tests of the read-only HCS calls run on GitHub's Windows runners.
 
 ### 0.9.1 - Jan 6, 2020
 
