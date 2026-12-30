@@ -181,6 +181,17 @@ mod windows {
     struct Current {
         name: String,
         stream: BackupStream,
+        info: BasicInfo,
+    }
+
+    impl Current {
+        /// Finishes the file: its attributes and times are set last, since
+        /// a read-only file can't take more streams and writing changes
+        /// its times.
+        fn finish(self) -> Result<()> {
+            set_basic_info(self.stream.handle(), &self.info)
+                .map_err(|error| error.set_detail(format!("could not finish {}", self.name)))
+        }
     }
 
     /// Copies `reader` into the backup stream as one record.
@@ -239,8 +250,9 @@ mod windows {
                     }
                 }
             }
-            // Closing the file finishes its backup stream.
-            current = None;
+            if let Some(open) = current.take() {
+                open.finish()?;
+            }
 
             if format::whiteout_target(&name).is_some() {
                 return Err(Error::with_detail(
@@ -301,7 +313,6 @@ mod windows {
                             attributes: info.attributes,
                         },
                     )?;
-                    set_basic_info(&handle, &info)?;
                     let mut stream = BackupStream::new(handle);
                     if let Some(descriptor) = &meta.security_descriptor {
                         stream.write(&format::stream_header(
@@ -341,7 +352,7 @@ mod windows {
                         directories.push((components.join("/"), info));
                     }
                     imported.files += 1;
-                    current = Some(Current { name, stream });
+                    current = Some(Current { name, stream, info });
                 }
                 other => {
                     return Err(Error::with_detail(
@@ -351,7 +362,9 @@ mod windows {
                 }
             }
         }
-        drop(current);
+        if let Some(open) = current.take() {
+            open.finish()?;
+        }
 
         for (name, info) in directories.iter().rev() {
             let components: Vec<&str> = name.split('/').collect();

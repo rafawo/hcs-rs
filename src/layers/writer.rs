@@ -371,7 +371,9 @@ impl Root {
                 &mut status,
                 ptr::null(),
                 attributes,
-                FILE_SHARE_READ,
+                // Other handles to the folders stay usable: creating a link
+                // in a folder opens it for adding a file.
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                 disposition,
                 options
                     | FILE_OPEN_REPARSE_POINT
@@ -440,6 +442,10 @@ impl BackupStream {
             handle,
             context: ptr::null_mut(),
         }
+    }
+
+    pub(crate) fn handle(&self) -> &OwnedHandle {
+        &self.handle
     }
 
     /// Sets the file's reparse point (a symbolic link or junction) from a
