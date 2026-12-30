@@ -35,6 +35,9 @@ pub mod netschema;
 #[cfg(feature = "schema")]
 pub mod schema;
 
+#[cfg(all(windows, feature = "storage"))]
+pub mod storage;
+
 /// The result of an HCS call. Errors are [`winerror_rs::Error`], which
 /// carries the `HRESULT` and, where HCS returns one, the result document as
 /// its detail.

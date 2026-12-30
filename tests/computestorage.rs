@@ -29,9 +29,9 @@ fn format_writable_layer_vhd_and_find_its_volume() {
     let dir = temp_dir("sandbox");
     let path = dir.join("sandbox.vhdx");
     let disk = VirtualDisk::create(&path).size(1 << 30).create().unwrap();
-    disk.attach().attach().unwrap();
-
+    // HcsFormatWritableLayerVhd takes a VHD that isn't attached.
     computestorage::format_writable_layer_vhd(disk.as_handle()).unwrap();
+    disk.attach().attach().unwrap();
     let volume = computestorage::layer_vhd_mount_path(disk.as_handle()).unwrap();
     println!("{}", volume.display());
     assert!(

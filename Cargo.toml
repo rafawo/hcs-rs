@@ -22,6 +22,9 @@ all-features = true
 default = ["schema"]
 # The typed HCS and HCN schema documents. Portable: builds and tests on any OS.
 schema = ["dep:serde", "dep:serde_json", "dep:chrono", "dep:base64", "dep:hex", "winutils-rs/serde"]
+# Container storage workflows: base image and utility VM image setup,
+# container sandboxes, VM group access. Windows only; uses virtdisk-rs.
+storage = ["schema", "dep:virtdisk-rs"]
 
 [dependencies]
 bitflags = "2"
@@ -37,11 +40,14 @@ winutils-rs = "0.3"
 windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_HostComputeNetwork",
     "Win32_System_HostComputeSystem",
     "Win32_System_Hypervisor",
 ] }
+virtdisk-rs = { version = "3", optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 # Creates and attaches the VHDs the storage tests format.

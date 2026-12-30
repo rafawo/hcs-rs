@@ -123,20 +123,20 @@ pub fn destroy_layer(layer_path: &Path) -> Result<()> {
     check(unsafe { HcsDestroyLayer(layer_path.as_ptr()) }?)
 }
 
-/// Sets up the base OS layer at `layer_path` for use by a utility VM, on the
-/// VHD `vhd`, which must be attached. `options` is an `OsLayerOptions`
-/// document, if any.
+/// Sets up the base OS layer at `layer_path`. For a container layer, `vhd`
+/// is `None`; for a utility VM layer, it is the attached VHD the utility
+/// VM's system volume is written to. `options` is an `OsLayerOptions`
+/// document, if any; its `Type` says which kind of layer this is.
 pub fn setup_base_os_layer(
     layer_path: &Path,
-    vhd: BorrowedHandle<'_>,
+    vhd: Option<BorrowedHandle<'_>>,
     options: Option<&str>,
 ) -> Result<()> {
     let (layer_path, options) = (WideArg::path(layer_path), WideArg::optional(options));
+    let vhd = vhd.map_or(core::ptr::null_mut(), |vhd| vhd.as_raw_handle());
     // SAFETY: the strings are NUL-terminated (or null) and the handle is
-    // open for the call.
-    check(unsafe {
-        HcsSetupBaseOSLayer(layer_path.as_ptr(), vhd.as_raw_handle(), options.as_ptr())
-    }?)
+    // null or open for the call.
+    check(unsafe { HcsSetupBaseOSLayer(layer_path.as_ptr(), vhd, options.as_ptr()) }?)
 }
 
 /// Sets up the base OS layer at `layer_path` on the mounted volume
@@ -214,8 +214,8 @@ pub fn detach_layer_storage_filter(layer_path: &Path) -> Result<()> {
     check(unsafe { HcsDetachLayerStorageFilter(layer_path.as_ptr()) }?)
 }
 
-/// Formats the attached VHD `vhd` as a writable layer: one NTFS volume, set
-/// up the way containers expect.
+/// Formats the VHD `vhd`, which must not be attached, as a writable layer:
+/// one NTFS volume, set up the way containers expect.
 pub fn format_writable_layer_vhd(vhd: BorrowedHandle<'_>) -> Result<()> {
     // SAFETY: the handle is open for the call.
     check(unsafe { HcsFormatWritableLayerVhd(vhd.as_raw_handle()) }?)
