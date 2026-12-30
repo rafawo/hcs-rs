@@ -31,10 +31,12 @@ layers = ["storage", "dep:tar", "dep:flate2"]
 # Process-isolated Windows containers and the commands run in them. Windows
 # only.
 containers = ["storage"]
-# futures-io's AsyncRead and AsyncWrite for process pipes. Awaiting HCS calls
-# needs no feature.
+# Named pipes and Hyper-V sockets. Windows only; adds no dependency.
+sockets = ["windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Pipes"]
+# futures-io's AsyncRead and AsyncWrite for process pipes and sockets.
+# Awaiting HCS calls needs no feature.
 async = ["dep:futures-io"]
-# tokio's AsyncRead and AsyncWrite for process pipes.
+# tokio's AsyncRead and AsyncWrite for process pipes and sockets.
 tokio = ["dep:tokio"]
 
 [dependencies]

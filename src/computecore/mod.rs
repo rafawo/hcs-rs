@@ -44,17 +44,15 @@ mod event;
 mod ffi;
 mod future;
 mod operation;
-mod pipe;
+pub(crate) mod pipe;
 mod process;
 mod service;
 mod system;
 
 pub use event::{Event, EventKind, EventOptions};
 pub use future::OperationFuture;
-#[cfg(feature = "containers")]
-pub(crate) use future::block_on;
-#[cfg(feature = "containers")]
-pub(crate) use future::block_on_until;
+#[cfg(any(feature = "containers", feature = "sockets"))]
+pub(crate) use future::{block_on, block_on_until};
 pub use operation::{Operation, OperationType, ProcessInfo, ResourceType};
 pub use pipe::{PipeReader, PipeWriter};
 pub use process::Process;

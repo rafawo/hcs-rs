@@ -27,7 +27,11 @@ use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA,
+    ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, HANDLE,
+};
+#[cfg(feature = "sockets")]
+use windows_sys::Win32::Networking::WinSock::{
+    SD_SEND, SOCKET, WSABUF, WSARecv, WSASend, shutdown,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
@@ -40,25 +44,42 @@ use super::future::block_on;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
+/// What a [`Pipe`] owns.
+pub(crate) enum Handle {
+    File(OwnedHandle),
+    #[cfg(feature = "sockets")]
+    Socket(std::os::windows::io::OwnedSocket),
+}
+
+impl Handle {
+    pub(crate) fn raw(&self) -> HANDLE {
+        match self {
+            Self::File(handle) => handle.as_raw_handle(),
+            #[cfg(feature = "sockets")]
+            Self::Socket(socket) => {
+                std::os::windows::io::AsRawSocket::as_raw_socket(socket) as HANDLE
+            }
+        }
+    }
+}
+
 /// A handle bound to the Windows thread pool, which gets its completions.
-struct Pipe {
-    handle: ManuallyDrop<OwnedHandle>,
+pub(crate) struct Pipe {
+    pub(crate) handle: ManuallyDrop<Handle>,
     pool: PTP_IO,
+    /// Whether an empty write means the end of the data.
+    #[cfg(feature = "sockets")]
+    pub(crate) message_mode: bool,
 }
 
 impl Pipe {
     /// Gives the handle back if it can't be bound, such as when it wasn't
     /// opened for overlapped I/O.
-    fn bind(handle: OwnedHandle) -> Result<Self, (io::Error, OwnedHandle)> {
+    pub(crate) fn bind(handle: Handle) -> Result<Self, (io::Error, Handle)> {
         // SAFETY: the handle is open, and `completed` doesn't use the
         // context.
         let pool = unsafe {
-            CreateThreadpoolIo(
-                handle.as_raw_handle(),
-                Some(completed),
-                ptr::null_mut(),
-                ptr::null(),
-            )
+            CreateThreadpoolIo(handle.raw(), Some(completed), ptr::null_mut(), ptr::null())
         };
         if pool == 0 {
             return Err((io::Error::last_os_error(), handle));
@@ -66,7 +87,16 @@ impl Pipe {
         Ok(Self {
             handle: ManuallyDrop::new(handle),
             pool,
+            #[cfg(feature = "sockets")]
+            message_mode: false,
         })
+    }
+}
+
+#[cfg(feature = "sockets")]
+impl fmt::Debug for Pipe {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.handle.raw().fmt(f)
     }
 }
 
@@ -95,11 +125,11 @@ enum State {
 /// One read or write at a time, on its own buffer. The `OVERLAPPED` comes
 /// first, so the kernel's pointer to it is a pointer to the request.
 #[repr(C)]
-struct Request {
+pub(crate) struct Request {
     overlapped: UnsafeCell<OVERLAPPED>,
     buffer: UnsafeCell<Vec<u8>>,
     state: Mutex<State>,
-    pipe: Arc<Pipe>,
+    pub(crate) pipe: Arc<Pipe>,
 }
 
 // SAFETY: `overlapped` and `buffer` are only touched by the single owner
@@ -116,7 +146,7 @@ enum Direction {
 }
 
 impl Request {
-    fn new(pipe: Arc<Pipe>) -> Arc<Self> {
+    pub(crate) fn new(pipe: Arc<Pipe>) -> Arc<Self> {
         Arc::new(Self {
             overlapped: UnsafeCell::new(OVERLAPPED::default()),
             buffer: UnsafeCell::new(Vec::new()),
@@ -133,6 +163,46 @@ impl Request {
     /// write of all of it. Its result comes from [`poll`](Self::poll), even
     /// if it fails at once. The state must be `Idle`.
     fn start(self: &Arc<Self>, direction: Direction) {
+        // SAFETY: the calls below follow `start_with`'s rules.
+        self.start_with(|handle, buffer, overlapped| unsafe {
+            let (data, len) = (buffer.as_mut_ptr(), buffer.len() as u32);
+            #[cfg(feature = "sockets")]
+            if let Handle::Socket(_) = &*self.pipe.handle {
+                let buffer = WSABUF { len, buf: data };
+                let socket = handle as SOCKET;
+                let result = match direction {
+                    Direction::Read => WSARecv(
+                        socket,
+                        &buffer,
+                        1,
+                        ptr::null_mut(),
+                        &mut 0,
+                        overlapped,
+                        None,
+                    ),
+                    Direction::Write => {
+                        WSASend(socket, &buffer, 1, ptr::null_mut(), 0, overlapped, None)
+                    }
+                };
+                return result == 0;
+            }
+            let ok = match direction {
+                Direction::Read => ReadFile(handle, data, len, ptr::null_mut(), overlapped),
+                Direction::Write => WriteFile(handle, data, len, ptr::null_mut(), overlapped),
+            };
+            ok != 0
+        });
+    }
+
+    /// Sends the request to the kernel with `call`, which must make one
+    /// overlapped call on the handle with the `OVERLAPPED` it gets, use no
+    /// memory after it returns but that and the buffer, and return whether
+    /// the call succeeded, with the last error set if not. The state must be
+    /// `Idle`.
+    pub(crate) fn start_with(
+        self: &Arc<Self>,
+        call: impl FnOnce(HANDLE, &mut Vec<u8>, *mut OVERLAPPED) -> bool,
+    ) {
         *self.state() = State::Pending(None);
         // The kernel's reference, taken back in `completed` or below.
         let raw = Arc::into_raw(Arc::clone(self));
@@ -141,17 +211,12 @@ impl Request {
         // the kernel is done, because of the reference above. The handle is
         // open and bound to `pool`.
         let error = unsafe {
-            let handle = self.pipe.handle.as_raw_handle();
+            let handle = self.pipe.handle.raw();
             let overlapped = raw.cast_mut().cast::<OVERLAPPED>();
             *overlapped = OVERLAPPED::default();
             let buffer = &mut *self.buffer.get();
-            let (data, len) = (buffer.as_mut_ptr(), buffer.len() as u32);
             StartThreadpoolIo(self.pipe.pool);
-            let ok = match direction {
-                Direction::Read => ReadFile(handle, data, len, ptr::null_mut(), overlapped),
-                Direction::Write => WriteFile(handle, data, len, ptr::null_mut(), overlapped),
-            };
-            if ok != 0 {
+            if call(handle, buffer, overlapped) {
                 // It is done, and `completed` is still called.
                 return;
             }
@@ -172,7 +237,7 @@ impl Request {
 
     /// Waits for the request the kernel has, if any. `Ready(None)` means
     /// there was none; otherwise its result, after which it is idle.
-    fn poll(&self, context: &mut Context<'_>) -> Poll<Option<(u32, usize)>> {
+    pub(crate) fn poll(&self, context: &mut Context<'_>) -> Poll<Option<(u32, usize)>> {
         let mut state = self.state();
         match &mut *state {
             State::Idle => Poll::Ready(None),
@@ -190,11 +255,11 @@ impl Request {
 
     /// Asks the kernel to give up on the request, if it has it. Its
     /// completion still comes, and frees it.
-    fn cancel(&self) {
+    pub(crate) fn cancel(&self) {
         if matches!(*self.state(), State::Pending(_)) {
             // SAFETY: the handle is open. The pointer only identifies the
             // request; if it just completed, nothing is found.
-            unsafe { CancelIoEx(self.pipe.handle.as_raw_handle(), self.overlapped.get()) };
+            unsafe { CancelIoEx(self.pipe.handle.raw(), self.overlapped.get()) };
         }
     }
 }
@@ -229,10 +294,14 @@ impl End {
     fn request(&mut self) -> io::Result<&Arc<Request>> {
         if let Self::Unused(_) = self {
             if let Self::Unused(handle) = core::mem::replace(self, Self::Closed) {
-                match Pipe::bind(handle) {
+                match Pipe::bind(Handle::File(handle)) {
                     Ok(pipe) => *self = Self::Bound(Request::new(Arc::new(pipe))),
                     Err((error, handle)) => {
-                        *self = Self::Unused(handle);
+                        // Binding gives back what it got, which is a file.
+                        #[allow(irrefutable_let_patterns)]
+                        if let Handle::File(handle) = handle {
+                            *self = Self::Unused(handle);
+                        }
                         return Err(error);
                     }
                 }
@@ -250,14 +319,14 @@ impl End {
     fn debug(&self, name: &str, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let handle = match self {
             Self::Unused(handle) => Some(handle.as_raw_handle()),
-            Self::Bound(request) => Some(request.pipe.handle.as_raw_handle()),
+            Self::Bound(request) => Some(request.pipe.handle.raw()),
             Self::Closed => None,
         };
         f.debug_struct(name).field("handle", &handle).finish()
     }
 }
 
-fn os_error(code: u32) -> io::Error {
+pub(crate) fn os_error(code: u32) -> io::Error {
     io::Error::from_raw_os_error(code as i32)
 }
 
@@ -274,6 +343,8 @@ pub struct PipeReader {
     /// The part of the buffer that was read but not returned yet.
     start: usize,
     filled: usize,
+    /// Whether the end was read.
+    ended: bool,
 }
 
 impl PipeReader {
@@ -283,7 +354,7 @@ impl PipeReader {
         context: &mut Context<'_>,
         out: &mut [u8],
     ) -> Poll<io::Result<usize>> {
-        if out.is_empty() {
+        if out.is_empty() || self.ended {
             return Poll::Ready(Ok(0));
         }
         let request = self.end.request()?;
@@ -303,10 +374,14 @@ impl PipeReader {
             match result {
                 // The rest of a long message comes with the next read.
                 (0 | ERROR_MORE_DATA, transferred) => {
+                    self.ended = transferred == 0;
                     self.start = 0;
                     self.filled = transferred;
                 }
-                (ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF, _) => return Poll::Ready(Ok(0)),
+                (ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF, _) => {
+                    self.ended = true;
+                    return Poll::Ready(Ok(0));
+                }
                 (error, _) => return Poll::Ready(Err(os_error(error))),
             }
         }
@@ -341,6 +416,9 @@ impl Drop for PipeReader {
 /// done.
 pub struct PipeWriter {
     end: End,
+    /// Whether the empty write that ends the data was started.
+    #[cfg(feature = "sockets")]
+    ending: bool,
 }
 
 impl PipeWriter {
@@ -385,10 +463,27 @@ impl PipeWriter {
         })
     }
 
-    /// Waits for the write in progress, then closes the pipe.
-    #[cfg(any(feature = "async", feature = "tokio"))]
-    fn poll_finish(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let result = ready!(self.poll_written(context));
+    /// Waits for the write in progress, then ends the data and closes the
+    /// pipe, like [`finish`](Self::finish).
+    pub(crate) fn poll_finish(&mut self, context: &mut Context<'_>) -> Poll<io::Result<()>> {
+        #[allow(unused_mut)]
+        let mut result = ready!(self.poll_written(context));
+        #[cfg(feature = "sockets")]
+        if let (End::Bound(request), true) = (&self.end, result.is_ok()) {
+            if let Handle::Socket(_) = &*request.pipe.handle {
+                // SAFETY: the socket is open.
+                if unsafe { shutdown(request.pipe.handle.raw() as SOCKET, SD_SEND) } != 0 {
+                    result = Err(io::Error::last_os_error());
+                }
+            } else if request.pipe.message_mode && !self.ending {
+                self.ending = true;
+                // SAFETY: `poll_written` was ready, so the request is idle
+                // and the buffer is ours.
+                unsafe { (*request.buffer.get()).clear() };
+                request.start(Direction::Write);
+                result = ready!(self.poll_written(context));
+            }
+        }
         self.end = End::Closed;
         Poll::Ready(result)
     }
@@ -421,6 +516,7 @@ impl From<OwnedHandle> for PipeReader {
             end: End::Unused(handle),
             start: 0,
             filled: 0,
+            ended: false,
         }
     }
 }
@@ -432,6 +528,8 @@ impl From<OwnedHandle> for PipeWriter {
     fn from(handle: OwnedHandle) -> Self {
         Self {
             end: End::Unused(handle),
+            #[cfg(feature = "sockets")]
+            ending: false,
         }
     }
 }
@@ -456,9 +554,41 @@ impl PipeWriter {
     pub fn into_handle(self) -> Result<OwnedHandle, Self> {
         match self.end {
             End::Unused(handle) => Ok(handle),
-            end => Err(Self { end }),
+            end => Err(Self {
+                end,
+                #[cfg(feature = "sockets")]
+                ending: self.ending,
+            }),
         }
     }
+
+    /// Waits until Windows has everything written, then closes the pipe, so
+    /// the other end reads the end of the data once it has read the rest.
+    ///
+    /// For half of a [`NamedPipeStream`] or an [`HvSocketStream`], this is
+    /// their `close_write`.
+    ///
+    /// [`NamedPipeStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.NamedPipeStream.html
+    /// [`HvSocketStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.HvSocketStream.html
+    pub fn finish(mut self) -> io::Result<()> {
+        block_on(poll_fn(|context| self.poll_finish(context)))
+    }
+}
+
+/// The two halves of a connection, which share its handle.
+#[cfg(feature = "sockets")]
+pub(crate) fn duplex(pipe: Arc<Pipe>) -> (PipeReader, PipeWriter) {
+    let reader = PipeReader {
+        end: End::Bound(Request::new(Arc::clone(&pipe))),
+        start: 0,
+        filled: 0,
+        ended: false,
+    };
+    let writer = PipeWriter {
+        end: End::Bound(Request::new(pipe)),
+        ending: false,
+    };
+    (reader, writer)
 }
 
 impl fmt::Debug for PipeReader {

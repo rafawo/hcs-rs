@@ -26,8 +26,9 @@ All of them are served by the Host Compute Service (vmcompute.exe). The C declar
 | `storage` | no | Container storage workflows: base image and utility VM image setup, container sandboxes, VM group access. Windows only; adds virtdisk-rs. |
 | `layers` | no | Native import of Windows image layers from their tar or tar.gz archives, export back to tar, and a store of unpacked layers. Windows only; adds tar and flate2, and turns on `storage`. |
 | `containers` | no | Process-isolated Windows containers and the commands run in them. Windows only; turns on `storage`. |
-| `async` | no | futures-io's `AsyncRead` and `AsyncWrite` for process pipes. Awaiting HCS calls needs no feature. Windows only. |
-| `tokio` | no | tokio's `AsyncRead` and `AsyncWrite` for process pipes. Windows only. |
+| `sockets` | no | Named pipes and Hyper-V sockets, to talk with programs in containers and VMs. Windows only; adds no dependency. |
+| `async` | no | futures-io's `AsyncRead` and `AsyncWrite` for process pipes and sockets. Awaiting HCS calls needs no feature. Windows only. |
+| `tokio` | no | tokio's `AsyncRead` and `AsyncWrite` for process pipes and sockets. Windows only. |
 
 ## Example
 
@@ -100,6 +101,7 @@ Other changes:
 - Async: every `computecore` call that takes time has an `*_async` form, such as `system.start_async(None).await`, and `wait_for_exit_async` resolves when a compute system or process exits, also on Windows Server 2019. `OperationFuture` awaits any other call that takes an `Operation`. HCS wakes the task itself, so any async runtime works. Several tasks can wait for the same exit, alongside a callback.
 - New `PipeReader` and `PipeWriter`, for a process's standard pipes: `std::io::Read` and `Write` by default, the futures-io traits with the `async` feature, and tokio's with the `tokio` feature. I/O goes through the Windows thread pool, and dropping a reader, writer or future at any point is safe.
 - New `containers` feature (Windows): `Container::builder` sets a process-isolated container's memory, processors, network namespace, and mapped folders and pipes, and creates it on a mounted `Sandbox`. `container.command("cmd").args(["/c", "ver"]).output()` runs a process in it, with an API like `std::process::Command`: exit codes, piped input and output, environment, user, and consoles that can be resized. Every call that waits also has an `*_async` form. Dropping a container stops it and unmounts its sandbox.
+- New `sockets` feature (Windows): `NamedPipeListener` and `NamedPipeStream` for named pipes, which can be mapped into a container, and `HvSocketListener` and `HvSocketStream` for Hyper-V sockets between a host and its VMs, including `AF_VSOCK` ports of Linux guests. They work like `std::net`'s types, block or are awaited with any async runtime, and split into two halves. Accepting can time out and never loses a client. `NamedPipeOptions` sets who may connect and message mode, which lets one end stop writing and still read.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

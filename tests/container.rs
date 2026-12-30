@@ -303,3 +303,50 @@ fn dropping_a_container_stops_it() {
     // Nothing has the sandbox open any more.
     std::fs::remove_file(running.sandbox.vhd()).unwrap();
 }
+
+/// A program in a container and one on the host talk over a named pipe.
+#[test]
+#[cfg(feature = "sockets")]
+fn talks_to_the_host_over_a_pipe() {
+    use hcs_rs::sockets::NamedPipeOptions;
+
+    let path = format!(r"\\.\pipe\hcs-rs-mapped-{}", std::process::id());
+    let mut listener = NamedPipeOptions::new()
+        // The container's users are not the host's.
+        .security_descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)")
+        .listen(&path)
+        .unwrap();
+    let running = start("mapped-pipe", |builder| builder.map_pipe(&path, "host"));
+    let container = &running.container;
+
+    let child = container
+        .command("cmd")
+        .raw_arg(r"/c echo from the container> \\.\pipe\host")
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    let stream = listener.accept_timeout(TIMEOUT).unwrap();
+    let output = child.wait_with_output().unwrap();
+    println!("{output:?}");
+    let mut received = String::new();
+    stream.unwrap().read_to_string(&mut received).unwrap();
+    assert_eq!(received.trim(), "from the container");
+
+    let child = container
+        .command("cmd")
+        .raw_arg(r"/c findstr host < \\.\pipe\host")
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    let mut stream = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
+    stream.write_all(b"from the host\r\n").unwrap();
+    drop(stream);
+    let output = child.wait_with_output().unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "from the host");
+
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
