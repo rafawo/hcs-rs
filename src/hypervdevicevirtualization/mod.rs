@@ -62,7 +62,9 @@
 //!
 //! let system = ComputeSystem::create("vm-with-a-device", "{ ... }")?;
 //! let host = DeviceHost::initialize(&system)?;
-//! host.create_pci_device(&Guid::new(), &Guid::new(), Scratch::default())?;
+//! // The device's class and instance IDs, as the VM's configuration names them.
+//! let (class_id, instance_id) = (Guid::new()?, Guid::new()?);
+//! host.create_pci_device(&class_id, &instance_id, Scratch::default())?;
 //! system.start(None)?;
 //! // ...
 //! system.terminate(None)?;
