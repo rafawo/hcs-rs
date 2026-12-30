@@ -117,32 +117,35 @@ fn runs_commands() {
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
-/// What HCS says about a process before and after it exits, when nothing
-/// listened for the exit.
+/// The exit is reported even if nothing listened for it when it happened.
 #[test]
 fn exits_without_a_listener() {
     let running = start("exits", |builder| builder);
     let system = running.container.system();
-    let document = r#"{"CommandLine": "cmd /c ping -n 3 127.0.0.1 & exit 5"}"#;
-    let (mut process, _) = system.create_process(document).unwrap();
-    println!(
-        "running: {:#?}",
-        process.wait_for_exit(Some(Duration::ZERO))
-    );
-    println!("running: {:?}", process.properties(None));
-    println!("blocking wait: {:?}", process.wait_for_exit(Some(TIMEOUT)));
-
-    for delay in [0, 3] {
-        println!("{delay} s after the exit:");
-        std::thread::sleep(Duration::from_secs(delay));
-        println!("  wait: {:?}", process.wait_for_exit(Some(Duration::ZERO)));
-        println!("  properties: {:?}", process.properties(None));
+    let document = r#"{"CommandLine": "cmd /c echo done& exit 5", "CreateStdOutPipe": true}"#;
+    for delay in [0, 50, 2000] {
+        println!("asked {delay} ms after the output ended:");
+        for ask in ["wait", "properties", "callback"] {
+            let (mut process, info) = system.create_process(document).unwrap();
+            let mut text = String::new();
+            info.stdout.unwrap().read_to_string(&mut text).unwrap();
+            std::thread::sleep(Duration::from_millis(delay));
+            let begin = std::time::Instant::now();
+            match ask {
+                "wait" => println!("  wait: {:?}", process.wait_for_exit(Some(TIMEOUT))),
+                "properties" => println!("  properties: {:?}", process.properties(None)),
+                _ => {
+                    let (sender, receiver) = std::sync::mpsc::channel();
+                    let set = process.set_callback(EventOptions::empty(), move |event| {
+                        let _ = sender.send(format!("{:?} {:?}", event.kind(), event.data()));
+                    });
+                    let event = receiver.recv_timeout(Duration::from_secs(5));
+                    println!("  callback: {set:?}, {event:?}");
+                }
+            }
+            println!("    after {:?}", begin.elapsed());
+        }
     }
-    let set = process.set_callback(EventOptions::empty(), |event| {
-        println!("  late event: {:?} {:?}", event.kind(), event.data());
-    });
-    println!("  callback: {set:?}");
-    std::thread::sleep(Duration::from_secs(1));
 
     running.container.close().unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
