@@ -630,9 +630,10 @@ impl Target for ChildLayer {
         let (name_text, target_text) = (name.join("/"), target.join("/"));
         let in_utility_vm = |path: &[&str]| path.len() > 2 && path[..2] == ["UtilityVM", "Files"];
         let in_files = |path: &[&str]| path.len() > 1 && path[0] == "Files";
-        let valid = (in_files(name) && in_files(target))
-            || (in_utility_vm(name) && in_utility_vm(target) && self.has_utility_vm);
-        if !valid {
+        // Links also go between the two: Windows Server Core shares files of
+        // the container with its utility VM.
+        let valid = |path: &[&str]| in_files(path) || (in_utility_vm(path) && self.has_utility_vm);
+        if !valid(name) || !valid(target) {
             return Err(Error::with_detail(
                 codes::E_INVALIDARG,
                 format!("{name_text}: invalid hard link to {target_text}"),

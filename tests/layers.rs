@@ -417,9 +417,18 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
         entry(&mut b, EntryType::Directory, "UtilityVM/Files/", None, b"");
         let name = "UtilityVM/Files/added.txt";
         entry(&mut b, EntryType::Regular, name, None, b"vm");
+        // As in Server Core: to a file of this layer, and to one of the base.
+        for (name, target) in [
+            ("shared.txt", "Files/added.txt"),
+            ("shared.dll", "Files/Windows/System32/ntdll.dll"),
+        ] {
+            let name = format!("UtilityVM/Files/{name}");
+            entry(&mut b, EntryType::Link, &name, Some(target), b"");
+        }
     }
     let archive = b.into_inner().unwrap();
 
+    let ntdll = std::fs::read(system32.join("ntdll.dll")).unwrap();
     let child = dir.join("child");
     let started = std::time::Instant::now();
     let imported = layers::import_layer(&child, archive.as_slice(), &[base]).unwrap();
@@ -430,9 +439,10 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
         assert_eq!(std::fs::read(files.join("added.txt")).unwrap(), b"vm");
         assert!(files.join(r"Windows\System32\ntdll.dll").is_file());
         assert!(!base.join(r"UtilityVM\Files\added.txt").exists());
+        assert_eq!(std::fs::read(files.join("shared.txt")).unwrap(), b"one");
+        assert!(std::fs::read(files.join("shared.dll")).unwrap() == ntdll);
     }
 
-    let ntdll = std::fs::read(system32.join("ntdll.dll")).unwrap();
     let parents = [child.as_path(), base];
     let layer_data = layers::layer_data(&parents).unwrap();
     let sandbox = Sandbox::create(&dir.join("sandbox.vhdx"), base).unwrap();
