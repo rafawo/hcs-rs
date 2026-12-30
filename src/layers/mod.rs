@@ -24,7 +24,8 @@
 //!
 //! [`import_layer`] adds a layer on top of others, and [`export_layer`]
 //! writes a layer back to a tar. [`export_sandbox`] exports what a container
-//! changed, which is how a container becomes a new layer.
+//! changed, which is how a container becomes a new layer. A [`LayerStore`]
+//! keeps imported layers so that images share them.
 //!
 //! Importing and exporting need administrator rights: the backup, restore,
 //! security and symbolic link privileges are enabled on the calling thread
@@ -48,9 +49,13 @@
 mod export;
 mod format;
 #[cfg(windows)]
+mod hash;
+#[cfg(windows)]
 mod id;
 #[cfg(windows)]
 mod import;
+#[cfg(windows)]
+mod store;
 #[cfg(windows)]
 mod writer;
 
@@ -59,4 +64,5 @@ pub use self::{
     export::{ExportedLayer, export_layer, export_sandbox},
     id::{layer_data, layer_id},
     import::{BaseLayerImport, ImportedLayer, import_base_layer, import_layer},
+    store::{LayerStore, StoredLayer, chain_id},
 };

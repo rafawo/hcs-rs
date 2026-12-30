@@ -12,7 +12,7 @@ Done so far:
 - `computenetwork` uses owned handle types and run-time loading too, and wraps every computenetwork.dll function, including guest network services, port reservations, endpoint addresses and stats.
 - `hypervdevicevirtualization` loads vmdevicehost.dll at run time and wraps all of its functions. Devices implement a safe `PciDevice` trait, the host tears down on drop, and guest memory is read and written as bytes. The legacy `compute` module, the `utilities` feature and the winapi, widestring and winutils-rs 0.2 dependencies are gone.
 - The `storage` feature adds the container storage workflows: base image and utility VM image setup, container sandboxes, image removal and VM group access.
-- The `layers` feature imports and exports layers as tar archives natively, tested on CI with Nano Server from MCR and layers on top of it. The local layer store comes next.
+- The `layers` feature imports and exports layers as tar archives natively, tested on CI with Nano Server from MCR and layers on top of it. `LayerStore` shares unpacked layers between images.
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
 
 ## Goal

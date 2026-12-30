@@ -276,7 +276,7 @@ pub(super) fn format_error(name: &str, error: FormatError) -> Error {
 }
 
 /// Wraps `archive` in a gzip decoder if it starts with the gzip magic.
-fn decompressed<'a>(archive: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
+pub(super) fn decompressed<'a>(archive: impl Read + 'a) -> Result<Box<dyn Read + 'a>> {
     let mut reader = BufReader::with_capacity(1 << 20, archive);
     let gzip = reader
         .fill_buf()
