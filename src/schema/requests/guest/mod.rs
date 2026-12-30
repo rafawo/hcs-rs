@@ -9,14 +9,9 @@
 use crate::schema;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for ModifyResourceType {
-    fn default() -> Self {
-        ModifyResourceType::Memory
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum ModifyResourceType {
+    #[default]
     Memory,
     MappedDirectory,
     MappedPipe,
@@ -41,14 +36,9 @@ pub struct GuestModifySettingRequest {
     pub settings: serde_json::Value,
 }
 
-impl std::default::Default for NetworkModifyRequestType {
-    fn default() -> Self {
-        NetworkModifyRequestType::PreAdd
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum NetworkModifyRequestType {
+    #[default]
     PreAdd,
     Add,
     Remove,
@@ -64,7 +54,7 @@ impl std::default::Default for NetworkAdapterId {
 pub enum NetworkAdapterId {
     AdapterId(String),
     /// Used for RS4 guests
-    AdapterInstanceID(schema::utils::GuidSerde),
+    AdapterInstanceID(schema::utils::Guid),
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

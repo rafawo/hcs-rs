@@ -46,7 +46,6 @@ impl Version {
         Self { major: 2, minor: 1 }
     }
 
-    #[cfg(any(feature = "19h1"))]
     /// Returns a `Version` object constructured to properly reflect 19H1.
     pub fn schema_version_19h1() -> Self {
         Self { major: 2, minor: 2 }

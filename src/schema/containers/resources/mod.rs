@@ -91,7 +91,7 @@ pub struct Networking {
         rename = "NetworkAdapters",
         skip_serializing_if = "Vec::is_empty"
     )]
-    pub network_adapters: Vec<schema::utils::GuidSerde>,
+    pub network_adapters: Vec<schema::utils::Guid>,
 }
 
 /// This class is used by a modify request to add or remove a combined layers
@@ -151,14 +151,9 @@ pub struct MappedDirectory {
     pub read_only: bool,
 }
 
-impl std::default::Default for MappedPipePathType {
-    fn default() -> Self {
-        MappedPipePathType::AbsolutePath
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum MappedPipePathType {
+    #[default]
     AbsolutePath,
     VirtualSmbPipeName,
 }

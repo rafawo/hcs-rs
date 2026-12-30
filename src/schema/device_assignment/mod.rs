@@ -9,16 +9,10 @@
 use crate::schema;
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "19h1")]
-impl std::default::Default for DeviceType {
-    fn default() -> Self {
-        DeviceType::ClassGuid
-    }
-}
-
-#[cfg(feature = "19h1")]
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+/// Added in schema 2.2.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum DeviceType {
+    #[default]
     ClassGuid,
     DeviceInstance,
     /// Make all GPUs on the host visible to the container.
@@ -28,18 +22,22 @@ pub enum DeviceType {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Device {
     /// The type of device to assign to the container.
-    #[cfg(feature = "19h1")]
-    #[serde(rename = "Type")]
-    pub device_type: DeviceType,
+    /// Added in schema 2.2.
+    #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
+    pub device_type: Option<DeviceType>,
 
     /// The interface class guid of the device interfaces to assign to the container.
     /// Only used when Type is ClassGuid.
     #[serde(rename = "InterfaceClassGuid")]
-    pub interface_class_guid: schema::utils::GuidSerde,
+    pub interface_class_guid: schema::utils::Guid,
 
     /// The location path of the device to assign to the container.
     /// Only used when Type is DeviceInstance.
-    #[cfg(feature = "19h1")]
-    #[serde(rename = "LocationPath")]
-    pub location_path: String,
+    /// Added in schema 2.2.
+    #[serde(
+        default,
+        rename = "LocationPath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub location_path: Option<String>,
 }

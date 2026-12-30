@@ -8,7 +8,7 @@
 
 //! Type definitions used by the computenetwork APIs.
 
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 /// Notifications indicated to callbacks
 #[repr(C)]

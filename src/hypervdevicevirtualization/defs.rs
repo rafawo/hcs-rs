@@ -8,7 +8,7 @@
 
 //! This module contains the types definitions for the hypervdevicevirtualization APIs.
 
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 pub type HdvHostHandle = *const Void;
 pub type HdvDeviceHandle = *const Void;

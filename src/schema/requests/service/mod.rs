@@ -9,14 +9,9 @@
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for PropertyType {
-    fn default() -> Self {
-        PropertyType::Basic
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum PropertyType {
+    #[default]
     Basic,
     Memory,
     CpuGroup,

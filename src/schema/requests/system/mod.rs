@@ -33,14 +33,9 @@ pub struct ModifySettingRequest {
     pub guest_request: serde_json::Value,
 }
 
-impl std::default::Default for PropertyType {
-    fn default() -> Self {
-        PropertyType::Memory
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum PropertyType {
+    #[default]
     Memory,
     GuestMemory,
     Statistics,

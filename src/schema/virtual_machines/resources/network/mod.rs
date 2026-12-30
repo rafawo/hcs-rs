@@ -13,11 +13,11 @@ use serde::{Deserialize, Serialize};
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct NetworkAdapter {
     #[serde(rename = "EndpointId")]
-    pub endpoint_id: schema::utils::GuidSerde,
+    pub endpoint_id: schema::utils::Guid,
 
     #[serde(default, rename = "MacAddress", skip_serializing_if = "is_default")]
     pub mac_address: Option<String>,
 
     #[serde(rename = "InstanceId")]
-    pub instance_id: schema::utils::GuidSerde,
+    pub instance_id: schema::utils::Guid,
 }

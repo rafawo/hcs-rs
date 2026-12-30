@@ -10,14 +10,9 @@ use crate::schema::utils::is_default;
 use crate::schema::utils::*;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for FlexibleIoDeviceHostingModel {
-    fn default() -> Self {
-        FlexibleIoDeviceHostingModel::Internal
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum FlexibleIoDeviceHostingModel {
+    #[default]
     Internal,
     External,
 }
@@ -25,7 +20,7 @@ pub enum FlexibleIoDeviceHostingModel {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct FlexibleIoDevice {
     #[serde(default, rename = "EmulatorId", skip_serializing_if = "is_default")]
-    pub emulator_id: GuidSerde,
+    pub emulator_id: Guid,
 
     #[serde(default, rename = "HostingModel", skip_serializing_if = "is_default")]
     pub hosting_model: FlexibleIoDeviceHostingModel,

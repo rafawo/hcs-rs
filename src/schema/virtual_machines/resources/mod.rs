@@ -16,14 +16,9 @@ use crate::schema::utils::is_default;
 use crate::schema::utils::*;
 use serde::{Deserialize, Serialize};
 
-impl std::default::Default for UefiBootDevice {
-    fn default() -> Self {
-        UefiBootDevice::ScsiDrive
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum UefiBootDevice {
+    #[default]
     ScsiDrive,
     VmbFs,
     Network,
@@ -48,14 +43,9 @@ pub struct UefiBootEntry {
     pub vmbfs_root_path: String,
 }
 
-impl std::default::Default for SerialConsole {
-    fn default() -> Self {
-        SerialConsole::Default
-    }
-}
-
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum SerialConsole {
+    #[default]
     Default,
     Disabled,
     ComPort1,
@@ -72,7 +62,7 @@ pub struct Uefi {
         rename = "SecureBootTemplateId",
         skip_serializing_if = "is_default"
     )]
-    pub secure_boot_template_id: Option<GuidSerde>,
+    pub secure_boot_template_id: Option<Guid>,
 
     #[serde(default, rename = "BootThis", skip_serializing_if = "is_default")]
     pub boot_this: Option<UefiBootEntry>,
@@ -80,7 +70,7 @@ pub struct Uefi {
     #[serde(default, rename = "Console", skip_serializing_if = "is_default")]
     pub console: SerialConsole,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(
         default,
         rename = "StopOnBootFailure",
@@ -89,7 +79,7 @@ pub struct Uefi {
     pub stop_on_boot_failure: bool,
 }
 
-#[cfg(feature = "19h1")]
+/// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct LinuxKernelDirect {
     #[serde(default, rename = "KernelFilePath", skip_serializing_if = "is_default")]
@@ -134,7 +124,7 @@ pub struct Chipset {
     #[serde(default, rename = "UseUtc", skip_serializing_if = "is_default")]
     pub use_utc: bool,
 
-    #[cfg(feature = "19h1")]
+    /// Added in schema 2.2.
     #[serde(
         default,
         rename = "LinuxKernelDirect",
@@ -158,7 +148,7 @@ pub struct ComPort {
     pub optimize_for_debugger: bool,
 }
 
-#[cfg(feature = "19h1")]
+/// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtioSerialPort {
     #[serde(default, rename = "NamedPipe", skip_serializing_if = "is_default")]
@@ -168,7 +158,7 @@ pub struct VirtioSerialPort {
     pub name: String,
 }
 
-#[cfg(feature = "19h1")]
+/// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtioSerial {
     #[serde(default, rename = "Ports", skip_serializing_if = "is_default")]
@@ -247,7 +237,7 @@ pub struct GuestCrashReporting {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Licensing {
     #[serde(rename = "ContainerID")]
-    pub container_id: GuidSerde,
+    pub container_id: Guid,
 
     #[serde(rename = "PackageFamilyNames")]
     pub package_family_names: Vec<String>,
@@ -305,10 +295,10 @@ pub struct TimeZoneInformation {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocketAddress {
     #[serde(rename = "LocalAddress")]
-    pub local_address: GuidSerde,
+    pub local_address: Guid,
 
     #[serde(rename = "ParentAddress")]
-    pub parent_address: GuidSerde,
+    pub parent_address: Guid,
 }
 
 /// HvSocket configuration for a VM
@@ -327,7 +317,7 @@ pub struct CimMount {
     pub file_system_name: String,
 
     #[serde(default, rename = "VolumeGuid", skip_serializing_if = "is_default")]
-    pub volume_guid: GuidSerde,
+    pub volume_guid: Guid,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

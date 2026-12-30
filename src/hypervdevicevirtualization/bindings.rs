@@ -10,10 +10,10 @@
 
 use super::defs::*;
 use crate::compute::defs::*;
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 #[link(name = "vmdevicehost")]
-extern "system" {
+unsafe extern "system" {
     pub fn HdvInitializeDeviceHost(
         computeSystem: HcsSystemHandle,
         deviceHostHandle: *mut HdvHostHandle,
@@ -64,7 +64,7 @@ extern "system" {
         msiData: u32,
     ) -> HResult;
 
-    #[cfg(any(feature = "19h1"))]
+    /// Added in schema 2.2.
     pub fn HdvRegisterDoorbellPage(
         requestor: HdvDeviceHandle,
         barIndex: HdvPciBarSelector,
@@ -72,7 +72,7 @@ extern "system" {
         doorbellEvent: Handle,
     ) -> HResult;
 
-    #[cfg(any(feature = "19h1"))]
+    /// Added in schema 2.2.
     pub fn HdvUnregisterDoorbellPage(
         requestor: HdvDeviceHandle,
         barIndex: HdvPciBarSelector,

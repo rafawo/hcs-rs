@@ -9,10 +9,10 @@
 //! Rust FFI bindings for the public computecore APIs.
 
 use crate::compute::defs::*;
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 #[link(name = "computecore")]
-extern "system" {
+unsafe extern "system" {
     /// Enumerates existing compute systems.
     pub fn HcsEnumerateComputeSystems(query: PCWStr, operation: HcsOperationHandle) -> HResult;
 

@@ -5,26 +5,33 @@
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+// Temporary: this module still uses the hand-written bindings and is
+// rewritten on windows-sys, with documented unsafe blocks, before 0.10.0 is
+// released.
+#![allow(
+    unsafe_op_in_unsafe_fn,
+    non_snake_case,
+    dead_code,
+    clippy::all,
+    clippy::undocumented_unsafe_blocks
+)]
 
 //! Rust abstractions of the hypervdevicevirtualization APIs.
 //! These are Rust idiomatic equivalents of the C bindings.
 
-#[cfg(not(feature = "bindings"))]
 pub(crate) mod bindings;
-#[cfg(feature = "bindings")]
-pub mod bindings;
 
 #[cfg(feature = "utilities")]
 pub mod utilities;
 
 pub mod defs;
 
+use crate::HcsResult;
 use crate::compute::defs::*;
 use crate::compute::errorcodes::hresult_to_result_code;
 use crate::hypervdevicevirtualization::bindings::*;
 use crate::hypervdevicevirtualization::defs::*;
-use crate::HcsResult;
-use winutils_rs::windefs::*;
+use winutils_legacy::windefs::*;
 
 /// Initializes the device emulator host in the caller's process and associates it
 /// with the specified compute system. This function should be called after the compute system
@@ -222,7 +229,7 @@ pub fn deliver_guest_interrupt(
     }
 }
 
-#[cfg(any(feature = "19h1"))]
+/// Added in schema 2.2.
 /// Registers a guest PFN to trigger an event on writes. The value of the write
 /// will be discarded.
 ///
@@ -245,7 +252,7 @@ pub fn register_doorbell_page(
     }
 }
 
-#[cfg(any(feature = "19h1"))]
+/// Added in schema 2.2.
 /// Unregisters a guest physical page registered via `register_doorbell_page`.
 ///
 /// # Arguments
