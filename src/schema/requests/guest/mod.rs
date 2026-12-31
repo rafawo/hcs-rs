@@ -18,6 +18,7 @@ pub enum ModifyResourceType {
     MappedVirtualDisk,
     CombinedLayers,
     NetworkNamespace,
+    Network,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

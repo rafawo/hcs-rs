@@ -9,7 +9,8 @@
 //! What a container in a utility VM uses of the host: shared folders, pipes
 //! and its disk.
 
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, MutexGuard, PoisonError};
 
@@ -20,6 +21,7 @@ use winerror_rs::{Error, Result, codes};
 
 use super::{Machine, SCSI_CONTROLLER};
 use crate::computecore::{block_on, grant_vm_access, revoke_vm_access};
+use crate::computenetwork;
 use crate::schema;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::containers::resources::{MappedDirectory, MappedPipe, Storage};
@@ -27,6 +29,7 @@ use crate::schema::layer_management::LayerData;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::requests::system::ModifySettingRequest;
+use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, VirtualSmbShare, VirtualSmbShareOptions,
 };
@@ -62,6 +65,30 @@ fn value(document: &impl Serialize) -> Value {
     serde_json::to_value(document).expect("schema documents serialize")
 }
 
+fn guest_request(
+    request_type: ModifyRequestType,
+    resource_type: ModifyResourceType,
+    settings: Value,
+) -> Value {
+    value(&GuestModifySettingRequest {
+        resource_type,
+        request_type,
+        settings,
+    })
+}
+
+/// A request that only the guest handles.
+fn in_guest(
+    request_type: ModifyRequestType,
+    resource_type: ModifyResourceType,
+    settings: Value,
+) -> ModifySettingRequest {
+    ModifySettingRequest {
+        guest_request: guest_request(request_type, resource_type, settings),
+        ..ModifySettingRequest::default()
+    }
+}
+
 fn disk_path(disk: u32) -> String {
     format!("VirtualMachine/Devices/Scsi/{SCSI_CONTROLLER}/Attachments/{disk}")
 }
@@ -70,9 +97,20 @@ fn disk_path(disk: u32) -> String {
 #[derive(Debug)]
 enum Undo {
     Request(ModifySettingRequest),
+    /// Leaves a network namespace, which the last container removes.
+    Namespace(Guid),
     /// Frees the number on the SCSI controller.
     Disk(u32),
-    Access(std::path::PathBuf),
+    Access(PathBuf),
+}
+
+/// A network namespace that was added to a VM.
+#[derive(Debug, Default)]
+pub(super) struct Namespace {
+    /// How many containers use it.
+    users: u32,
+    /// Removes it and its network adapters, last first.
+    removals: Vec<ModifySettingRequest>,
 }
 
 /// Everything a container added to its VM. Dropping it removes it all,
@@ -118,21 +156,17 @@ impl Resources {
     /// later.
     async fn add_in_guest(
         &mut self,
-        resource_type: ModifyResourceType,
+        resource: ModifyResourceType,
         settings: Value,
         removal: Value,
     ) -> Result<()> {
-        let request = |request_type, settings| ModifySettingRequest {
-            guest_request: value(&GuestModifySettingRequest {
-                resource_type: resource_type.clone(),
-                request_type,
-                settings,
-            }),
-            ..ModifySettingRequest::default()
-        };
-        self.modify(&request(ModifyRequestType::Add, settings))
-            .await?;
-        let removal = request(ModifyRequestType::Remove, removal);
+        self.modify(&in_guest(
+            ModifyRequestType::Add,
+            resource.clone(),
+            settings,
+        ))
+        .await?;
+        let removal = in_guest(ModifyRequestType::Remove, resource, removal);
         self.undo.push(Undo::Request(removal));
         Ok(())
     }
@@ -252,6 +286,99 @@ impl Resources {
         Ok(())
     }
 
+    /// Adds an HCN namespace and an adapter for each endpoint in it, unless
+    /// another container already did.
+    pub(crate) async fn network(&mut self, namespace: &str) -> Result<()> {
+        let id: Guid = namespace.parse().map_err(|_| {
+            Error::with_detail(
+                codes::E_INVALIDARG,
+                format!("{namespace:?} is not a namespace ID"),
+            )
+        })?;
+        let first = {
+            let mut namespaces = self.machine.namespaces();
+            let namespace = namespaces.entry(id).or_default();
+            namespace.users += 1;
+            namespace.users == 1
+        };
+        self.undo.push(Undo::Namespace(id));
+        if !first {
+            return Ok(());
+        }
+        let removable = |request| {
+            if let Some(namespace) = self.machine.namespaces().get_mut(&id) {
+                namespace.removals.push(request);
+            }
+        };
+
+        let namespace = computenetwork::Namespace::open(&id)?.document()?;
+        let resource = ModifyResourceType::NetworkNamespace;
+        let settings = value(&namespace);
+        self.modify(&in_guest(
+            ModifyRequestType::Add,
+            resource.clone(),
+            settings.clone(),
+        ))
+        .await?;
+        removable(in_guest(ModifyRequestType::Remove, resource, settings));
+
+        for endpoint in namespace.endpoint_ids() {
+            let endpoint = computenetwork::Endpoint::open(&endpoint)?.document()?;
+            let adapter = Guid::new()?;
+            let in_guest_too = |request_type, change: &str, settings| {
+                let settings = json!({
+                    "AdapterId": adapter,
+                    "RequestType": change,
+                    "Settings": settings,
+                });
+                guest_request(request_type, ModifyResourceType::Network, settings)
+            };
+            // The guest learns the addresses before the adapter shows up.
+            self.modify(&ModifySettingRequest {
+                guest_request: in_guest_too(ModifyRequestType::Add, "PreAdd", value(&endpoint)),
+                ..ModifySettingRequest::default()
+            })
+            .await?;
+            let mut request = ModifySettingRequest {
+                resource_path: format!("VirtualMachine/Devices/NetworkAdapters/{adapter}"),
+                settings: json!({
+                    "EndpointId": endpoint.id,
+                    "MacAddress": endpoint.mac_address,
+                }),
+                guest_request: in_guest_too(ModifyRequestType::Add, "Add", Value::Null),
+                ..ModifySettingRequest::default()
+            };
+            self.modify(&request).await?;
+            request.request_type = ModifyRequestType::Remove;
+            request.guest_request = in_guest_too(ModifyRequestType::Remove, "Remove", Value::Null);
+            removable(request);
+        }
+        Ok(())
+    }
+
+    /// Leaves a namespace, and removes it if no other container uses it.
+    async fn leave_network(&self, id: Guid) -> Result<()> {
+        let unused = {
+            let mut namespaces = self.machine.namespaces();
+            let Some(namespace) = namespaces.get_mut(&id) else {
+                return Ok(());
+            };
+            namespace.users -= 1;
+            if namespace.users > 0 {
+                return Ok(());
+            }
+            namespaces.remove(&id)
+        };
+        let mut result = Ok(());
+        for request in unused
+            .iter()
+            .flat_map(|unused| unused.removals.iter().rev())
+        {
+            result = result.and(self.modify(request).await);
+        }
+        result
+    }
+
     /// Removes everything, last first, even if something fails. Returns the
     /// first error. Nothing has to be removed from a VM that stopped.
     pub(crate) async fn release(&mut self) -> Result<()> {
@@ -259,6 +386,7 @@ impl Resources {
         while let Some(undo) = self.undo.pop() {
             let undone = match undo {
                 Undo::Request(request) => self.modify(&request).await,
+                Undo::Namespace(id) => self.leave_network(id).await,
                 Undo::Disk(disk) => {
                     self.machine.disks().remove(&disk);
                     Ok(())
@@ -281,7 +409,13 @@ impl Drop for Resources {
 }
 
 impl Machine {
-    fn disks(&self) -> MutexGuard<'_, std::collections::BTreeSet<u32>> {
+    fn disks(&self) -> MutexGuard<'_, BTreeSet<u32>> {
         self.disks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn namespaces(&self) -> MutexGuard<'_, HashMap<Guid, Namespace>> {
+        self.namespaces
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 }

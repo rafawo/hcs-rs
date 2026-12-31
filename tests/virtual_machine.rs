@@ -16,6 +16,8 @@
 ))]
 
 mod common;
+#[path = "common/nat.rs"]
+mod nat;
 
 use std::io::{Read, Write};
 use std::time::Duration;
@@ -25,6 +27,7 @@ use hcs_rs::computecore::ComputeSystem;
 use hcs_rs::container::Container;
 use hcs_rs::layers::LayerStore;
 use hcs_rs::utility_vm::UtilityVm;
+use nat::Nat;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -92,12 +95,14 @@ fn runs_a_hyper_v_isolated_container() {
     let pipe = format!(r"\\.\pipe\hcs-rs-vm-{}", std::process::id());
     let mut listener = NamedPipeListener::bind(&pipe).unwrap();
 
+    let nat = Nat::new();
     let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
     let container = Container::builder(&format!("{id}-container"))
         .hostname("in-a-vm")
         .map_directory(&shared, r"C:\shared", false)
         .map_directory(&shared.join("from-host.txt"), r"C:\one.txt", true)
         .map_pipe(&pipe, "host")
+        .network_namespace(nat.namespace)
         .create_in(&vm, &sandbox, &top.layer_data().unwrap())
         .unwrap();
     // The container keeps the VM.
@@ -128,7 +133,10 @@ fn runs_a_hyper_v_isolated_container() {
     child.stdout.unwrap().read_to_string(&mut line).unwrap();
     assert_eq!(line.trim(), "from the host");
 
+    nat.check(&container);
+
     container.close().unwrap();
+    nat.delete();
     assert!(ComputeSystem::open(&id).is_err());
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();

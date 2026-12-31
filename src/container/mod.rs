@@ -209,6 +209,10 @@ impl ContainerBuilder {
     /// does. Paths given to [`map_directory`](Self::map_directory) and
     /// [`map_pipe`](Self::map_pipe) are the host's, as for other containers.
     ///
+    /// Containers in the same VM can share a
+    /// [`network_namespace`](Self::network_namespace). Create the first of
+    /// them before the others, not at the same time.
+    ///
     /// It isn't running yet: call [`Container::start`]. It keeps the VM
     /// running, even if `vm` is dropped, until it is closed.
     pub fn create_in(
@@ -233,6 +237,10 @@ impl ContainerBuilder {
         self.container.storage = resources.storage(sandbox, layers).await?;
         self.container.storage.qos = qos;
         resources.mappings(&mut self.container).await?;
+        let namespace = &self.container.networking.namespace;
+        if !namespace.is_empty() {
+            resources.network(namespace).await?;
+        }
         let hosted = schema::HostedSystem {
             schema_version: schema::Version::default(),
             container: self.container,

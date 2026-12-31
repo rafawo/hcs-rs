@@ -63,6 +63,7 @@ use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
 };
 use crate::schema::responses::system::SystemExitStatus;
+use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Scsi, VirtualSmb, VirtualSmbShare,
@@ -145,6 +146,7 @@ impl UtilityVmBuilder {
                 system,
                 shares: AtomicU32::new(0),
                 disks: Mutex::new(BTreeSet::from([0])),
+                namespaces: Mutex::default(),
             }),
         })
     }
@@ -160,6 +162,8 @@ pub(crate) struct Machine {
     /// The numbers (LUNs) in use on the SCSI controller. 0 is the VM's own
     /// disk.
     disks: Mutex<BTreeSet<u32>>,
+    /// The network namespaces that containers use.
+    namespaces: Mutex<HashMap<Guid, resources::Namespace>>,
 }
 
 /// A virtual machine that runs containers.
