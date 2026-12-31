@@ -13,9 +13,12 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
-use windows_sys::core::{HRESULT, PCWSTR, PWSTR};
+use windows_sys::core::{BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 use winerror_rs::{Error, HResult, Result};
+use winutils_rs::guid::Guid;
 use winutils_rs::wide;
+
+use crate::error::unexpected;
 
 /// A NUL-terminated UTF-16 copy of an optional string. `None` passes a null
 /// pointer.
@@ -96,12 +99,16 @@ out_string!(
 /// Turns an HRESULT and the result document that came with it into a
 /// `Result`. On failure the document, if any, becomes the error's detail.
 pub(crate) fn check_with_document(hresult: HRESULT, document: &LocalString) -> Result<String> {
-    let text = document.take();
-    match HResult(hresult).ok() {
-        Ok(()) => Ok(text),
-        Err(error) if text.is_empty() => Err(error),
-        Err(error) => Err(error.set_detail(text)),
-    }
+    check_with_detail(hresult, || document.take()).map(|()| document.take())
+}
+
+/// Turns an HRESULT into a `Result`, with `detail`, if there is any, as the
+/// error's detail.
+pub(crate) fn check_with_detail(hresult: HRESULT, detail: impl FnOnce() -> String) -> Result<()> {
+    check(hresult).map_err(|error| match detail() {
+        detail if detail.is_empty() => error,
+        detail => error.set_detail(detail),
+    })
 }
 
 /// Turns an HRESULT into a `Result`.
@@ -122,8 +129,25 @@ pub(crate) fn timeout_ms(timeout: Option<Duration>) -> u32 {
 
 /// An error for a call that returned a null handle without an HRESULT.
 pub(crate) fn null_handle(function: &str) -> Error {
-    Error::with_detail(
-        winerror_rs::codes::E_UNEXPECTED,
-        format!("{function} returned no handle"),
-    )
+    unexpected(format!("{function} returned no handle"))
+}
+
+/// The pointer to pass for a GUID; valid while `id` is.
+pub(crate) fn raw_guid(id: &Guid) -> *const GUID {
+    // `Guid` is `#[repr(C)]` with the same fields as `GUID`.
+    (id as *const Guid).cast()
+}
+
+pub(crate) fn from_raw_guid(id: &GUID) -> Guid {
+    Guid::from_fields(id.data1, id.data2, id.data3, id.data4)
+}
+
+/// The result of a Win32 function that returns whether it succeeded, and
+/// sets the thread's last error if it didn't.
+#[allow(dead_code, reason = "not every feature needs it")]
+pub(crate) fn check_bool(result: BOOL) -> Result<()> {
+    match result {
+        0 => Err(Error::from_last_error()),
+        _ => Ok(()),
+    }
 }

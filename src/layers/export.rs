@@ -16,11 +16,17 @@ use std::path::Path;
 use tar::{EntryType, Header};
 use winerror_rs::{Error, Result, codes};
 
-use super::format::{self, BackupReader, FileData, StreamMetadata};
-use super::import::{Staging, add_context, format_error, io_error};
+use super::backup::{self, BackupReader, FileData, StreamMetadata};
+use super::backup_api::FileBackup;
+use super::files::{Open, Root, basic_info, hard_link_id};
+use super::format::{self, BasicInfo};
+use super::import::{Staging, add_context, io_error};
 use super::layer_data;
-use super::writer::{FileBackup, Open, Root, basic_info, hard_link_id, with_backup_privileges};
+use super::privileges::with_backup_privileges;
+use super::unpack::format_error;
 use crate::computestorage;
+use crate::error::{invalid, unexpected};
+use crate::json::to_json;
 use crate::schema::options::ExportLayerOptions;
 use crate::storage::Sandbox;
 
@@ -72,10 +78,7 @@ pub fn export_sandbox<P: AsRef<Path>>(
     archive: impl Write,
 ) -> Result<ExportedLayer> {
     if parents.is_empty() {
-        return Err(Error::with_detail(
-            codes::E_INVALIDARG,
-            "a sandbox is always mounted on a layer",
-        ));
+        return Err(invalid("a sandbox is always mounted on a layer"));
     }
     let staging = Staging::new(sandbox.vhd(), "export")?;
     // With the storage filter attached, the parents' files look like the
@@ -90,9 +93,8 @@ fn export_through<P: AsRef<Path>>(
     is_writable_layer: bool,
     archive: impl Write,
 ) -> Result<ExportedLayer> {
-    let parents = serde_json::to_string(&layer_data(parents)?).expect("LayerData serializes");
-    let options = serde_json::to_string(&ExportLayerOptions { is_writable_layer })
-        .expect("ExportLayerOptions serializes");
+    let parents = to_json(&layer_data(parents)?);
+    let options = to_json(&ExportLayerOptions { is_writable_layer });
     with_backup_privileges(|| {
         computestorage::export_layer(layer, &staging.path, &parents, Some(&options))
             .map_err(|error| add_context(error, "HcsExportLayer failed"))?;
@@ -122,10 +124,9 @@ fn export_through<P: AsRef<Path>>(
             }
         }
         if let Some(folder) = export.tombstones.keys().next() {
-            return Err(Error::with_detail(
-                codes::E_UNEXPECTED,
-                format!("files were deleted from {folder}, which HcsExportLayer left out"),
-            ));
+            return Err(unexpected(format!(
+                "files were deleted from {folder}, which HcsExportLayer left out"
+            )));
         }
         export.finish()
     })
@@ -232,27 +233,72 @@ impl<W: Write> Export<W> {
             true if path.len() > 1 && path[0] == "Files" => Content::Staged,
             true => Content::Plain,
         };
-
-        let mut on_disk = path.to_vec();
         let metadata_name = format!("{}{METADATA_SUFFIX}", path[path.len() - 1]);
-        if content == Content::Staged
-            && self
-                .root
-                .attributes(path)?
-                .is_some_and(|attributes| attributes & format::FILE_ATTRIBUTE_DIRECTORY != 0)
-        {
+        let mut on_disk = path.to_vec();
+        if content == Content::Staged && self.is_dir(path)? {
             *on_disk.last_mut().expect("paths have a component") = &metadata_name;
         }
 
         let handle = self.root.open_relative(&on_disk, Open::Read)?;
-        let mut info = basic_info(&handle)?;
+        let info = self.info(path, &handle, content)?;
+        self.exported.files += 1;
+        if let Some(id) = hard_link_id(&handle)? {
+            if let Some(first) = self.links.get(&id).cloned() {
+                let entry = Entry {
+                    name: &name,
+                    kind: EntryType::Link,
+                    link: Some(&first),
+                    size: 0,
+                    mtime: info.header_mtime(),
+                    records: &info.to_pax(),
+                };
+                return self.append(entry, io::empty());
+            }
+            self.links.insert(id, name.clone());
+        }
+
+        // An entry's header comes before its data, so the stream is read
+        // twice: first for the metadata.
+        let metadata = open_stream(&handle, content)
+            .and_then(StreamMetadata::read)
+            .map_err(read_error)?;
+        drop(handle);
+        let link = metadata.link_target();
+        let kind = if link.is_some() {
+            EntryType::Symlink
+        } else if info.is_dir() {
+            EntryType::Directory
+        } else {
+            EntryType::Regular
+        };
+        let entry = Entry {
+            name: &name,
+            kind,
+            link: link.as_deref(),
+            size: 0,
+            mtime: info.header_mtime(),
+            records: &metadata.to_pax(&info),
+        };
+        let handle = self.root.open_relative(&on_disk, Open::Read)?;
+        let stream = BackupReader::new(open_stream(&handle, content).map_err(read_error)?);
+        self.add_data(entry, metadata.size, stream)
+    }
+
+    fn is_dir(&self, path: &[&str]) -> Result<bool> {
+        let attributes = self.root.attributes(path)?;
+        Ok(attributes.is_some_and(|it| it & format::FILE_ATTRIBUTE_DIRECTORY != 0))
+    }
+
+    /// The attributes and times to export for the open file `path`.
+    fn info(&self, path: &[&str], handle: &OwnedHandle, content: Content) -> Result<BasicInfo> {
+        let mut info = basic_info(handle)?;
         match content {
             Content::Restored => {}
             Content::Staged => {
                 let mut attributes = [0u8; 4];
-                file_of(&handle)
+                file_of(handle)
                     .and_then(|mut file| file.read_exact(&mut attributes))
-                    .map_err(read_error)?;
+                    .map_err(|error| io_error(error, Path::new(&path.join("/"))))?;
                 info.attributes = u32::from_le_bytes(attributes);
             }
             Content::Plain => {
@@ -269,90 +315,55 @@ impl<W: Write> Export<W> {
                 info.last_access_time = info.last_write_time;
             }
         }
-        self.exported.files += 1;
+        Ok(info)
+    }
 
-        if let Some(id) = hard_link_id(&handle)? {
-            if let Some(first) = self.links.get(&id).cloned() {
-                return self.append(
-                    Entry {
-                        name: &name,
-                        kind: EntryType::Link,
-                        link: Some(&first),
-                        size: 0,
-                        mtime: info.header_mtime(),
-                        records: &info.to_pax(),
-                    },
-                    io::empty(),
-                );
-            }
-            self.links.insert(id, name.clone());
-        }
-
-        // An entry's header comes before its data, so the stream is read
-        // twice: first for the metadata.
-        let metadata = open_stream(&handle, content)
-            .and_then(StreamMetadata::read)
-            .map_err(read_error)?;
-        drop(handle);
-        let link = metadata.link_target();
-        let mut entry = Entry {
-            name: &name,
-            kind: if link.is_some() {
-                EntryType::Symlink
-            } else if info.is_dir() {
-                EntryType::Directory
-            } else {
-                EntryType::Regular
-            },
-            link: link.as_deref(),
-            size: 0,
-            mtime: info.header_mtime(),
-            records: &metadata.to_pax(&info),
-        };
-
-        let handle = self.root.open_relative(&on_disk, Open::Read)?;
-        let mut stream = BackupReader::new(open_stream(&handle, content).map_err(read_error)?);
+    /// Adds `entry` with the `size` bytes of its data in `stream`, and its
+    /// alternate data streams as entries of their own.
+    fn add_data(
+        &mut self,
+        mut entry: Entry<'_>,
+        size: u64,
+        mut stream: BackupReader<impl Read>,
+    ) -> Result<()> {
+        let (name, mtime) = (entry.name, entry.mtime);
+        let read_error = |error| io_error(error, Path::new(name));
+        let is_data = |id: u32| [backup::BACKUP_DATA, backup::BACKUP_ALTERNATE_DATA].contains(&id);
         let mut record = stream.next_record().map_err(read_error)?;
-        while record.as_ref().is_some_and(|record| {
-            ![format::BACKUP_DATA, format::BACKUP_ALTERNATE_DATA].contains(&record.id)
-        }) {
+        while record.as_ref().is_some_and(|record| !is_data(record.id)) {
             record = stream.next_record().map_err(read_error)?;
         }
         // An empty file may have no data record.
         match &record {
-            Some(data) if data.id == format::BACKUP_DATA && entry.kind == EntryType::Regular => {
-                entry.size = metadata.size;
-                self.exported.bytes += metadata.size;
-                self.append(entry, FileData::new(&mut stream, data, metadata.size))?;
+            Some(data) if data.id == backup::BACKUP_DATA && entry.kind == EntryType::Regular => {
+                entry.size = size;
+                self.exported.bytes += size;
+                self.append(entry, FileData::new(&mut stream, data, size))?;
                 record = stream.next_record().map_err(read_error)?;
             }
             _ => self.append(entry, io::empty())?,
         }
 
         while let Some(alternate) = record {
-            if alternate.id == format::BACKUP_ALTERNATE_DATA {
-                if alternate.attributes & format::STREAM_SPARSE_ATTRIBUTE != 0 {
+            if alternate.id == backup::BACKUP_ALTERNATE_DATA {
+                if alternate.attributes & backup::STREAM_SPARSE_ATTRIBUTE != 0 {
                     return Err(Error::with_detail(
                         codes::E_NOTIMPL,
                         format!("{name}: a sparse alternate data stream can't be exported"),
                     ));
                 }
-                let stream_name = alternate
-                    .name
-                    .strip_suffix(":$DATA")
-                    .unwrap_or(&alternate.name);
+                let full = &alternate.name;
+                let stream_name = full.strip_suffix(":$DATA").unwrap_or(full);
                 self.exported.bytes += alternate.size;
-                self.append(
-                    Entry {
-                        name: &format!("{name}{stream_name}"),
-                        kind: EntryType::Regular,
-                        link: None,
-                        size: alternate.size,
-                        mtime: info.header_mtime(),
-                        records: &[],
-                    },
-                    &mut stream,
-                )?;
+                let entry = Entry {
+                    name: &format!("{name}{stream_name}"),
+                    kind: EntryType::Regular,
+                    link: None,
+                    size: alternate.size,
+                    mtime,
+                    records: &[],
+                };
+                self.append(entry, &mut stream)?;
             }
             record = stream.next_record().map_err(read_error)?;
         }
@@ -387,10 +398,7 @@ impl<W: Write> Export<W> {
 }
 
 fn archive_error(error: io::Error) -> Error {
-    let code = error.raw_os_error().map_or(codes::E_FAIL, |code| {
-        winerror_rs::HResult::from_win32(code as u32)
-    });
-    Error::with_detail(code, format!("could not write the layer archive: {error}"))
+    crate::error::io_error(&error, "could not write the layer archive")
 }
 
 /// Copies as much of `name` as fits. A PAX record has the whole name when

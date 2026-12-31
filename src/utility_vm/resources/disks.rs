@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use winerror_rs::{Error, Result};
 
-use super::{Key, Resources, Undo, guest_request, image_share, in_guest, invalid, value};
+use super::{Key, Resources, Undo, guest_request, image_share, in_guest};
+use crate::error::invalid;
+use crate::json::to_value;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::containers::resources::Storage;
 use crate::schema::layer_management::LayerData;
@@ -236,7 +238,7 @@ impl Resources {
             read_only: options.read_only,
             ..Attachment::default()
         };
-        self.add(slot.resource_path(), value(&attachment), Value::Null)
+        self.add(slot.resource_path(), to_value(&attachment), Value::Null)
             .await?;
         if self.machine.guest == Guest::Linux {
             // Linux doesn't always notice that a disk is gone, and would use
@@ -262,9 +264,7 @@ impl Resources {
         if self.machine.guest == Guest::Windows {
             // Its agent finds disks by LUN only.
             if options.controller.is_some_and(|controller| controller != 0) {
-                return Err(invalid(
-                    "a Windows guest mounts disks of controller 0 only".to_owned(),
-                ));
+                return Err(invalid("a Windows guest mounts disks of controller 0 only"));
             }
             options.controller = Some(0);
         }
@@ -326,7 +326,7 @@ impl Resources {
         };
         let mut request = ModifySettingRequest {
             resource_path: format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}"),
-            settings: value(&VirtualPMemDevice {
+            settings: to_value(&VirtualPMemDevice {
                 host_path: path.display().to_string(),
                 read_only: true,
                 image_format: if vhdx {
@@ -391,7 +391,7 @@ impl Resources {
         };
         self.add_in_guest(
             ModifyResourceType::CombinedLayers,
-            json!({ "ContainerRootPath": root, "Layers": value(&guest_layers) }),
+            json!({ "ContainerRootPath": root, "Layers": to_value(&guest_layers) }),
             json!({ "ContainerRootPath": root }),
         )
         .await?;

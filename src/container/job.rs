@@ -20,10 +20,10 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
-use windows_sys::core::BOOL;
 use winerror_rs::{Error, Result};
 
 use crate::dll::{Dll, dll_functions};
+use crate::ffi::check_bool;
 use crate::schema::responses::system::{MemoryStats, ProcessorStats, Statistics, StorageStats};
 
 const JOB_OBJECT_QUERY: u32 = 4;
@@ -95,7 +95,7 @@ impl Job {
         };
         // SAFETY: the handle is open, and the buffer has the size that is
         // passed with it.
-        succeeded(unsafe {
+        check_bool(unsafe {
             SetInformationJobObject(self.0.as_raw_handle(), class, information, size)
         })
     }
@@ -165,7 +165,7 @@ impl Job {
     fn query<T: Default>(&self, class: JOBOBJECTINFOCLASS, mut information: T) -> Result<T> {
         // SAFETY: the handle is open, and the buffer is writable for the size
         // that is passed with it.
-        succeeded(unsafe {
+        check_bool(unsafe {
             QueryInformationJobObject(
                 self.raw(),
                 class,
@@ -246,7 +246,7 @@ impl Job {
     /// Stops all of the job's processes.
     pub(super) fn terminate(&self) -> Result<()> {
         // SAFETY: the handle is open.
-        succeeded(unsafe { TerminateJobObject(self.raw(), 1) })
+        check_bool(unsafe { TerminateJobObject(self.raw(), 1) })
     }
 }
 
@@ -281,10 +281,3 @@ struct IoAttribution {
 const IO_ATTRIBUTION_ENABLE: u32 = 1;
 const JobObjectMemoryUsageInformation: JOBOBJECTINFOCLASS = 28;
 const JobObjectIoAttribution: JOBOBJECTINFOCLASS = 42;
-
-fn succeeded(result: BOOL) -> Result<()> {
-    match result {
-        0 => Err(Error::from_last_error()),
-        _ => Ok(()),
-    }
-}

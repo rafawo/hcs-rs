@@ -6,15 +6,18 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Statistics of compute systems, and changing their limits while they run.
+//! What containers and VMs both do with their compute system.
+
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use winerror_rs::{Error, Result, codes};
 
-use crate::computecore::ComputeSystem;
+use crate::computecore::{ComputeSystem, block_on_until};
+use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::system::{ModifySettingRequest, PropertyQuery, PropertyType};
-use crate::schema::responses::system::{Properties, Statistics};
+use crate::schema::responses::system::{Properties, Statistics, SystemExitStatus};
 
 /// What `system` used so far.
 pub(crate) async fn statistics(system: &ComputeSystem) -> Result<Statistics> {
@@ -22,10 +25,9 @@ pub(crate) async fn statistics(system: &ComputeSystem) -> Result<Statistics> {
         property_types: vec![PropertyType::Statistics],
         ..PropertyQuery::default()
     };
-    let query = serde_json::to_string(&query).expect("PropertyQuery serializes");
+    let query = to_json(&query);
     let document = system.properties_async(Some(&query)).await?;
-    let properties: Properties = serde_json::from_str(&document)
-        .map_err(|error| Error::with_detail(codes::E_FAIL, format!("{error} in {document}")))?;
+    let properties: Properties = from_json(&document, "the statistics")?;
     Ok(properties.statistics)
 }
 
@@ -38,9 +40,31 @@ pub(crate) async fn update(
     let request = ModifySettingRequest {
         resource_path: path.to_owned(),
         request_type: ModifyRequestType::Update,
-        settings: serde_json::to_value(settings).expect("schema documents serialize"),
+        settings: to_value(settings),
         ..ModifySettingRequest::default()
     };
-    let request = serde_json::to_string(&request).expect("requests serialize");
+    let request = to_json(&request);
     system.modify_async(&request).await
+}
+
+/// Stopping a system that has already stopped is fine.
+pub(crate) fn stopping(result: Result<()>) -> Result<()> {
+    match result {
+        Err(error) if error.code() == codes::HCS_E_SYSTEM_ALREADY_STOPPED => Ok(()),
+        result => result,
+    }
+}
+
+/// Resolves when `system` stops.
+pub(crate) async fn stopped(system: &ComputeSystem) -> Result<SystemExitStatus> {
+    let document = system.wait_for_exit_async().await?;
+    // A `Properties` document, on Windows Server 2019, has no status.
+    Ok(serde_json::from_str(&document).unwrap_or_default())
+}
+
+/// Waits for `system` to stop, forever if `timeout` is `None`.
+pub(crate) fn wait(system: &ComputeSystem, timeout: Option<Duration>) -> Result<SystemExitStatus> {
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+    block_on_until(stopped(system), deadline)
+        .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
 }

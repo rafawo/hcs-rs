@@ -15,13 +15,14 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, HResult, Result};
 
 use super::bridge::{Call, VM};
-use super::promise::Promise;
 use super::{GuestConnection, Inner};
 use crate::computecore::{PipeReader, PipeWriter};
+use crate::error::unexpected;
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream, vsock_service_id};
+use crate::sync::Promise;
 use crate::utility_vm::Guest;
 
 /// The guest doesn't have the process, since it exited.
@@ -126,7 +127,7 @@ impl GuestProcess {
         .await?;
         let id = response
             .and_then(|response| response["ProcessId"].as_u64())
-            .ok_or_else(|| Error::with_detail(codes::E_UNEXPECTED, "the process has no ID"))?;
+            .ok_or_else(|| unexpected("the process has no ID"))?;
         let [stdin, stdout, stderr] = streams.map(Option::flatten);
         let reader = |stream: HvSocketStream| stream.into_split().0;
         let pipes = (
@@ -172,7 +173,7 @@ impl GuestProcess {
         response["ExitCode"]
             .as_u64()
             .map(|code| code as u32)
-            .ok_or_else(|| Error::with_detail(codes::E_UNEXPECTED, "the exit has no code"))
+            .ok_or_else(|| unexpected("the exit has no code"))
     }
 }
 

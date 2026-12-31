@@ -12,7 +12,7 @@ use core::fmt;
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::Arc;
 use std::task::Wake;
 use std::thread::Thread;
 use std::time::Instant;
@@ -20,6 +20,7 @@ use std::time::Instant;
 use winerror_rs::Result;
 
 use super::operation::{Operation, ProcessInfo};
+use crate::sync::Promise;
 
 /// An HCS call in progress, to await. It resolves to the call's result
 /// document, or to its error, as [`Operation::result`] returns them.
@@ -45,35 +46,16 @@ use super::operation::{Operation, ProcessInfo};
 #[must_use = "the result is only known once the future is awaited"]
 pub struct OperationFuture {
     operation: Operation,
-    completed: Arc<Mutex<Completed>>,
-}
-
-#[derive(Default)]
-struct Completed {
-    done: bool,
-    waker: Option<Waker>,
-}
-
-fn lock(completed: &Mutex<Completed>) -> MutexGuard<'_, Completed> {
-    completed.lock().unwrap_or_else(PoisonError::into_inner)
+    completed: Promise<()>,
 }
 
 impl OperationFuture {
     /// Runs `call`, which must start one HCS call on the operation it gets.
     /// The call is already running when this returns.
     pub fn start(call: impl FnOnce(&Operation) -> Result<()>) -> Result<Self> {
-        let completed = Arc::new(Mutex::new(Completed::default()));
-        let shared = Arc::clone(&completed);
-        let operation = Operation::with_completion(move |_| {
-            let waker = {
-                let mut completed = lock(&shared);
-                completed.done = true;
-                completed.waker.take()
-            };
-            if let Some(waker) = waker {
-                waker.wake();
-            }
-        })?;
+        let completed = Promise::new();
+        let done = completed.clone();
+        let operation = Operation::with_completion(move |_| done.set(()))?;
         call(&operation)?;
         Ok(Self {
             operation,
@@ -89,17 +71,8 @@ impl OperationFuture {
     /// Waits as the future does, and also returns the process the call
     /// started or described.
     pub async fn with_process_info(self) -> Result<(ProcessInfo, String)> {
-        core::future::poll_fn(|context| self.poll_done(context)).await;
+        self.completed.wait().await;
         self.operation.result_with_process_info()
-    }
-
-    fn poll_done(&self, context: &mut Context<'_>) -> Poll<()> {
-        let mut completed = lock(&self.completed);
-        if completed.done {
-            return Poll::Ready(());
-        }
-        completed.waker = Some(context.waker().clone());
-        Poll::Pending
     }
 }
 
@@ -107,7 +80,9 @@ impl Future for OperationFuture {
     type Output = Result<String>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        self.poll_done(context).map(|()| self.operation.result())
+        self.completed
+            .poll(context)
+            .map(|()| self.operation.result())
     }
 }
 
@@ -115,7 +90,7 @@ impl fmt::Debug for OperationFuture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OperationFuture")
             .field("operation", &self.operation)
-            .field("done", &lock(&self.completed).done)
+            .field("done", &self.completed.is_set())
             .finish()
     }
 }

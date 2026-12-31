@@ -31,6 +31,7 @@ use winutils_rs::guid::Guid;
 use super::{failed, on_pool, stream};
 use crate::computecore::pipe::{Handle, Pipe, Request, duplex, os_error};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
+use crate::ffi::from_raw_guid;
 
 /// Special values of [`HvSocketAddr::vm_id`]. Any other is the ID of a VM.
 pub mod vm_id {
@@ -90,8 +91,7 @@ impl HvSocketAddr {
     }
 
     fn from_raw(raw: &SOCKADDR_HV) -> Self {
-        let guid = |id: GUID| Guid::from_fields(id.data1, id.data2, id.data3, id.data4);
-        Self::new(guid(raw.VmId), guid(raw.ServiceId))
+        Self::new(from_raw_guid(&raw.VmId), from_raw_guid(&raw.ServiceId))
     }
 }
 

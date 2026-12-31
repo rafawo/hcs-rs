@@ -12,14 +12,15 @@ use core::future::poll_fn;
 use core::task::Poll;
 use std::collections::HashMap;
 use std::io::Write;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
 
-use super::promise::Promise;
 use crate::computecore::{PipeReader, PipeWriter, block_on};
+use crate::error::unexpected;
+use crate::sync::{Promise, lock};
 
 /// The ID that stands for the VM itself.
 pub(super) const VM: &str = "00000000-0000-0000-0000-000000000000";
@@ -72,10 +73,6 @@ pub(super) struct Bridge {
     dropped: Promise<()>,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
 fn closed(why: &str) -> Error {
     Error::with_detail(
         codes::HCS_E_CONNECTION_CLOSED,
@@ -108,7 +105,7 @@ fn parse_header(header: &[u8; HEADER_LEN]) -> core::result::Result<(u32, usize, 
 fn parse_response(body: &[u8]) -> Result<Value> {
     let response: Value = serde_json::from_slice(body).map_err(|error| {
         let detail = format!("the guest's response isn't valid: {error}");
-        Error::with_detail(codes::E_UNEXPECTED, detail)
+        unexpected(detail)
     })?;
     let code = response["Result"].as_i64().unwrap_or_default() as i32;
     if code >= 0 {
@@ -264,7 +261,7 @@ impl Bridge {
         let mut response = self.call(Call::Negotiate, VM, request).await?;
         if response["Version"] != VERSION {
             let detail = format!("the guest chose the version {}", response["Version"]);
-            return Err(Error::with_detail(codes::E_UNEXPECTED, detail));
+            return Err(unexpected(detail));
         }
         Ok(response["Capabilities"].take())
     }

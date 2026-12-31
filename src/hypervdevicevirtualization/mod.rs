@@ -97,7 +97,7 @@ use winutils_rs::guid::Guid;
 
 use crate::computecore::ComputeSystem;
 use crate::dll::{Dll, dll_functions};
-use crate::ffi::check;
+use crate::ffi::{check, raw_guid};
 use crate::handle::{Borrowed, RawHcsHandle};
 
 pub use device::{PciBar, PciDetails, PciDevice, PciPnpId};
@@ -184,11 +184,6 @@ bitflags::bitflags! {
         /// The guest can execute from the range.
         const EXECUTABLE = 2;
     }
-}
-
-fn raw_guid(id: &Guid) -> *const GUID {
-    // `Guid` is `#[repr(C)]` with the same fields as `GUID`.
-    (id as *const Guid).cast()
 }
 
 /// A device emulator host for one compute system, in this process.

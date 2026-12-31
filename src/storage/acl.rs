@@ -12,7 +12,7 @@
 use core::ptr;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{LocalFree, WIN32_ERROR};
+use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
     NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
@@ -25,10 +25,11 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
-use winerror_rs::{Error, Result};
+use winerror_rs::Result;
 use winutils_rs::wide;
 
-use crate::ffi::WideArg;
+use crate::error::check_win32;
+use crate::ffi::{WideArg, check_bool};
 
 /// The well-known SID of the Virtual Machines group.
 pub(crate) const VM_GROUP_SID: &str = "S-1-5-83-0";
@@ -64,14 +65,6 @@ impl<T> Drop for Local<T> {
     }
 }
 
-fn win32(code: WIN32_ERROR, what: &str, path: &Path) -> Result<()> {
-    if code == 0 {
-        Ok(())
-    } else {
-        Err(Error::from_win32(code).set_detail(format!("{what} {}", path.display())))
-    }
-}
-
 /// Lets every VM open `path` with `access`: adds an allow entry for the
 /// Virtual Machines group to its DACL. For a folder, the entry is inherited
 /// by everything in it.
@@ -94,9 +87,7 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
     let sid_text = wide::to_wide(VM_GROUP_SID);
     let mut sid: PSID = ptr::null_mut();
     // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
-    if unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) } == 0 {
-        return Err(Error::from_last_error());
-    }
+    check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) })?;
     let sid = Local(sid);
 
     let name = WideArg::path(path);
@@ -116,7 +107,9 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
             &mut descriptor,
         )
     };
-    win32(code, "could not read the ACL of", path)?;
+    check_win32(code, || {
+        format!("could not read the ACL of {}", path.display())
+    })?;
     let _descriptor = Local(descriptor);
 
     let entry = EXPLICIT_ACCESS_W {
@@ -139,7 +132,9 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
     // SAFETY: one entry whose SID lives across the call; `dacl` is the
     // object's current DACL, or null.
     let code = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
-    win32(code, "could not build the ACL of", path)?;
+    check_win32(code, || {
+        format!("could not build the ACL of {}", path.display())
+    })?;
     let new_dacl = Local(new_dacl);
 
     // SAFETY: the name is NUL-terminated and `new_dacl` is a valid ACL.
@@ -154,5 +149,7 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
             ptr::null(),
         )
     };
-    win32(code, "could not set the ACL of", path)
+    check_win32(code, || {
+        format!("could not set the ACL of {}", path.display())
+    })
 }

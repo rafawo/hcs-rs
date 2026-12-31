@@ -24,7 +24,7 @@ use core::ptr;
 use core::task::{Context, Poll, Waker, ready};
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
     ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_IO_PENDING, ERROR_MORE_DATA, HANDLE,
@@ -41,6 +41,7 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use super::future::block_on;
+use crate::sync::lock;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
@@ -156,7 +157,7 @@ impl Request {
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.state)
     }
 
     /// Sends the request to the kernel: a read into the whole buffer, or a
@@ -573,8 +574,13 @@ impl PipeWriter {
     ///
     /// [`NamedPipeStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.NamedPipeStream.html
     /// [`HvSocketStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.HvSocketStream.html
-    pub fn finish(mut self) -> io::Result<()> {
-        block_on(poll_fn(|context| self.poll_finish(context)))
+    pub fn finish(self) -> io::Result<()> {
+        block_on(self.finish_async())
+    }
+
+    /// Closes the pipe as [`finish`](Self::finish) does.
+    pub async fn finish_async(mut self) -> io::Result<()> {
+        poll_fn(|context| self.poll_finish(context)).await
     }
 }
 

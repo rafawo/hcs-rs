@@ -65,9 +65,11 @@ use std::time::Duration;
 
 use virtdisk_rs::{AttachFlags, OpenFlags, VirtualDisk};
 use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{HResult, Result};
 
 use crate::computestorage;
+use crate::error::io_error;
+use crate::json::to_json;
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 use crate::schema::options::{OsLayerOptions, OsLayerType};
 
@@ -94,15 +96,6 @@ pub const UTILITY_VM_SCRATCH_VHD: &str = "SystemTemplate.vhdx";
 /// Block size of every VHD made here: 1 MiB, as HCS's own tools use.
 const BLOCK_SIZE: u32 = 1 << 20;
 
-fn io_error(error: io::Error, what: &str, path: &Path) -> Error {
-    let code = error
-        .raw_os_error()
-        .map_or(winerror_rs::codes::E_FAIL, |code| {
-            HResult::from_win32(code as u32)
-        });
-    Error::with_detail(code, format!("{what} {}: {error}", path.display()))
-}
-
 /// Adds what failed to an error that has no detail.
 fn during<T>(what: &str, result: Result<T>) -> Result<T> {
     result.map_err(|error| match error.detail() {
@@ -119,7 +112,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
     };
-    result.map_err(|error| io_error(error, "could not remove", path))
+    result.map_err(|error| io_error(&error, format!("could not remove {}", path.display())))
 }
 
 fn os_layer_options(layer_type: OsLayerType) -> String {
@@ -127,19 +120,25 @@ fn os_layer_options(layer_type: OsLayerType) -> String {
         oslayer_type: layer_type,
         ..OsLayerOptions::default()
     };
-    serde_json::to_string(&options).expect("OsLayerOptions serializes")
+    to_json(&options)
 }
 
-/// Creates an empty differencing VHD at `path` on top of `parent`, and lets
-/// VMs read both.
-fn create_scratch(path: &Path, parent: &Path) -> Result<()> {
+/// Creates an empty VHD at `path` of up to `size` bytes.
+fn create_vhd(path: &Path, size: u64) -> Result<VirtualDisk> {
+    VirtualDisk::create(path)
+        .size(size)
+        .block_size(BLOCK_SIZE)
+        .create()
+}
+
+/// Creates an empty differencing VHD at `path` on top of `parent`.
+fn create_child_vhd(path: &Path, parent: &Path) -> Result<()> {
     VirtualDisk::create(path)
         .parent(parent)
         .block_size(BLOCK_SIZE)
         .open_flags(OpenFlags::CACHED_IO)
-        .create()?;
-    grant_vm_group_access(parent, VmAccess::Read)?;
-    grant_vm_group_access(path, VmAccess::Read)
+        .create()
+        .map(drop)
 }
 
 /// Deletes `paths` if `result` is an error. Keeps `result`.
@@ -152,44 +151,62 @@ fn clean_up_on_error<T>(result: Result<T>, paths: &[&Path]) -> Result<T> {
     result
 }
 
+/// Creates the two VHDs of the image in `folder`: `base`, of up to `size`
+/// bytes, which `set_up` fills, and the empty `scratch` on top of it. VMs may
+/// read both. What an earlier setup left is removed first, since setup fails
+/// if it exists, and the new VHDs are removed again on failure.
+fn set_up_image(
+    folder: &Path,
+    base: &str,
+    scratch: &str,
+    size: u64,
+    set_up: impl FnOnce(VirtualDisk) -> Result<()>,
+) -> Result<()> {
+    let (base, scratch) = (folder.join(base), folder.join(scratch));
+    for stale in [
+        &folder.join("Hives"),
+        &folder.join("Layout"),
+        &base,
+        &scratch,
+    ] {
+        remove_if_present(stale)?;
+    }
+    let result = (|| {
+        set_up(during("create the image's VHD", create_vhd(&base, size))?)?;
+        let created = create_child_vhd(&scratch, &base)
+            .and_then(|()| grant_vm_group_access(&base, VmAccess::Read))
+            .and_then(|()| grant_vm_group_access(&scratch, VmAccess::Read));
+        during("create the image's empty VHD", created)
+    })();
+    clean_up_on_error(result, &[&scratch, &base])
+}
+
 /// Sets up an imported base layer for process-isolated containers.
 ///
 /// Creates the layer's base VHD ([`CONTAINER_BASE_VHD`], up to `size`
 /// bytes, formatted as a writable layer), runs `HcsSetupBaseOSLayer` on the
 /// layer, and creates the empty differencing VHD ([`CONTAINER_SCRATCH_VHD`])
 /// that container sandboxes start from. Any VHDs, `Hives` folder or
-/// `Layout` file left by an earlier setup are removed first, since setup
-/// fails if they exist. On failure the new VHDs are removed again.
+/// `Layout` file left by an earlier setup are removed first, and the new VHDs
+/// again on failure.
 pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
-    let base = layer.join(CONTAINER_BASE_VHD);
-    let scratch = layer.join(CONTAINER_SCRATCH_VHD);
-    for stale in [
-        layer.join("Hives"),
-        layer.join("Layout"),
-        base.clone(),
-        scratch.clone(),
-    ] {
-        remove_if_present(&stale)?;
-    }
-    let result = (|| {
-        {
-            let disk = VirtualDisk::create(&base)
-                .size(size)
-                .block_size(BLOCK_SIZE)
-                .create();
-            let disk = during("create the container image's VHD", disk)?;
-            // The VHD is formatted while it isn't attached.
-            let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
-            during("format the container image's VHD", formatted)?;
-        }
+    let set_up = |disk: VirtualDisk| {
+        // The VHD is formatted while it isn't attached.
+        let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
+        during("format the container image's VHD", formatted)?;
+        drop(disk);
         // A container layer is set up without a VHD handle.
         let options = os_layer_options(OsLayerType::Container);
-        let setup = computestorage::setup_base_os_layer(layer, None, Some(&options));
-        during("set up the container image", setup)?;
-        let scratch = create_scratch(&scratch, &base);
-        during("create the container image's empty VHD", scratch)
-    })();
-    clean_up_on_error(result, &[&scratch, &base])
+        let done = computestorage::setup_base_os_layer(layer, None, Some(&options));
+        during("set up the container image", done)
+    };
+    set_up_image(
+        layer,
+        CONTAINER_BASE_VHD,
+        CONTAINER_SCRATCH_VHD,
+        size,
+        set_up,
+    )
 }
 
 /// Sets up the utility VM image of an imported base layer, for Hyper-V
@@ -218,68 +235,43 @@ pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
 }
 
 fn set_up_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
-    let base = utility_vm.join(UTILITY_VM_BASE_VHD);
-    let scratch = utility_vm.join(UTILITY_VM_SCRATCH_VHD);
-    for stale in [
-        utility_vm.join("Hives"),
-        utility_vm.join("Layout"),
-        base.clone(),
-        scratch.clone(),
-    ] {
-        remove_if_present(&stale)?;
-    }
-    let result = (|| {
-        {
-            let disk = VirtualDisk::create(&base)
-                .size(size)
-                .block_size(BLOCK_SIZE)
-                .create();
-            let disk = during("create the utility VM's VHD", disk)?;
-            let attached = disk
-                .attach()
-                .flags(AttachFlags::NO_DRIVE_LETTER | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY)
-                .attach();
-            during("attach the utility VM's VHD", attached)?;
-            let online = disk.disk().and_then(|device| device.set_online());
-            let online = during("bring the utility VM's disk online", online);
-            let setup = online.and_then(|()| {
-                let setup = computestorage::setup_base_os_layer(
-                    utility_vm,
-                    Some(disk.as_handle()),
-                    Some(&os_layer_options(OsLayerType::Vm)),
-                );
-                during("set up the utility VM's image", setup)
-            });
-            let detached = disk.detach();
-            setup?;
-            during("detach the utility VM's VHD", detached)?;
-        }
-        let scratch = create_scratch(&scratch, &base);
-        during("create the utility VM's empty VHD", scratch)
-    })();
-    clean_up_on_error(result, &[&scratch, &base])
+    let set_up = |disk: VirtualDisk| {
+        let attached = disk
+            .attach()
+            .flags(AttachFlags::NO_DRIVE_LETTER | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY)
+            .attach();
+        during("attach the utility VM's VHD", attached)?;
+        let online = disk.disk().and_then(|device| device.set_online());
+        let done = during("bring the utility VM's disk online", online).and_then(|()| {
+            let options = os_layer_options(OsLayerType::Vm);
+            let handle = Some(disk.as_handle());
+            let done = computestorage::setup_base_os_layer(utility_vm, handle, Some(&options));
+            during("set up the utility VM's image", done)
+        });
+        let detached = disk.detach();
+        done?;
+        during("detach the utility VM's VHD", detached)
+    };
+    set_up_image(
+        utility_vm,
+        UTILITY_VM_BASE_VHD,
+        UTILITY_VM_SCRATCH_VHD,
+        size,
+        set_up,
+    )
 }
 
 /// Creates the disk a utility VM boots with, at `vhd`: an empty
 /// differencing VHD on top of the image in `utility_vm`, which
 /// [`prepare_utility_vm_image`] set up. Each VM needs its own.
 pub fn create_utility_vm_scratch(vhd: &Path, utility_vm: &Path) -> Result<()> {
-    VirtualDisk::create(vhd)
-        .parent(utility_vm.join(UTILITY_VM_BASE_VHD))
-        .block_size(BLOCK_SIZE)
-        .open_flags(OpenFlags::CACHED_IO)
-        .create()
-        .map(drop)
+    create_child_vhd(vhd, &utility_vm.join(UTILITY_VM_BASE_VHD))
 }
 
 /// Creates the disk that a Linux container writes to, at `vhd`: an empty VHD
 /// of up to `size` bytes, which the VM formats. Each container needs its own.
 pub fn create_linux_scratch(vhd: &Path, size: u64) -> Result<()> {
-    VirtualDisk::create(vhd)
-        .size(size)
-        .block_size(BLOCK_SIZE)
-        .create()
-        .map(drop)
+    create_vhd(vhd, size).map(drop)
 }
 
 /// Deletes the layer or image at `path` and everything in it
@@ -309,21 +301,14 @@ impl Sandbox {
     /// [`prepare_container_base_image`] set up. The sandbox can grow to that
     /// VHD's size.
     pub fn create(vhd: &Path, base_image: &Path) -> Result<Self> {
-        VirtualDisk::create(vhd)
-            .parent(base_image.join(CONTAINER_BASE_VHD))
-            .block_size(BLOCK_SIZE)
-            .open_flags(OpenFlags::CACHED_IO)
-            .create()?;
+        create_child_vhd(vhd, &base_image.join(CONTAINER_BASE_VHD))?;
         Ok(Self::open(vhd))
     }
 
     /// Creates a sandbox VHD at `vhd` with no base image: a new VHD of up to
     /// `size` bytes, formatted as a writable layer.
     pub fn create_blank(vhd: &Path, size: u64) -> Result<Self> {
-        let disk = VirtualDisk::create(vhd)
-            .size(size)
-            .block_size(BLOCK_SIZE)
-            .create()?;
+        let disk = create_vhd(vhd, size)?;
         let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
         drop(disk);
         clean_up_on_error(formatted, &[vhd])?;
@@ -354,7 +339,7 @@ impl Sandbox {
     /// With the `UnionFS` filter type, `layers` is one mounted CimFS image,
     /// and `HcsAttachOverlayFilter` joins it instead.
     pub fn mount(&self, layers: &LayerData) -> Result<MountedSandbox> {
-        let layer_data = serde_json::to_string(layers).expect("LayerData serializes");
+        let layer_data = to_json(layers);
         let disk = self.attach()?;
         let mounted = (|| {
             let path = computestorage::layer_vhd_mount_path(disk.as_handle())?;
@@ -419,7 +404,7 @@ fn union_layer_data(layers: &LayerData) -> String {
     for layer in &mut layers.layers {
         layer.path = Path::new(&layer.path).join("Files").display().to_string();
     }
-    serde_json::to_string(&layers).expect("LayerData serializes")
+    to_json(&layers)
 }
 
 /// A mounted [`Sandbox`]. Dropping it unmounts the sandbox, ignoring

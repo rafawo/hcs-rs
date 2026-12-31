@@ -10,12 +10,13 @@
 
 use std::path::{Path, PathBuf};
 
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Error, Result};
 use winutils_rs::guid::Guid;
 
 use super::ffi::*;
-use super::{ImageWriter, MountedImage, native};
-use crate::ffi::{WideArg, check};
+use super::{ImageWriter, MountedImage};
+use crate::error::{invalid, unexpected};
+use crate::ffi::{WideArg, check, raw_guid};
 
 const CREATE_ON_DEVICE: u32 = 0x4;
 const CREATE_IN_FILE: u32 = 0x8;
@@ -95,10 +96,6 @@ pub struct BlockImage {
     name: String,
 }
 
-fn invalid<T>(detail: impl Into<String>) -> Result<T> {
-    Err(Error::with_detail(codes::E_INVALIDARG, detail.into()))
-}
-
 impl BlockImage {
     /// The image `name`, such as `layer.cim`, in the file `path`.
     pub fn file(path: impl Into<PathBuf>, name: &str) -> Self {
@@ -149,7 +146,7 @@ impl BlockImage {
 
     fn create_with(&self, flags: u32) -> Result<ImageWriter> {
         if self.path.as_os_str().is_empty() || self.name.is_empty() {
-            return invalid("a block image needs a path and a name");
+            return Err(invalid("a block image needs a path and a name"));
         }
         let flags = flags
             | CREATE_CONSISTENT
@@ -194,14 +191,14 @@ impl BlockImage {
     /// Checks that `sources` can be merged into this image.
     fn check_sources(&self, sources: &[Self]) -> Result<()> {
         if sources.len() < 2 {
-            return invalid("merging takes two images or more");
+            return Err(invalid("merging takes two images or more"));
         }
         match sources.iter().find(|image| image.storage != self.storage) {
-            Some(image) => invalid(format!(
+            Some(image) => Err(invalid(format!(
                 "{} and {} must both be files or both be disks",
                 image.path.display(),
                 self.path.display()
-            )),
+            ))),
             None => Ok(()),
         }
     }
@@ -266,7 +263,7 @@ impl BlockImage {
             Storage::File => MOUNT_FILE,
             Storage::Device => MOUNT_DEVICE,
         };
-        let id = &native(volume);
+        let id = raw_guid(&volume);
         const HASH_SIZE: u16 = size_of::<RootHash>() as u16;
         // SAFETY: `paths` has `count` entries, whose strings live across the
         // call, as do the ID and the hash, of the size given.
@@ -322,7 +319,7 @@ impl BlockImage {
             .map_err(self.error("get the hash of"))?;
         check_hash_size(hash_size)?;
         if sealed == 0 {
-            return invalid(format!("{} isn't sealed", self.path.display()));
+            return Err(invalid(format!("{} isn't sealed", self.path.display())));
         }
         Ok(hash)
     }
@@ -332,10 +329,9 @@ fn check_hash_size(size: u64) -> Result<()> {
     if size == size_of::<RootHash>() as u64 {
         return Ok(());
     }
-    Err(Error::with_detail(
-        codes::E_UNEXPECTED,
-        format!("the hash has {size} bytes instead of 32"),
-    ))
+    Err(unexpected(format!(
+        "the hash has {size} bytes instead of 32"
+    )))
 }
 
 /// Ends the changes to the verified images in `path`, and writes their hash.

@@ -12,6 +12,7 @@ use serde::Serialize;
 use winerror_rs::{Error, Result, codes};
 
 use crate::computecore::{modify_service_settings, service_properties};
+use crate::json::{to_json, to_value};
 use crate::schema::processors::{
     CpuGroupConfig, CpuGroupConfigurations, CreateGroupOperation, DeleteGroupOperation,
     HostProcessorModificationRequest, ModifyServiceOperation, SetPropertyOperation,
@@ -45,13 +46,13 @@ pub struct CpuGroup {
 fn modify(operation: ModifyServiceOperation, details: &impl Serialize) -> Result<()> {
     let request = HostProcessorModificationRequest {
         operation: Some(operation),
-        operation_details: Some(serde_json::to_value(details).expect("operations serialize")),
+        operation_details: Some(to_value(details)),
     };
     let request = ModificationRequest {
         property_type: PropertyType::CpuGroup,
-        settings: serde_json::to_value(&request).expect("requests serialize"),
+        settings: to_value(&request),
     };
-    let request = serde_json::to_string(&request).expect("requests serialize");
+    let request = to_json(&request);
     modify_service_settings(&request).map(drop)
 }
 
@@ -90,7 +91,7 @@ impl CpuGroup {
             property_types: vec![PropertyType::CpuGroup],
             ..PropertyQuery::default()
         };
-        let query = serde_json::to_string(&query).expect("PropertyQuery serializes");
+        let query = to_json(&query);
         let document = service_properties(Some(&query))?;
         let parse = |document: &str| -> serde_json::Result<Vec<CpuGroupConfig>> {
             let properties: ServiceProperties = serde_json::from_str(document)?;

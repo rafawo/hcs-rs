@@ -43,13 +43,8 @@ impl Dll {
         self.library
             .get_or_init(|| {
                 Library::load_system(self.name).map_err(|error| {
-                    let code = if error.code() == HResult::from_win32(ERROR_MOD_NOT_FOUND) {
-                        error.code()
-                    } else {
-                        HResult::from_win32(ERROR_MOD_NOT_FOUND)
-                    };
                     Error::with_detail(
-                        code,
+                        HResult::from_win32(ERROR_MOD_NOT_FOUND),
                         format!(
                             "{} could not be loaded ({}); it comes with {}",
                             self.name,
@@ -114,17 +109,7 @@ impl Dll {
 /// $dll;`, and nothing checks those.
 macro_rules! dll_functions {
     (undeclared from $dll:ident; $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
-        $(
-            #[allow(non_snake_case, clippy::too_many_arguments)]
-            pub(crate) unsafe fn $name($($arg: $ty),*) -> winerror_rs::Result<dll_functions!(@ret $($ret)?)> {
-                type F = unsafe extern "system" fn($($ty),*) $(-> $ret)?;
-                static CACHE: std::sync::OnceLock<winerror_rs::Result<F>> = std::sync::OnceLock::new();
-                // SAFETY: `F` is the export's type, as far as is known.
-                let function = unsafe { $dll.function::<F>(&CACHE, stringify!($name)) }?;
-                // SAFETY: the caller upholds the contract of the export.
-                Ok(unsafe { function($($arg),*) })
-            }
-        )*
+        $(dll_functions!(@wrapper $dll $name($($arg: $ty),*) $(-> $ret)?);)*
     };
     (
         $dll:ident from $sys:path;
@@ -132,18 +117,22 @@ macro_rules! dll_functions {
     ) => {
         use $sys as windows_sys_declarations;
         $(
-            #[allow(non_snake_case, clippy::too_many_arguments)]
-            pub(crate) unsafe fn $name($($arg: $ty),*) -> winerror_rs::Result<dll_functions!(@ret $($ret)?)> {
-                type F = unsafe extern "system" fn($($ty),*) $(-> $ret)?;
-                // Fails to compile if `F` differs from the windows-sys declaration.
-                const _: F = windows_sys_declarations::$name;
-                static CACHE: std::sync::OnceLock<winerror_rs::Result<F>> = std::sync::OnceLock::new();
-                // SAFETY: `F` matches the windows-sys declaration, checked above.
-                let function = unsafe { $dll.function::<F>(&CACHE, stringify!($name)) }?;
-                // SAFETY: the caller upholds the contract of the export.
-                Ok(unsafe { function($($arg),*) })
-            }
+            // Fails to compile if the type differs from the declaration.
+            const _: unsafe extern "system" fn($($ty),*) $(-> $ret)? = windows_sys_declarations::$name;
+            dll_functions!(@wrapper $dll $name($($arg: $ty),*) $(-> $ret)?);
         )*
+    };
+    (@wrapper $dll:ident $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
+        #[allow(non_snake_case, clippy::too_many_arguments)]
+        pub(crate) unsafe fn $name($($arg: $ty),*) -> winerror_rs::Result<dll_functions!(@ret $($ret)?)> {
+            type F = unsafe extern "system" fn($($ty),*) $(-> $ret)?;
+            static CACHE: std::sync::OnceLock<winerror_rs::Result<F>> = std::sync::OnceLock::new();
+            // SAFETY: `F` is the export's type, which the check above proves
+            // for a declared function.
+            let function = unsafe { $dll.function::<F>(&CACHE, stringify!($name)) }?;
+            // SAFETY: the caller upholds the contract of the export.
+            Ok(unsafe { function($($arg),*) })
+        }
     };
     (@ret) => { () };
     (@ret $ret:ty) => { $ret };

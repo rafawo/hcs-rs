@@ -11,11 +11,9 @@
 //! Events HCS reports about compute systems, processes and operations.
 
 use core::ffi::c_void;
-use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Poll, Waker};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::{ERROR_PROC_NOT_FOUND, ERROR_TIMEOUT, WAIT_TIMEOUT};
 use windows_sys::Win32::System::HostComputeSystem::*;
@@ -24,6 +22,7 @@ use winutils_rs::wide;
 
 use super::operation::Operation;
 use crate::handle::Borrowed;
+use crate::sync::{Promise, Registry, lock};
 
 /// What an [`Event`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -125,15 +124,8 @@ struct EventContext {
     release_on_completion: bool,
 }
 
-/// Every live event callback, by the key HCS gets as its context. HCS never
-/// sees a pointer: the callback looks its key up here, so an event that
-/// arrives after a callback was unregistered finds nothing and is ignored.
-static LIVE: Mutex<BTreeMap<usize, Arc<EventContext>>> = Mutex::new(BTreeMap::new());
-static NEXT_KEY: AtomicUsize = AtomicUsize::new(1);
-
-fn live() -> MutexGuard<'static, BTreeMap<usize, Arc<EventContext>>> {
-    lock(&LIVE)
-}
+/// Every live event callback.
+static LIVE: Registry<EventContext> = Registry::new();
 
 /// An event callback in [`LIVE`]. Dropping it unregisters the callback.
 pub(crate) struct Registration {
@@ -145,12 +137,10 @@ impl Registration {
     where
         F: FnMut(&Event<'_>) + Send + 'static,
     {
-        let key = NEXT_KEY.fetch_add(1, Ordering::Relaxed);
-        let context = EventContext {
+        let key = LIVE.insert(EventContext {
             callback: Mutex::new(Box::new(callback)),
             release_on_completion,
-        };
-        live().insert(key, Arc::new(context));
+        });
         Self { key }
     }
 
@@ -168,7 +158,7 @@ impl Registration {
 
 impl Drop for Registration {
     fn drop(&mut self) {
-        live().remove(&self.key);
+        LIVE.remove(self.key);
     }
 }
 
@@ -181,50 +171,39 @@ pub(crate) struct Events {
     shared: Arc<SharedEvents>,
 }
 
-#[derive(Default)]
 struct SharedEvents {
     callback: Mutex<Option<EventFn>>,
-    exit: Mutex<Exit>,
-}
-
-#[derive(Default)]
-struct Exit {
     /// The exit document, or why no exit event will come.
-    result: Option<Result<String>>,
+    exit: Promise<Result<String>>,
     /// Whether it was checked that no exit came before the registration.
-    checked: bool,
-    wakers: Vec<Waker>,
+    checked: AtomicBool,
 }
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+impl Default for SharedEvents {
+    fn default() -> Self {
+        Self {
+            callback: Mutex::default(),
+            exit: Promise::new(),
+            checked: AtomicBool::new(false),
+        }
+    }
 }
 
 impl SharedEvents {
     fn dispatch(&self, event: &Event<'_>) {
         match event.kind() {
             EventKind::SystemExited | EventKind::ProcessExited => {
-                self.exited(Ok(event.data().unwrap_or_default().to_owned()));
+                self.exit
+                    .set(Ok(event.data().unwrap_or_default().to_owned()));
             }
             EventKind::ServiceDisconnect => {
-                self.exited(Err(Error::new(codes::HCS_E_SERVICE_DISCONNECT)));
+                self.exit
+                    .set(Err(Error::new(codes::HCS_E_SERVICE_DISCONNECT)));
             }
             _ => {}
         }
         if let Some(callback) = lock(&self.callback).as_mut() {
             callback(event);
-        }
-    }
-
-    /// Records how the wait for the exit ended. The first result stays.
-    fn exited(&self, result: Result<String>) {
-        let wakers = {
-            let mut exit = lock(&self.exit);
-            exit.result.get_or_insert(result);
-            core::mem::take(&mut exit.wakers)
-        };
-        for waker in wakers {
-            waker.wake();
         }
     }
 }
@@ -290,40 +269,21 @@ impl Events {
         already_exited: impl Future<Output = Result<Option<String>>>,
     ) -> Result<String> {
         self.register(EventOptions::empty(), register)?;
-        let settled = {
-            let exit = lock(&self.shared.exit);
-            exit.checked || exit.result.is_some()
-        };
-        if !settled {
-            let found = already_exited.await;
-            let mut exit = lock(&self.shared.exit);
-            match found {
+        let shared = &self.shared;
+        if !shared.checked.load(Ordering::Acquire) && !shared.exit.is_set() {
+            match already_exited.await {
                 Ok(document) => {
-                    exit.checked = true;
-                    if exit.result.is_none() {
-                        exit.result = document.map(Ok);
+                    if let Some(document) = document {
+                        shared.exit.set(Ok(document));
                     }
+                    shared.checked.store(true, Ordering::Release);
                 }
-                Err(error) if exit.result.is_none() => return Err(error),
-                // The event came while asking.
+                // Unless the event came while asking.
+                Err(error) if !shared.exit.is_set() => return Err(error),
                 Err(_) => {}
             }
         }
-        core::future::poll_fn(|context| {
-            let mut exit = lock(&self.shared.exit);
-            if let Some(result) = &exit.result {
-                return Poll::Ready(result.clone());
-            }
-            if !exit
-                .wakers
-                .iter()
-                .any(|waker| waker.will_wake(context.waker()))
-            {
-                exit.wakers.push(context.waker().clone());
-            }
-            Poll::Pending
-        })
-        .await
+        shared.exit.wait().await
     }
 
     /// Leaves the callback registered for good, because HCS may still use
@@ -374,7 +334,7 @@ pub(crate) unsafe extern "system" fn event_callback(
     }
     let key = context as usize;
     // An unknown key is a callback that was already unregistered.
-    let Some(entry) = live().get(&key).cloned() else {
+    let Some(entry) = LIVE.get(key) else {
         return;
     };
     // SAFETY: HCS passes a valid event for the duration of the call.
@@ -394,14 +354,14 @@ pub(crate) unsafe extern "system" fn event_callback(
         let _ = catch_unwind(AssertUnwindSafe(|| callback(&event)));
     }
     if entry.release_on_completion && kind == EventKind::OperationCallback {
-        live().remove(&key);
+        LIVE.remove(key);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use std::pin::pin;
-    use std::task::Context;
+    use std::task::{Context, Poll, Waker};
 
     use super::*;
 

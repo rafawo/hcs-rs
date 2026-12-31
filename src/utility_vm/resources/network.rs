@@ -13,8 +13,10 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
-use super::{Key, Resources, Undo, guest_request, invalid, value};
+use super::{Key, Resources, Undo, guest_request};
 use crate::computenetwork;
+use crate::error::invalid;
+use crate::json::to_value;
 use crate::netschema::HostComputeEndpoint;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
@@ -50,7 +52,7 @@ impl Resources {
         let first = self.undo.len();
         let namespace = computenetwork::Namespace::open(id)?.document()?;
         if self.machine.guest == Guest::Windows {
-            let settings = value(&namespace);
+            let settings = to_value(&namespace);
             let resource = ModifyResourceType::NetworkNamespace;
             self.add_in_guest(resource, settings.clone(), settings)
                 .await?;
@@ -99,7 +101,7 @@ impl Resources {
         };
         // The guest learns the addresses before the adapter shows up.
         self.modify(&ModifySettingRequest {
-            guest_request: in_guest(ModifyRequestType::Add, "PreAdd", value(endpoint)),
+            guest_request: in_guest(ModifyRequestType::Add, "PreAdd", to_value(endpoint)),
             ..ModifySettingRequest::default()
         })
         .await?;

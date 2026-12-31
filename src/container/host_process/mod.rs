@@ -9,6 +9,7 @@
 //! Host-process containers.
 
 mod process;
+mod streams;
 mod user;
 
 use std::path::{Path, PathBuf};

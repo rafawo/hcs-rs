@@ -43,11 +43,13 @@ use std::sync::{Mutex, PoisonError};
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree};
 use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, OPEN_EXISTING};
 use windows_sys::core::{BOOL, PCWSTR};
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Error, Result};
 
 use crate::dll::{Dll, dll_functions};
-use crate::ffi::WideArg;
+use crate::error::invalid;
+use crate::ffi::{WideArg, check_bool};
 use crate::storage;
+use crate::sync::lock;
 
 static WIMGAPI: Dll = Dll::new("wimgapi.dll", "Windows");
 
@@ -102,7 +104,7 @@ impl WimHandle {
         let mut text = core::ptr::null_mut();
         let mut size = 0;
         // SAFETY: the handle is open and both outputs are valid.
-        succeeded(unsafe { WIMGetImageInformation(self.0, &mut text, &mut size) }?)?;
+        check_bool(unsafe { WIMGetImageInformation(self.0, &mut text, &mut size) }?)?;
         // SAFETY: the call returned a buffer of `size` bytes of UTF-16.
         let units = unsafe { core::slice::from_raw_parts(text.cast::<u16>(), size as usize / 2) };
         let information = String::from_utf16_lossy(units);
@@ -124,13 +126,6 @@ impl Drop for WimHandle {
     }
 }
 
-fn succeeded(result: BOOL) -> Result<()> {
-    if result == 0 {
-        return Err(Error::from_last_error());
-    }
-    Ok(())
-}
-
 type Progress<'a> = dyn FnMut(u32) -> ControlFlow<()> + Send + 'a;
 
 /// What the message callback uses. Messages can come from any thread.
@@ -149,7 +144,7 @@ unsafe extern "system" fn on_message(
     // SAFETY: the context is the `Mutex<Messages>` that `with_progress` keeps
     // alive until the callback is unregistered.
     let messages = unsafe { &*context.cast::<Mutex<Messages<'_>>>() };
-    let mut messages = messages.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut messages = lock(messages);
     if message == MESSAGE_PROGRESS && !messages.stopped {
         let progress = &mut messages.progress;
         match catch_unwind(AssertUnwindSafe(|| progress(wparam as u32))) {
@@ -193,7 +188,7 @@ impl WimFile {
         })?;
         let temporary = WideArg::path(&std::env::temp_dir());
         // SAFETY: the file is open and the path lives across the call.
-        succeeded(unsafe { WIMSetTemporaryPath(wim.0, temporary.as_ptr()) }?)?;
+        check_bool(unsafe { WIMSetTemporaryPath(wim.0, temporary.as_ptr()) }?)?;
         Ok(Self { wim })
     }
 
@@ -269,7 +264,7 @@ impl WimFile {
             resume_unwind(panic);
         }
         let result = result?;
-        removed.and_then(succeeded)?;
+        removed.and_then(check_bool)?;
         Ok(result)
     }
 
@@ -292,7 +287,7 @@ impl WimFile {
         let target_arg = WideArg::path(target);
         self.with_progress(&mut progress, || {
             // SAFETY: the image is open and the path lives across the call.
-            succeeded(unsafe { WIMApplyImage(image.0, target_arg.as_ptr(), 0) }?)
+            check_bool(unsafe { WIMApplyImage(image.0, target_arg.as_ptr(), 0) }?)
         })
         .map_err(|error| {
             error.set_detail(format!(
@@ -333,10 +328,7 @@ impl WimFile {
     pub fn install(&self, index: u32, target: &Path) -> Result<()> {
         let files = target.join("Files");
         if files.exists() {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                format!("{} already exists", files.display()),
-            ));
+            return Err(invalid(format!("{} already exists", files.display())));
         }
         std::fs::create_dir_all(&files)?;
         self.apply(index, &files)?;

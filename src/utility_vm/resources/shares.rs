@@ -15,7 +15,9 @@ use std::path::Path;
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
-use super::{Key, Resources, Undo, invalid, value};
+use super::{Key, Resources, Undo};
+use crate::error::invalid;
+use crate::json::to_value;
 use crate::schema;
 use crate::schema::containers::resources::{MappedDirectory, MappedPipe};
 use crate::schema::requests::guest::ModifyResourceType;
@@ -135,8 +137,7 @@ impl Resources {
             Guest::Windows if options.guest_path.is_some() => {
                 return Err(invalid(
                     "a Windows guest has its shares in one folder, and only their names \
-                     can be chosen"
-                        .to_owned(),
+                     can be chosen",
                 ));
             }
             Guest::Windows => {
@@ -205,7 +206,7 @@ impl Resources {
             share.options.single_file_mapping = true;
         }
         let removal = json!({ "Name": share.name });
-        self.add(SMB_SHARES.to_owned(), value(&share), removal)
+        self.add(SMB_SHARES.to_owned(), to_value(&share), removal)
             .await?;
         Ok(guest)
     }
@@ -236,7 +237,7 @@ impl Resources {
         }
         share.flags = Some(flags);
         let removal = json!({ "Name": name, "AccessName": name, "Port": PLAN9_PORT });
-        self.add(PLAN9_SHARES.to_owned(), value(&share), removal)
+        self.add(PLAN9_SHARES.to_owned(), to_value(&share), removal)
             .await?;
         let mount = json!({
             "MountPath": mount,

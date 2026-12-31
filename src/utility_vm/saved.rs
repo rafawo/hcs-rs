@@ -11,20 +11,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde::Serialize;
 use winerror_rs::Result;
 
 use super::{UtilityVm, UtilityVmBuilder};
 use crate::computecore::{block_on, create_empty_runtime_state_file, grant_vm_access};
+use crate::json::to_json;
 use crate::schema::options::{PauseNotification, PauseOptions, PauseReason, SaveOptions, SaveType};
 use crate::schema::virtual_machines::RestoreState;
 
-fn json(document: &impl Serialize) -> String {
-    serde_json::to_string(document).expect("options serialize")
-}
-
 fn pause_options(reason: PauseReason) -> String {
-    json(&PauseOptions {
+    to_json(&PauseOptions {
         hosted_notification: PauseNotification { reason },
         ..PauseOptions::default()
     })
@@ -151,6 +147,6 @@ impl UtilityVm {
     async fn save_with(&self, reason: PauseReason, options: SaveOptions) -> Result<()> {
         let system = self.system();
         system.pause_async(Some(&pause_options(reason))).await?;
-        system.save_async(Some(&json(&options))).await
+        system.save_async(Some(&to_json(&options))).await
     }
 }

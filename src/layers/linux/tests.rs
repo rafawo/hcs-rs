@@ -423,6 +423,19 @@ fn damaged_disks_are_errors() {
             let _ = read(&disk);
         }
     }
+    // The superblock has what everything else is found with.
+    for at in 1024..1024 + 264 {
+        for flip in [0x01, 0x48, 0xFF] {
+            let mut disk = disk.clone();
+            disk[at] ^= flip;
+            let _ = read(&disk);
+            if let Ok(mut reader) = ext4::Reader::open(Cursor::new(&disk)) {
+                for number in 0..40 {
+                    let _ = reader.inode(number);
+                }
+            }
+        }
+    }
 }
 
 #[test]

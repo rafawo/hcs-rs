@@ -14,35 +14,25 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::task::{Context, Poll, Waker};
+use std::sync::Arc;
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{
-    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
-};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
-use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
-};
-use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
-};
+use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
-use windows_sys::Win32::System::Pipes::{
-    CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
-};
 use windows_sys::Win32::System::Threading::*;
-use winerror_rs::{Error, HResult, Result, codes};
-use winutils_rs::guid::Guid;
+use winerror_rs::{Error, Result};
 use winutils_rs::wide::to_wide;
 
-use super::super::command::{Collect, ExitStatus, Output, Stdio, push_arg};
+use super::super::child::{Collect, ExitStatus, Output};
+use super::super::command::{Stdio, push_arg};
 use super::HostProcessContainer;
+use super::streams::{PseudoConsole, Streams};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
-use crate::ffi::{WideArg, check};
+use crate::error::{invalid, unexpected};
+use crate::ffi::check_bool;
+use crate::sync::Promise;
 
 /// The variable that holds the image's folder, as Kubernetes names it.
 const ROOT_VARIABLE: &str = "CONTAINER_SANDBOX_MOUNT_POINT";
@@ -219,8 +209,7 @@ impl<'a> HostCommand<'a> {
     /// Starts the process, without waiting for it to exit.
     pub fn spawn(self) -> Result<HostChild> {
         if self.line.contains('\0') || self.directory.contains(['\0', '"']) {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
+            return Err(invalid(
                 "the command or its folder has a character that can't be used",
             ));
         }
@@ -236,58 +225,25 @@ impl<'a> HostCommand<'a> {
         let job = [self.container.job.raw()];
         attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job)?;
 
-        let (mut stdin, mut stdout, mut stderr) = (None, None, None);
-        let mut console = None;
-        // The process's ends of the pipes, open until it has started.
-        let mut ends: Vec<OwnedHandle> = Vec::new();
-        let mut handles: [HANDLE; 3] = [ptr::null_mut(); 3];
-        if let Some((width, height)) = self.console {
-            let (ours, input) = pipe(Direction::ToProcess, false)?;
-            stdin = Some(PipeWriter::from(ours));
-            let (ours, output) = pipe(Direction::FromProcess, false)?;
-            stdout = Some(PipeReader::from(ours));
-            console = Some(PseudoConsole::new(width, height, &input, &output)?);
-        } else {
-            for (index, stdio) in [
+        let streams = Streams::new(
+            [
                 self.stdin,
                 self.stdout.unwrap_or_default(),
                 self.stderr.unwrap_or_default(),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let end = match (stdio, index) {
-                    (Stdio::Null, _) => null_device()?,
-                    (Stdio::Piped, 0) => {
-                        let (ours, end) = pipe(Direction::ToProcess, true)?;
-                        stdin = Some(PipeWriter::from(ours));
-                        end
-                    }
-                    (Stdio::Piped, _) => {
-                        let (ours, end) = pipe(Direction::FromProcess, true)?;
-                        let reader = Some(PipeReader::from(ours));
-                        if index == 1 {
-                            stdout = reader;
-                        } else {
-                            stderr = reader;
-                        }
-                        end
-                    }
-                };
-                handles[index] = end.as_raw_handle();
-                ends.push(end);
-            }
-            attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-        }
-        if let Some(console) = &console {
-            attributes.set_console(console)?;
+            ],
+            self.console,
+        )?;
+        let handles = streams.handles();
+        match &streams.console {
+            // The handles are null then, so that the process doesn't use this
+            // program's.
+            Some(console) => attributes.set_console(console)?,
+            None => attributes.set(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?,
         }
 
         let mut startup = STARTUPINFOEXW::default();
         startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
         startup.lpAttributeList = attributes.as_mut_ptr();
-        // With a console the handles are null, so that the process doesn't
-        // use this program's.
         startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
         [
             startup.StartupInfo.hStdInput,
@@ -295,10 +251,10 @@ impl<'a> HostCommand<'a> {
             startup.StartupInfo.hStdError,
         ] = handles;
         let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
-        if console.is_none() {
+        if streams.console.is_none() {
             flags |= CREATE_NO_WINDOW;
         }
-        let inherit = i32::from(console.is_none());
+        let inherit = i32::from(streams.console.is_none());
         let mut created = PROCESS_INFORMATION::default();
         // SAFETY: the command line is writable and NUL-terminated; the
         // environment ends with an empty string; the attributes, and the
@@ -336,7 +292,6 @@ impl<'a> HostCommand<'a> {
             let error = Error::from_last_error();
             return Err(error.set_detail(format!("could not start {}", self.line)));
         }
-        drop(ends);
         // SAFETY: the call returned both handles, which nothing else owns.
         let process = unsafe {
             drop(OwnedHandle::from_raw_handle(created.hThread));
@@ -344,11 +299,11 @@ impl<'a> HostCommand<'a> {
         };
         Ok(HostChild {
             id: created.dwProcessId,
-            stdin,
-            stdout,
-            stderr,
+            stdin: streams.stdin,
+            stdout: streams.stdout,
+            stderr: streams.stderr,
             process,
-            console,
+            console: streams.console,
         })
     }
 }
@@ -357,9 +312,7 @@ impl<'a> HostCommand<'a> {
 fn user_environment(token: HANDLE) -> Result<Vec<(String, String)>> {
     let mut block = ptr::null_mut();
     // SAFETY: the token is open, and the output is valid.
-    if unsafe { CreateEnvironmentBlock(&mut block, token, 0) } == 0 {
-        return Err(Error::from_last_error());
-    }
+    check_bool(unsafe { CreateEnvironmentBlock(&mut block, token, 0) })?;
     let mut variables = Vec::new();
     let mut start = block.cast::<u16>().cast_const();
     loop {
@@ -385,73 +338,6 @@ fn user_environment(token: HANDLE) -> Result<Vec<(String, String)>> {
     Ok(variables)
 }
 
-fn file(path: &str, access: u32, inheritable: bool) -> Result<OwnedHandle> {
-    let path_arg = WideArg::new(path);
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: ptr::null_mut(),
-        bInheritHandle: i32::from(inheritable),
-    };
-    // SAFETY: the path and the attributes live across the call.
-    let handle = unsafe {
-        CreateFileW(
-            path_arg.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            &attributes,
-            OPEN_EXISTING,
-            0,
-            ptr::null_mut(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::from_last_error().set_detail(format!("could not open {path}")));
-    }
-    // SAFETY: the handle is new, and nothing else owns it.
-    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
-}
-
-fn null_device() -> Result<OwnedHandle> {
-    file("NUL", GENERIC_READ | GENERIC_WRITE, true)
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
-    ToProcess,
-    FromProcess,
-}
-
-/// A pipe: our end, for overlapped I/O, and the process's.
-fn pipe(direction: Direction, inheritable: bool) -> Result<(OwnedHandle, OwnedHandle)> {
-    let path = format!(r"\\.\pipe\hcs-rs-{}", Guid::new()?);
-    let path_arg = WideArg::new(&path);
-    let (ours, access) = match direction {
-        Direction::ToProcess => (PIPE_ACCESS_OUTBOUND, GENERIC_READ),
-        Direction::FromProcess => (PIPE_ACCESS_INBOUND, GENERIC_WRITE),
-    };
-    // SAFETY: the path lives across the call.
-    let handle = unsafe {
-        CreateNamedPipeW(
-            path_arg.as_ptr(),
-            ours | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
-            1 << 16,
-            1 << 16,
-            0,
-            ptr::null(),
-        )
-    };
-    if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::from_last_error());
-    }
-    // SAFETY: the handle is new, and nothing else owns it.
-    let ours = unsafe { OwnedHandle::from_raw_handle(handle) };
-    // Only one client can connect, and nobody else knows the name.
-    let theirs = file(&path, access, inheritable)?;
-    Ok((ours, theirs))
-}
-
 /// Attributes for a new process.
 struct AttributeList {
     /// `usize` for the alignment.
@@ -465,12 +351,9 @@ impl AttributeList {
         unsafe { InitializeProcThreadAttributeList(ptr::null_mut(), count, 0, &mut size) };
         let mut buffer = vec![0usize; size.div_ceil(size_of::<usize>())];
         // SAFETY: the buffer has the size the call asked for.
-        let done = unsafe {
+        check_bool(unsafe {
             InitializeProcThreadAttributeList(buffer.as_mut_ptr().cast(), count, 0, &mut size)
-        };
-        if done == 0 {
-            return Err(Error::from_last_error());
-        }
+        })?;
         Ok(Self { buffer })
     }
 
@@ -485,7 +368,7 @@ impl AttributeList {
 
     fn set_console(&mut self, console: &PseudoConsole) -> Result<()> {
         // This attribute's value is the handle, not a pointer to it.
-        let value = console.0 as *const c_void;
+        let value = console.raw() as *const c_void;
         self.update(
             PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE,
             value,
@@ -496,7 +379,7 @@ impl AttributeList {
     fn update(&mut self, attribute: u32, value: *const c_void, size: usize) -> Result<()> {
         // SAFETY: the list was initialized with room for each attribute, and
         // keeps only the pointer.
-        let done = unsafe {
+        check_bool(unsafe {
             UpdateProcThreadAttribute(
                 self.as_mut_ptr(),
                 0,
@@ -506,10 +389,7 @@ impl AttributeList {
                 ptr::null_mut(),
                 ptr::null(),
             )
-        };
-        if done == 0 {
-            return Err(Error::from_last_error());
-        }
+        })?;
         Ok(())
     }
 }
@@ -518,45 +398,6 @@ impl Drop for AttributeList {
     fn drop(&mut self) {
         // SAFETY: the list was initialized, and isn't used after this.
         unsafe { DeleteProcThreadAttributeList(self.as_mut_ptr()) };
-    }
-}
-
-struct PseudoConsole(HPCON);
-
-fn size(width: u16, height: u16) -> COORD {
-    let clamp = |size: u16| size.min(i16::MAX as u16) as i16;
-    COORD {
-        X: clamp(width),
-        Y: clamp(height),
-    }
-}
-
-impl PseudoConsole {
-    fn new(width: u16, height: u16, input: &OwnedHandle, output: &OwnedHandle) -> Result<Self> {
-        let mut console = 0;
-        // SAFETY: both handles are open, and the console duplicates them.
-        check(unsafe {
-            CreatePseudoConsole(
-                size(width, height),
-                input.as_raw_handle(),
-                output.as_raw_handle(),
-                0,
-                &mut console,
-            )
-        })?;
-        Ok(Self(console))
-    }
-}
-
-impl Drop for PseudoConsole {
-    fn drop(&mut self) {
-        let console = self.0;
-        // Closing waits until all of the output is read, on versions before
-        // Windows 11 24H2, and the reader may be on this thread.
-        std::thread::spawn(move || {
-            // SAFETY: the console is open, and nothing uses it after this.
-            unsafe { ClosePseudoConsole(console) };
-        });
     }
 }
 
@@ -591,13 +432,9 @@ impl HostChild {
     /// Changes the size of the console, in characters.
     pub fn resize_console(&self, width: u16, height: u16) -> Result<()> {
         let Some(console) = &self.console else {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                "the process has no console",
-            ));
+            return Err(invalid("the process has no console"));
         };
-        // SAFETY: the console is open.
-        check(unsafe { ResizePseudoConsole(console.0, size(width, height)) })
+        console.resize(width, height)
     }
 
     /// Stops `cmd.exe` at once, but not what it started: for that, use
@@ -628,9 +465,7 @@ impl HostChild {
         }
         let mut code = 0;
         // SAFETY: the handle is open, and the output is valid.
-        if unsafe { GetExitCodeProcess(process, &mut code) } == 0 {
-            return Err(Error::from_last_error());
-        }
+        check_bool(unsafe { GetExitCodeProcess(process, &mut code) })?;
         Ok(Some(ExitStatus::new(code)))
     }
 
@@ -663,9 +498,9 @@ impl HostChild {
         if let Some(status) = self.exit_status()? {
             return Ok(status);
         }
-        Exit::new(&self.process)?.await;
+        Exit::new(&self.process)?.exited.wait().await;
         self.exit_status()?
-            .ok_or_else(|| Error::with_detail(codes::E_UNEXPECTED, "the process is still running"))
+            .ok_or_else(|| unexpected("the process is still running"))
     }
 
     /// Reads the piped output to its end, then waits for the process to
@@ -677,8 +512,7 @@ impl HostChild {
     /// Collects the output as [`wait_with_output`](Self::wait_with_output)
     /// does.
     pub async fn wait_with_output_async(mut self) -> Result<Output> {
-        let mut stdout = Collect::new(self.stdout.take());
-        let mut stderr = Collect::new(self.stderr.take());
+        let mut streams = Collect::new(self.stdout.take(), self.stderr.take());
         let mut exit = std::pin::pin!(self.wait_async());
         let mut status = None;
         // All at once: the output of a console ends only after the exit, and
@@ -689,99 +523,58 @@ impl HostChild {
                     status = Some(exited?);
                 }
             }
-            let read_error = |error: std::io::Error| {
-                let code = error
-                    .raw_os_error()
-                    .map_or(codes::E_FAIL, |code| HResult::from_win32(code as u32));
-                Error::with_detail(code, format!("could not read the output: {error}"))
-            };
-            let stdout = stdout.poll(context).map_err(read_error)?;
-            let stderr = stderr.poll(context).map_err(read_error)?;
+            let read = streams.poll(context)?;
             match status {
-                Some(status) if stdout.is_ready() && stderr.is_ready() => Poll::Ready(Ok(status)),
+                Some(status) if read.is_ready() => Poll::Ready(Ok(status)),
                 _ => Poll::Pending,
             }
         })
         .await
-        .map(|status| Output {
-            status,
-            stdout: stdout.data,
-            stderr: stderr.data,
-        })
+        .map(|status| streams.output(status))
     }
-}
-
-#[derive(Default)]
-struct ExitState {
-    exited: bool,
-    waker: Option<Waker>,
 }
 
 /// Is ready once a process has exited.
 struct Exit {
     /// The callback uses it until the wait is unregistered.
-    state: Arc<Mutex<ExitState>>,
+    exited: Arc<Promise<()>>,
     wait: HANDLE,
 }
 
-// SAFETY: the wait handle can be unregistered from any thread, and the state is
-// behind a mutex.
+// SAFETY: the wait handle can be unregistered from any thread, and the
+// promise is thread-safe.
 unsafe impl Send for Exit {}
 
 unsafe extern "system" fn on_exit(context: *mut c_void, _timed_out: u8) {
-    // SAFETY: the context is the state of an `Exit`, which waits for this
-    // callback before it drops the state.
-    let state = unsafe { &*context.cast::<Mutex<ExitState>>() };
-    let waker = {
-        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-        state.exited = true;
-        state.waker.take()
-    };
-    if let Some(waker) = waker {
-        waker.wake();
-    }
+    // SAFETY: the context is the promise of an `Exit`, which waits for this
+    // callback before it drops the promise.
+    unsafe { &*context.cast::<Promise<()>>() }.set(());
 }
 
 impl Exit {
     fn new(process: &OwnedHandle) -> Result<Self> {
-        let state = Arc::<Mutex<ExitState>>::default();
+        let exited = Arc::new(Promise::new());
         let mut wait = ptr::null_mut();
-        // SAFETY: the process handle is open, and the state lives until the
+        // SAFETY: the process handle is open, and the promise lives until the
         // wait is unregistered.
-        let done = unsafe {
+        check_bool(unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
                 process.as_raw_handle(),
                 Some(on_exit),
-                Arc::as_ptr(&state).cast(),
+                Arc::as_ptr(&exited).cast(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
-        };
-        if done == 0 {
-            return Err(Error::from_last_error());
-        }
-        Ok(Self { state, wait })
-    }
-}
-
-impl Future for Exit {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
-        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        if state.exited {
-            return Poll::Ready(());
-        }
-        state.waker = Some(context.waker().clone());
-        Poll::Pending
+        })?;
+        Ok(Self { exited, wait })
     }
 }
 
 impl Drop for Exit {
     fn drop(&mut self) {
         // SAFETY: the wait is registered, and this waits until its callback
-        // is done, so the state can go.
+        // is done, so the promise can go.
         unsafe { UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE) };
     }
 }

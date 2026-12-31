@@ -60,12 +60,13 @@ mod saved;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
-use crate::computecore::{ComputeSystem, block_on, block_on_until, grant_vm_access};
-use crate::container::{Command, limits, stopping};
+use crate::computecore::{ComputeSystem, block_on, grant_vm_access};
+use crate::container::{Command, system};
+use crate::json::to_json;
 use crate::schema;
 use crate::schema::hvsocket::HvSocketSystemConfig;
 use crate::schema::processors::{self, ProcessorLimits};
@@ -255,7 +256,7 @@ impl UtilityVmBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let document = serde_json::to_string(&system).expect("ComputeSystem serializes");
+        let document = to_json(&system);
         let system = ComputeSystem::create_async(&self.id, &document).await?;
         Ok(UtilityVm {
             machine: Arc::new(Machine {
@@ -335,25 +336,12 @@ fn default_sockets() -> HvSocket {
     }
 }
 
-impl Machine {
-    async fn stopped(&self) -> Result<SystemExitStatus> {
-        let document = self.system.wait_for_exit_async().await?;
-        Ok(serde_json::from_str(&document).unwrap_or_default())
-    }
-
-    fn wait(&self, timeout: Option<Duration>) -> Result<SystemExitStatus> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        block_on_until(self.stopped(), deadline)
-            .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
-    }
-}
-
 impl Drop for Machine {
     /// Closing the handle would stop the VM too, but in the background, with
     /// its files still in use.
     fn drop(&mut self) {
-        if stopping(self.system.terminate(None)).is_ok() {
-            let _ = self.wait(Some(CLOSE_TIMEOUT));
+        if system::stopping(self.system.terminate(None)).is_ok() {
+            let _ = system::wait(&self.system, Some(CLOSE_TIMEOUT));
         }
     }
 }
@@ -527,13 +515,13 @@ impl UtilityVm {
 
     /// What the VM used, as [`statistics`](Self::statistics) returns.
     pub async fn statistics_async(&self) -> Result<Statistics> {
-        limits::statistics(self.system()).await
+        system::statistics(self.system()).await
     }
 
     /// Changes the memory of the running VM, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Memory/SizeInMB";
-        block_on(limits::update(self.system(), path, &size))
+        block_on(system::update(self.system(), path, &size))
     }
 
     /// Changes the processor limits of the running VM. Needs Windows build
@@ -544,7 +532,7 @@ impl UtilityVm {
     /// [hcsshim](https://github.com/microsoft/hcsshim) makes.
     pub fn set_processor_limits(&self, limits: &ProcessorLimits) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Processor/Limits";
-        block_on(limits::update(self.system(), path, limits))
+        block_on(system::update(self.system(), path, limits))
     }
 
     /// Moves the running VM to the processors of `group`, or to no group.
@@ -558,30 +546,30 @@ impl UtilityVm {
         let ids = [Some(Guid::default()), group.map(CpuGroup::id)];
         for id in ids.into_iter().flatten() {
             let group = processors::CpuGroup { id: Some(id) };
-            block_on(limits::update(self.system(), path, &group))?;
+            block_on(system::update(self.system(), path, &group))?;
         }
         Ok(())
     }
 
     /// Stops the VM at once, with everything in it.
     pub fn terminate(&self) -> Result<()> {
-        stopping(self.system().terminate(None))
+        system::stopping(self.system().terminate(None))
     }
 
     /// Stops the VM at once, with everything in it.
     pub async fn terminate_async(&self) -> Result<()> {
-        stopping(self.system().terminate_async(None).await)
+        system::stopping(self.system().terminate_async(None).await)
     }
 
     /// Waits for the VM to stop, forever if `timeout` is `None`. It fails
     /// with `HCS_E_OPERATION_TIMEOUT` if the timeout passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> Result<SystemExitStatus> {
-        self.machine.wait(timeout)
+        system::wait(self.system(), timeout)
     }
 
     /// Resolves when the VM stops.
     pub async fn wait_async(&self) -> Result<SystemExitStatus> {
-        self.machine.stopped().await
+        system::stopped(self.system()).await
     }
 
     /// Stops the VM, with everything in it, and waits until it stopped, so

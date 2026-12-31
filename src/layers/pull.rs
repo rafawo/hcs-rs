@@ -15,6 +15,7 @@ use dkreg::{Client, ImageRef, ImageStore, Layer, Platform, Pull};
 use winerror_rs::{Error, Result, codes};
 
 use super::linux;
+use crate::error::invalid;
 
 /// Where the simple functions keep an image's layers until they are unpacked.
 const DOWNLOADS: &str = "downloads";
@@ -29,7 +30,7 @@ fn failed(error: dkreg::Error) -> Error {
 fn parse(image: &str) -> Result<ImageRef> {
     image
         .parse()
-        .map_err(|error: dkreg::Error| Error::with_detail(codes::E_INVALIDARG, error.to_string()))
+        .map_err(|error: dkreg::Error| invalid(error.to_string()))
 }
 
 #[cfg(windows)]
@@ -82,7 +83,7 @@ impl super::LayerStore {
             }
             top = Some(unpacked);
         }
-        top.ok_or_else(|| Error::with_detail(codes::E_INVALIDARG, "the image has no layers"))
+        top.ok_or_else(|| invalid("the image has no layers"))
     }
 }
 

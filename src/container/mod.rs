@@ -51,19 +51,22 @@
 //! Calls that wait have a blocking and an `*_async` form. The async ones
 //! work with any runtime.
 
+mod child;
 mod command;
 mod host_process;
 mod job;
-pub(crate) mod limits;
 mod linux;
+pub(crate) mod system;
 
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
-use crate::computecore::{ComputeSystem, block_on, block_on_until};
+use crate::computecore::{ComputeSystem, block_on};
+use crate::error::invalid;
+use crate::json::{to_json, to_value};
 use crate::schema;
 use crate::schema::common::resources::StorageQoS;
 use crate::schema::containers::resources::{
@@ -75,7 +78,8 @@ use crate::schema::utils::Guid;
 use crate::storage::{MountedSandbox, Sandbox};
 use crate::utility_vm::{Guest, Resources, UtilityVm};
 
-pub use command::{Child, Command, ExitStatus, Output, Stdio};
+pub use child::{Child, ExitStatus, Output};
+pub use command::{Command, Stdio};
 pub use host_process::{HostChild, HostCommand, HostProcessContainer, HostProcessContainerBuilder};
 pub use linux::{LinuxContainer, LinuxContainerBuilder};
 
@@ -203,7 +207,7 @@ impl ContainerBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        serde_json::to_string(&system).expect("ComputeSystem serializes")
+        to_json(&system)
     }
 
     /// Creates the container on `sandbox`, which it unmounts when it is
@@ -255,10 +259,7 @@ impl ContainerBuilder {
         layers: &LayerData,
     ) -> Result<Container> {
         if vm.machine.guest != Guest::Windows {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                "a Windows container needs a Windows VM",
-            ));
+            return Err(invalid("a Windows container needs a Windows VM"));
         }
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
@@ -277,11 +278,11 @@ impl ContainerBuilder {
         let system = schema::ComputeSystem {
             owner: self.owner,
             hosting_system_id: resources.machine().id.clone(),
-            hosted_system: serde_json::to_value(&hosted).expect("HostedSystem serializes"),
+            hosted_system: to_value(&hosted),
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let document = serde_json::to_string(&system).expect("ComputeSystem serializes");
+        let document = to_json(&system);
         let system = ComputeSystem::create_async(&self.id, &document).await?;
         Ok(Container {
             id: self.id,
@@ -355,19 +356,19 @@ impl Container {
 
     /// What the container used, as [`statistics`](Self::statistics) returns.
     pub async fn statistics_async(&self) -> Result<Statistics> {
-        limits::statistics(self.system()).await
+        system::statistics(self.system()).await
     }
 
     /// Changes the most memory the running container can use, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
-        let update = limits::update(self.system(), "Container/Memory/SizeInMB", &size);
+        let update = system::update(self.system(), "Container/Memory/SizeInMB", &size);
         block_on(update)
     }
 
     /// Changes the processor limits of the running container. Set one of
     /// the fields: HCS takes only one.
     pub fn set_processor_limits(&self, limits: &Processor) -> Result<()> {
-        block_on(limits::update(self.system(), "Container/Processor", limits))
+        block_on(system::update(self.system(), "Container/Processor", limits))
     }
 
     /// Keeps the container's processes on some of the host's processors: a
@@ -378,8 +379,7 @@ impl Container {
     /// which only a program that runs as the system account can.
     pub fn set_processor_affinity(&self, processors: &[(u16, u64)]) -> Result<()> {
         if !matches!(self.root, Some(Root::Host(_))) {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
+            return Err(invalid(
                 "only a process-isolated container has processor affinity",
             ));
         }
@@ -389,37 +389,33 @@ impl Container {
     /// Asks the container to shut down, so that its processes and services
     /// can finish. Use [`wait`](Self::wait) to know when it stopped.
     pub fn shutdown(&self) -> Result<()> {
-        stopping(self.system().shutdown(None))
+        system::stopping(self.system().shutdown(None))
     }
 
     /// Asks the container to shut down as [`shutdown`](Self::shutdown) does.
     pub async fn shutdown_async(&self) -> Result<()> {
-        stopping(self.system().shutdown_async(None).await)
+        system::stopping(self.system().shutdown_async(None).await)
     }
 
     /// Stops the container at once.
     pub fn terminate(&self) -> Result<()> {
-        stopping(self.system().terminate(None))
+        system::stopping(self.system().terminate(None))
     }
 
     /// Stops the container at once.
     pub async fn terminate_async(&self) -> Result<()> {
-        stopping(self.system().terminate_async(None).await)
+        system::stopping(self.system().terminate_async(None).await)
     }
 
     /// Waits for the container to stop, forever if `timeout` is `None`. It
     /// fails with `HCS_E_OPERATION_TIMEOUT` if the timeout passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> Result<SystemExitStatus> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        block_on_until(self.wait_async(), deadline)
-            .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
+        system::wait(self.system(), timeout)
     }
 
     /// Resolves when the container stops.
     pub async fn wait_async(&self) -> Result<SystemExitStatus> {
-        let document = self.system().wait_for_exit_async().await?;
-        // A `Properties` document, on Windows Server 2019, has no status.
-        Ok(serde_json::from_str(&document).unwrap_or_default())
+        system::stopped(self.system()).await
     }
 
     /// Stops the container if it runs, unmounts its sandbox, and reports
@@ -449,13 +445,5 @@ impl Container {
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = self.close_inner();
-    }
-}
-
-/// Stopping a container that has already stopped is fine.
-pub(crate) fn stopping(result: Result<()>) -> Result<()> {
-    match result {
-        Err(error) if error.code() == codes::HCS_E_SYSTEM_ALREADY_STOPPED => Ok(()),
-        result => result,
     }
 }

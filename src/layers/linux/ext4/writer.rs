@@ -89,6 +89,79 @@ fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+/// How the file system is divided into block groups.
+struct Layout {
+    groups: u64,
+    inodes_per_group: u64,
+    /// Blocks of each group's inode table.
+    table_blocks: u64,
+    /// Blocks of the group descriptors.
+    descriptor_blocks: u64,
+    /// Blocks of the whole file system.
+    total: u64,
+}
+
+impl Layout {
+    /// For `inodes` files, whose contents end before the block `next`.
+    fn new(inodes: u64, next: u64) -> io::Result<Self> {
+        // How many groups it takes depends on the size, which depends on it.
+        let mut groups = 1;
+        loop {
+            let inodes_per_group = inodes.div_ceil(groups).next_multiple_of(INODES_PER_BLOCK);
+            let table_blocks = inodes_per_group / INODES_PER_BLOCK;
+            let total = next + groups * (2 + table_blocks);
+            // The last group must exist.
+            let total = total.max((groups - 1) * BLOCKS_PER_GROUP + 1);
+            if inodes_per_group <= MAX_INODES_PER_GROUP && total <= groups * BLOCKS_PER_GROUP {
+                let descriptor_blocks = (groups * DESCRIPTOR_SIZE as u64).div_ceil(BLOCK);
+                if descriptor_blocks > DESCRIPTOR_BLOCKS {
+                    return Err(invalid("the layer is larger than 512 GiB"));
+                }
+                return Ok(Self {
+                    groups,
+                    inodes_per_group,
+                    table_blocks,
+                    descriptor_blocks,
+                    total,
+                });
+            }
+            groups += 1;
+        }
+    }
+
+    fn superblock(&self, inodes: u64, free_blocks: u64) -> [u8; 1024] {
+        let all_inodes = self.groups * self.inodes_per_group;
+        let mut superblock = [0; 1024];
+        let sb = &mut superblock;
+        put32(sb, 0, all_inodes as u32);
+        put32(sb, 4, self.total as u32);
+        put32(sb, 12, free_blocks as u32);
+        put32(sb, 16, all_inodes as u32 - inodes as u32);
+        put32(sb, 24, 2); // 4 KiB blocks
+        put32(sb, 28, 2);
+        put32(sb, 32, BLOCKS_PER_GROUP as u32);
+        put32(sb, 36, BLOCKS_PER_GROUP as u32);
+        put32(sb, 40, self.inodes_per_group as u32);
+        put16(sb, 54, u16::MAX); // no check after some number of mounts
+        put16(sb, 56, MAGIC);
+        put16(sb, 58, 1); // clean
+        put16(sb, 60, 1); // continue on errors
+        put32(sb, 76, 1); // has inode sizes and features
+        put32(sb, 84, LOST_FOUND_INODE);
+        put16(sb, 88, INODE_SIZE as u16);
+        put32(sb, 92, 0x8 | 0x200); // xattrs, no superblock backups
+        put32(
+            sb,
+            96,
+            INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_FLEX_BG,
+        );
+        put32(sb, 100, 0x2 | 0x20 | 0x40); // large files, many links, extra inode size
+        put16(sb, 348, 32);
+        put16(sb, 350, 32);
+        superblock
+    }
+}
+
 impl<W: Write + Seek> Writer<W> {
     pub(crate) const ROOT: NodeId = 0;
 
@@ -232,27 +305,17 @@ impl<W: Write + Seek> Writer<W> {
         // Inodes 1 to 10 are reserved, and the root is one of them.
         let inodes = live.len() as u64 + 9;
 
-        // How many groups it takes depends on the size, which depends on it.
-        let mut groups = 1;
-        let (inodes_per_group, table_blocks, total) = loop {
-            let per_group = inodes.div_ceil(groups).next_multiple_of(INODES_PER_BLOCK);
-            let table = per_group / INODES_PER_BLOCK;
-            let total = self.next + groups * (2 + table);
-            // The last group must exist.
-            let total = total.max((groups - 1) * BLOCKS_PER_GROUP + 1);
-            if per_group <= MAX_INODES_PER_GROUP && total <= groups * BLOCKS_PER_GROUP {
-                break (per_group, table, total);
-            }
-            groups += 1;
-        };
-        let descriptor_blocks = (groups * DESCRIPTOR_SIZE as u64).div_ceil(BLOCK);
-        if descriptor_blocks > DESCRIPTOR_BLOCKS {
-            return Err(invalid("the layer is larger than 512 GiB"));
-        }
-
+        let layout = Layout::new(inodes, self.next)?;
         let metadata_start = self.next;
-        let used = self.used_blocks(&live, descriptor_blocks, groups * (2 + table_blocks));
-        let mut descriptors = vec![0; (descriptor_blocks * BLOCK) as usize];
+        let Layout {
+            groups,
+            inodes_per_group,
+            table_blocks,
+            total,
+            ..
+        } = layout;
+        let used = self.used_blocks(&live, layout.descriptor_blocks, groups * (2 + table_blocks));
+        let mut descriptors = vec![0; (layout.descriptor_blocks * BLOCK) as usize];
         let mut free_blocks_total = 0;
         let mut directories = vec![0u16; groups as usize];
         for &node in &live {
@@ -315,34 +378,7 @@ impl<W: Write + Seek> Writer<W> {
             self.disk.write_all(&[0; BLOCK as usize])?;
         }
 
-        let all_inodes = groups * inodes_per_group;
-        let mut superblock = [0; 1024];
-        let sb = &mut superblock;
-        put32(sb, 0, all_inodes as u32);
-        put32(sb, 4, total as u32);
-        put32(sb, 12, free_blocks_total as u32);
-        put32(sb, 16, all_inodes as u32 - live.len() as u32 - 9);
-        put32(sb, 24, 2); // 4 KiB blocks
-        put32(sb, 28, 2);
-        put32(sb, 32, BLOCKS_PER_GROUP as u32);
-        put32(sb, 36, BLOCKS_PER_GROUP as u32);
-        put32(sb, 40, inodes_per_group as u32);
-        put16(sb, 54, u16::MAX); // no check after some number of mounts
-        put16(sb, 56, MAGIC);
-        put16(sb, 58, 1); // clean
-        put16(sb, 60, 1); // continue on errors
-        put32(sb, 76, 1); // has inode sizes and features
-        put32(sb, 84, LOST_FOUND_INODE);
-        put16(sb, 88, INODE_SIZE as u16);
-        put32(sb, 92, 0x8 | 0x200); // xattrs, no superblock backups
-        put32(
-            sb,
-            96,
-            INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_FLEX_BG,
-        );
-        put32(sb, 100, 0x2 | 0x20 | 0x40); // large files, many links, extra inode size
-        put16(sb, 348, 32);
-        put16(sb, 350, 32);
+        let superblock = layout.superblock(inodes, free_blocks_total);
         self.disk.seek(SeekFrom::Start(0))?;
         self.disk.write_all(&[0; 1024])?;
         self.disk.write_all(&superblock)?;
