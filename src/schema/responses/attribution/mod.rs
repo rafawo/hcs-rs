@@ -8,91 +8,71 @@
 
 //! Why a compute system stopped or a call failed.
 
+use crate::Guid;
+use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// One cause of an exit or failure. Exactly one field is set.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct AttributionRecord {
     /// The VM's worker process ended.
-    #[serde(
-        default,
-        rename = "WorkerExit",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "WorkerExit", skip_serializing_if = "is_default")]
     pub worker_exit: Option<WorkerExit>,
 
     /// The guest crashed.
-    #[serde(
-        default,
-        rename = "GuestCrash",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "GuestCrash", skip_serializing_if = "is_default")]
     pub guest_crash: Option<GuestCrash>,
 
     /// The guest had a triple fault.
-    #[serde(
-        default,
-        rename = "TripleFault",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "TripleFault", skip_serializing_if = "is_default")]
     pub triple_fault: Option<TripleFault>,
 
     /// The host sent the VM a non-maskable interrupt.
     #[serde(
-        default,
         rename = "InjectNonMaskableInterrupt",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
     pub inject_non_maskable_interrupt: Option<InjectNonMaskableInterrupt>,
 
     /// An operation failed.
-    #[serde(
-        default,
-        rename = "OperationFailure",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "OperationFailure", skip_serializing_if = "is_default")]
     pub operation_failure: Option<OperationFailure>,
 
     /// The system stopped.
-    #[serde(
-        default,
-        rename = "SystemExit",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "SystemExit", skip_serializing_if = "is_default")]
     pub system_exit: Option<SystemExit>,
 
     /// A virtual device failed.
-    #[serde(
-        default,
-        rename = "VirtualDeviceFailure",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "VirtualDeviceFailure", skip_serializing_if = "is_default")]
     pub virtual_device_failure: Option<VirtualDeviceFailure>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct WorkerExit {
     /// Exit code of the virtual machine worker process.
-    #[serde(default, rename = "ExitCode", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ExitCode", skip_serializing_if = "is_default")]
     pub exit_code: Option<u32>,
 
     /// How it ended.
-    #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<WorkerExitType>,
+    #[serde(rename = "Type", skip_serializing_if = "is_default")]
+    pub exit_type: Option<WorkerExitType>,
 
     /// What made it end.
-    #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Detail", skip_serializing_if = "is_default")]
     pub detail: Option<WorkerExitDetail>,
 
     /// Who made it end.
-    #[serde(default, rename = "Initiator", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Initiator", skip_serializing_if = "is_default")]
     pub initiator: Option<ExitInitiator>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkerExitType {
     /// Not known.
     #[default]
@@ -119,6 +99,7 @@ pub enum WorkerExitType {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
+#[non_exhaustive]
 pub enum WorkerExitDetail {
     #[default]
     Invalid,
@@ -173,6 +154,7 @@ pub enum WorkerExitDetail {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ExitInitiator {
     /// Not known.
     #[default]
@@ -193,41 +175,42 @@ pub enum ExitInitiator {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct GuestCrash {
     /// Crash parameters as reported by the guest.
-    #[serde(
-        default,
-        rename = "CrashParameters",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "CrashParameters", skip_serializing_if = "is_default")]
     pub crash_parameters: Vec<u64>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct TripleFault {
     /// The hypervisor's code for the fault.
-    #[serde(default, rename = "ErrorType", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ErrorType", skip_serializing_if = "is_default")]
     pub error_type: Option<u64>,
 }
 
-/// A non-maskable interrupt (NMI) was inject by the host management client or
-/// other tool.
+/// A non-maskable interrupt (NMI) was injected by the host management client or
+/// another tool.
 /// Added in schema 2.4. It has no fields.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
 pub struct InjectNonMaskableInterrupt {}
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct OperationFailure {
     /// What failed.
-    #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Detail", skip_serializing_if = "is_default")]
     pub detail: Option<OperationFailureDetail>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
+#[non_exhaustive]
 pub enum OperationFailureDetail {
     #[default]
     Invalid,
@@ -278,18 +261,20 @@ pub enum OperationFailureDetail {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SystemExit {
     /// Why it stopped.
-    #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Detail", skip_serializing_if = "is_default")]
     pub detail: Option<SystemExitDetail>,
 
     /// Who stopped it.
-    #[serde(default, rename = "Initiator", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Initiator", skip_serializing_if = "is_default")]
     pub initiator: Option<ExitInitiator>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SystemExitDetail {
     /// Not known.
     #[default]
@@ -299,10 +284,10 @@ pub enum SystemExitDetail {
     /// Forced exit due to stopping the vmcompute service.
     ServiceStop,
     /// If the initiator is `ExitInitiator::Client`, the exit is due to
-    /// HcsShutdownComputeSystem If the initiator is `ExitInitiator::GuestOS`,
-    /// the exit was initiated by the guest OS.
+    /// `HcsShutdownComputeSystem`. If the initiator is
+    /// `ExitInitiator::GuestOS`, the exit was initiated by the guest OS.
     Shutdown,
-    /// Forced exit due to HcsTerminateComputeSystem.
+    /// Forced exit due to `HcsTerminateComputeSystem`.
     Terminate,
     /// The system exited unexpectedly, other attribution records may provide
     /// more information.
@@ -314,31 +299,29 @@ pub enum SystemExitDetail {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VirtualDeviceFailure {
     /// What the device was doing.
-    #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Detail", skip_serializing_if = "is_default")]
     pub detail: Option<VirtualDeviceFailureDetail>,
 
     /// Friendly name of the virtual device.
-    #[serde(default, rename = "Name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
     /// Id of the virtual device.
-    #[serde(default, rename = "DeviceId", skip_serializing_if = "Option::is_none")]
-    pub device_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "DeviceId", skip_serializing_if = "is_default")]
+    pub device_id: Option<Guid>,
 
     /// Instance Id of the virtual device.
-    #[serde(
-        default,
-        rename = "InstanceId",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub instance_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "InstanceId", skip_serializing_if = "is_default")]
+    pub instance_id: Option<Guid>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
+#[non_exhaustive]
 pub enum VirtualDeviceFailureDetail {
     #[default]
     None,

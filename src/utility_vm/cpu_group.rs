@@ -11,6 +11,7 @@
 use serde::Serialize;
 use winerror_rs::{Error, Result, codes};
 
+use crate::Guid;
 use crate::computecore::{modify_service_settings, service_properties};
 use crate::json::{to_json, to_value};
 use crate::schema::processors::{
@@ -19,7 +20,6 @@ use crate::schema::processors::{
 };
 use crate::schema::requests::service::{ModificationRequest, PropertyQuery, PropertyType};
 use crate::schema::responses::service::ServiceProperties;
-use crate::schema::utils::Guid;
 
 /// The codes hcsshim defines for `SetProperty`.
 const CAPACITY: u32 = 0x0001_0000;

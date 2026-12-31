@@ -71,9 +71,9 @@ use winerror_rs::{HResult, Result};
 
 use super::{Guest, HV_SOCKET_ACCESS, SCSI_CONTROLLER, UtilityVm, UtilityVmBuilder};
 use super::{default_topology, enable_compartments};
+use crate::Guid;
 use crate::json::host_path;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
-use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare, VirtualSmbShareOptions,
 };

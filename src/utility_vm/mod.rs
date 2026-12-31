@@ -64,6 +64,7 @@ use std::time::Duration;
 
 use winerror_rs::Result;
 
+use crate::Guid;
 use crate::computecore::{ComputeSystem, block_on, grant_vm_access};
 use crate::container::{Command, system};
 use crate::json::{host_path, to_json};
@@ -74,7 +75,6 @@ use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
 };
 use crate::schema::responses::system::{Statistics, SystemExitStatus};
-use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualPMemController, VirtualSmb, VirtualSmbShare,

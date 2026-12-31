@@ -30,6 +30,7 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 - **Things that stop or undo on drop** also have a method that does it and returns errors, such as `close`.
 - **What the crate picks, the caller can pick.** Every automatic choice, such as the place of a disk in a VM, has a method or parameter to make it.
 - **Schema fields** are named after Microsoft's reference, with `#[serde(rename)]`. Their documentation says which version added them. New ones are `Option`, because HCS tells a zero from nothing. There is no cargo feature for a version of Windows: the host's build is only known at run time.
+- **Reading a schema document** works with any version of HCS. Every struct has `#[serde(default)]`, so any field can be missing, and every enum ends with `#[serde(untagged)] Other(String)`, which keeps a name that the crate doesn't know. `tests/schema_reference.rs` checks both.
 - **Untested code says so**, in the item's documentation and in the README's "What is tested".
 
 ## Hard-won facts

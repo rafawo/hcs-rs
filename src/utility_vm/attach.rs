@@ -17,8 +17,8 @@ use winerror_rs::Result;
 
 use super::resources::{DiskOptions, DiskSlot, PmemOptions, ShareOptions};
 use super::{Resources, UtilityVm};
+use crate::Guid;
 use crate::computecore::block_on;
-use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::VirtualSmbShareOptions;
 
 /// Creating a container in a VM attaches what it needs, and picks where.

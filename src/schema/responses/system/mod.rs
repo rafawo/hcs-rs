@@ -8,12 +8,14 @@
 
 //! What HCS returns about compute systems and their processes.
 
+use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// What a compute system is doing.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum State {
     /// It was created, but not started.
     #[default]
@@ -28,10 +30,14 @@ pub enum State {
     SavedAsTemplate,
     /// HCS doesn't know.
     Unknown,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// An operating system.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum OsType {
     /// HCS doesn't know.
     #[default]
@@ -40,22 +46,30 @@ pub enum OsType {
     Windows,
     /// Linux.
     Linux,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// What a compute system is.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum SystemType {
     /// A container.
     #[default]
     Container,
     /// A VM.
     VirtualMachine,
-    /// The host.
+    /// The host. Not in Microsoft's reference.
     Host,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// How a compute system stopped.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum NotificationType {
     /// It didn't stop.
     #[default]
@@ -68,6 +82,9 @@ pub enum NotificationType {
     UnexpectedExit,
     /// HCS doesn't know.
     Unknown,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// The memory of one of a VM's virtual NUMA nodes.
@@ -138,7 +155,7 @@ pub struct MemoryInformationForVm {
     pub virtual_machine_memory: VmMemory,
 
     /// The memory of each node.
-    #[serde(default, rename = "VirtualNodes", skip_serializing_if = "is_default")]
+    #[serde(rename = "VirtualNodes", skip_serializing_if = "is_default")]
     pub virtual_nodes: Vec<VirtualNodeInfo>,
 }
 
@@ -151,19 +168,11 @@ pub struct ProcessorStats {
     pub total_runtime100ns: u64,
 
     /// The part of it in user mode.
-    #[serde(
-        default,
-        rename = "RuntimeUser100ns",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "RuntimeUser100ns", skip_serializing_if = "is_default")]
     pub runtime_user100ns: u64,
 
     /// The part of it in kernel mode.
-    #[serde(
-        default,
-        rename = "RuntimeKernel100ns",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "RuntimeKernel100ns", skip_serializing_if = "is_default")]
     pub runtime_kernel100ns: u64,
 }
 
@@ -290,31 +299,22 @@ pub struct SharedMemoryRegionInfo {
 pub struct GuestConnectionInfo {
     /// Each schema version x.y stands for the range of versions a.b where a==x
     /// and b<=y. This list comes from the SupportedSchemaVersions field in GcsCapabilities.
-    #[serde(
-        default,
-        rename = "SupportedSchemaVersions",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "SupportedSchemaVersions", skip_serializing_if = "is_default")]
     pub supported_schema_versions: Vec<schema::Version>,
 
     /// The version of the protocol they use.
-    #[serde(
-        default,
-        rename = "ProtocolVersion",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "ProtocolVersion", skip_serializing_if = "is_default")]
     pub protocol_version: u32,
 
     /// What the agent can do.
     #[serde(
-        default,
         rename = "GuestDefinedCapabilities",
-        skip_serializing_if = "serde_json::Value::is_null"
+        skip_serializing_if = "is_default"
     )]
     pub guest_defined_capabilities: serde_json::Value,
 }
 
-/// How a system uses the processor's cache.
+/// How a system uses the processor's cache. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CacheQueryStatsResponse {
@@ -347,95 +347,85 @@ pub struct Properties {
     pub system_type: SystemType,
 
     /// Its operating system.
-    #[serde(default, rename = "RuntimeOsType", skip_serializing_if = "is_default")]
+    #[serde(rename = "RuntimeOsType", skip_serializing_if = "is_default")]
     pub runtime_os_type: OsType,
 
     /// Its name.
-    #[serde(default, rename = "Name", skip_serializing_if = "is_default")]
+    #[serde(rename = "Name", skip_serializing_if = "is_default")]
     pub name: String,
 
     /// Who it belongs to.
-    #[serde(default, rename = "Owner", skip_serializing_if = "is_default")]
+    #[serde(rename = "Owner", skip_serializing_if = "is_default")]
     pub owner: String,
 
     /// The ID that Hyper-V knows it by, which Hyper-V sockets need.
-    #[serde(default, rename = "RuntimeId", skip_serializing_if = "is_default")]
-    pub runtime_id: schema::utils::Guid,
+    #[serde(rename = "RuntimeId", skip_serializing_if = "is_default")]
+    pub runtime_id: Guid,
 
     /// The runtime ID of the template it was cloned from.
-    #[serde(
-        default,
-        rename = "RuntimeTemplateId",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "RuntimeTemplateId", skip_serializing_if = "is_default")]
     pub runtime_template_id: String,
 
     /// What it is doing.
-    #[serde(default, rename = "State", skip_serializing_if = "is_default")]
+    #[serde(rename = "State", skip_serializing_if = "is_default")]
     pub state: State,
 
     /// Whether it stopped.
-    #[serde(default, rename = "Stopped", skip_serializing_if = "is_default")]
+    #[serde(rename = "Stopped", skip_serializing_if = "is_default")]
     pub stopped: bool,
 
     /// How it stopped.
-    #[serde(default, rename = "ExitType", skip_serializing_if = "is_default")]
+    #[serde(rename = "ExitType", skip_serializing_if = "is_default")]
     pub exit_type: NotificationType,
 
     /// A VM's memory.
-    #[serde(default, rename = "Memory", skip_serializing_if = "is_default")]
+    #[serde(rename = "Memory", skip_serializing_if = "is_default")]
     pub memory: MemoryInformationForVm,
 
     /// What it used.
-    #[serde(default, rename = "Statistics", skip_serializing_if = "is_default")]
+    #[serde(rename = "Statistics", skip_serializing_if = "is_default")]
     pub statistics: Statistics,
 
     /// The processes in it.
-    #[serde(default, rename = "ProcessList", skip_serializing_if = "is_default")]
+    #[serde(rename = "ProcessList", skip_serializing_if = "is_default")]
     pub process_list: Vec<ProcessDetails>,
 
     /// Whether it stops when its last handle closes.
     #[serde(
-        default,
         rename = "TerminateOnLastHandleClosed",
         skip_serializing_if = "is_default"
     )]
     pub terminate_on_last_handle_closed: bool,
 
     /// The ID of the VM it runs in.
-    #[serde(
-        default,
-        rename = "HostingSystemId",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "HostingSystemId", skip_serializing_if = "is_default")]
     pub hosting_system_id: String,
 
     /// The memory it shares with its host.
-    #[serde(
-        default,
-        rename = "SharedMemoryRegionInfo",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "SharedMemoryRegionInfo", skip_serializing_if = "is_default")]
     pub shared_memory_region_info: Vec<SharedMemoryRegionInfo>,
 
     /// The connection to its agent.
-    #[serde(
-        default,
-        rename = "GuestConnectionInfo",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "GuestConnectionInfo", skip_serializing_if = "is_default")]
     pub guest_connection_info: Option<GuestConnectionInfo>,
 
     /// This is a new response object, introduced in version 2.5, which maps
     /// the requested property names to their associated response objects.
     /// Added in schema 2.5.
-    #[serde(
-        default,
-        rename = "PropertyResponses",
-        skip_serializing_if = "std::collections::HashMap::is_empty"
-    )]
+    #[serde(rename = "PropertyResponses", skip_serializing_if = "is_default")]
     pub property_responses:
         std::collections::HashMap<String, crate::schema::responses::service::PropertyResponse>,
+
+    /// The ID that Hyper-V sockets have for a Windows container in a VM.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "SystemGUID", skip_serializing_if = "is_default")]
+    pub system_guid: Option<Guid>,
+
+    /// What a Linux container used: the numbers of its control group, in the
+    /// format of containerd's `cgroup1/stats`.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "LCOWMetrics", skip_serializing_if = "is_default")]
+    pub lcow_metrics: Option<serde_json::Value>,
 }
 
 /// What an exit event says about a compute system.
@@ -447,11 +437,11 @@ pub struct SystemExitStatus {
     pub status: i32,
 
     /// Added in schema 2.2.
-    #[serde(default, rename = "ExitType", skip_serializing_if = "is_default")]
+    #[serde(rename = "ExitType", skip_serializing_if = "is_default")]
     pub exit_type: NotificationType,
 
     /// Added in schema 2.4.
-    #[serde(default, rename = "Attribution", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Attribution", skip_serializing_if = "is_default")]
     pub attribution: Vec<crate::schema::responses::attribution::AttributionRecord>,
 }
 
@@ -478,6 +468,7 @@ pub struct ProcessStatus {
 
 /// How far the memory dump of a crashed guest got.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum WindowsCrashPhase {
     /// No dump is written.
     #[default]
@@ -492,6 +483,9 @@ pub enum WindowsCrashPhase {
     Writing,
     /// The dump is complete.
     Complete,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Windows specific crash information
@@ -499,24 +493,23 @@ pub enum WindowsCrashPhase {
 #[serde(default)]
 pub struct WindowsCrashReport {
     /// The path of the dump, if `final_phase` is `Complete`.
-    #[serde(default, rename = "DumpFile", skip_serializing_if = "is_default")]
+    #[serde(rename = "DumpFile", skip_serializing_if = "is_default")]
     pub dump_file: String,
 
     /// The guest's major version.
-    #[serde(default, rename = "OsMajorVersion", skip_serializing_if = "is_default")]
+    #[serde(rename = "OsMajorVersion", skip_serializing_if = "is_default")]
     pub os_major_version: u32,
 
     /// The guest's minor version.
-    #[serde(default, rename = "OsMinorVersion", skip_serializing_if = "is_default")]
+    #[serde(rename = "OsMinorVersion", skip_serializing_if = "is_default")]
     pub os_minor_version: u32,
 
     /// The guest's build number.
-    #[serde(default, rename = "OsBuildNumber", skip_serializing_if = "is_default")]
+    #[serde(rename = "OsBuildNumber", skip_serializing_if = "is_default")]
     pub os_build_number: u32,
 
     /// The major version of the guest's service pack.
     #[serde(
-        default,
         rename = "OsServicePackMajorVersion",
         skip_serializing_if = "is_default"
     )]
@@ -524,26 +517,25 @@ pub struct WindowsCrashReport {
 
     /// The minor version of the guest's service pack.
     #[serde(
-        default,
         rename = "OsServicePackMinorVersion",
         skip_serializing_if = "is_default"
     )]
     pub os_service_pack_minor_version: u32,
 
     /// The product suites that the guest has.
-    #[serde(default, rename = "OsSuiteMask", skip_serializing_if = "is_default")]
+    #[serde(rename = "OsSuiteMask", skip_serializing_if = "is_default")]
     pub os_suite_mask: u32,
 
     /// The guest's product type.
-    #[serde(default, rename = "OsProductType", skip_serializing_if = "is_default")]
+    #[serde(rename = "OsProductType", skip_serializing_if = "is_default")]
     pub os_product_type: u32,
 
     /// The `HRESULT` of writing the dump.
-    #[serde(default, rename = "Status", skip_serializing_if = "is_default")]
+    #[serde(rename = "Status", skip_serializing_if = "is_default")]
     pub status: i32,
 
     /// How far the dump got.
-    #[serde(default, rename = "FinalPhase", skip_serializing_if = "is_default")]
+    #[serde(rename = "FinalPhase", skip_serializing_if = "is_default")]
     pub final_phase: WindowsCrashPhase,
 }
 
@@ -556,50 +548,38 @@ pub struct CrashReport {
     pub system_id: String,
 
     /// An ID that connects the crash with other events in a trace.
-    #[serde(default, rename = "ActivityId", skip_serializing_if = "is_default")]
-    pub activity_id: schema::utils::Guid,
+    #[serde(rename = "ActivityId", skip_serializing_if = "is_default")]
+    pub activity_id: Guid,
 
     /// More about a Windows guest, if the VM has [guest crash
     /// reporting](crate::schema::virtual_machines::Devices::guest_crash_reporting).
-    #[serde(
-        default,
-        rename = "WindowsCrashInfo",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "WindowsCrashInfo", skip_serializing_if = "is_default")]
     pub windows_crash_info: Option<WindowsCrashReport>,
 
     /// What the guest reported: for Windows, the bug check code and its four
     /// parameters.
-    #[serde(
-        default,
-        rename = "CrashParameters",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "CrashParameters", skip_serializing_if = "is_default")]
     pub crash_parameters: Vec<u64>,
 
     /// Text from the guest, which only Linux sends.
-    #[serde(default, rename = "CrashLog", skip_serializing_if = "is_default")]
+    #[serde(rename = "CrashLog", skip_serializing_if = "is_default")]
     pub crash_log: String,
 
     /// Provides overall status on crash reporting, S_OK indicates success,
     /// other HRESULT values on error.
     /// Added in schema 2.4.
-    #[serde(default, rename = "Status", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Status", skip_serializing_if = "is_default")]
     pub status: Option<i32>,
 
     /// Opaque guest OS reported ID.
     /// Added in schema 2.4.
-    #[serde(default, rename = "PreOSId", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "PreOSId", skip_serializing_if = "is_default")]
     pub pre_os_id: Option<u32>,
 
     /// If true, the guest OS reported that a crash dump stack/handler was
     /// unavailable or could not be invoked.
     /// Added in schema 2.4.
-    #[serde(
-        default,
-        rename = "CrashStackUnavailable",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "CrashStackUnavailable", skip_serializing_if = "is_default")]
     pub crash_stack_unavailable: Option<bool>,
 }
 
@@ -608,63 +588,47 @@ pub struct CrashReport {
 #[serde(default)]
 pub struct ComputeSystemProperties {
     /// The system's ID.
-    #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Id", skip_serializing_if = "is_default")]
     pub id: Option<String>,
 
     /// Its name.
-    #[serde(default, rename = "Name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
     /// What it is.
-    #[serde(
-        default,
-        rename = "SystemType",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "SystemType", skip_serializing_if = "is_default")]
     pub system_type: Option<SystemType>,
 
     /// What it is doing.
-    #[serde(default, rename = "State", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "State", skip_serializing_if = "is_default")]
     pub state: Option<State>,
 
     /// Who it belongs to.
-    #[serde(default, rename = "Owner", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Owner", skip_serializing_if = "is_default")]
     pub owner: Option<String>,
 
     /// The ID that Hyper-V knows it by.
-    #[serde(default, rename = "RuntimeId", skip_serializing_if = "Option::is_none")]
-    pub runtime_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "RuntimeId", skip_serializing_if = "is_default")]
+    pub runtime_id: Option<Guid>,
 
     /// Its operating system.
-    #[serde(
-        default,
-        rename = "RuntimeOsType",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "RuntimeOsType", skip_serializing_if = "is_default")]
     pub runtime_os_type: Option<OsType>,
 
     /// The ID of the VM it runs in.
-    #[serde(
-        default,
-        rename = "HostingSystemId",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "HostingSystemId", skip_serializing_if = "is_default")]
     pub hosting_system_id: Option<String>,
 
     /// Whether it is a placeholder. Microsoft documents only the name.
-    #[serde(default, rename = "IsDummy", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "IsDummy", skip_serializing_if = "is_default")]
     pub is_dummy: Option<bool>,
 
     /// The path of the container's folder in the object manager.
-    #[serde(default, rename = "ObRoot", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ObRoot", skip_serializing_if = "is_default")]
     pub ob_root: Option<String>,
 
     /// The runtime ID of the template it was cloned from.
-    #[serde(
-        default,
-        rename = "RuntimeTemplateId",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "RuntimeTemplateId", skip_serializing_if = "is_default")]
     pub runtime_template_id: Option<String>,
 }
 
@@ -675,10 +639,9 @@ pub struct ComputeSystemProperties {
 pub struct ConsoleImage {
     /// The picture.
     #[serde(
-        default,
         rename = "Image",
-        skip_serializing_if = "Option::is_none",
-        with = "crate::schema::utils::optional_base64"
+        skip_serializing_if = "is_default",
+        with = "crate::schema::utils::optional_base64_text"
     )]
     pub image: Option<Vec<u8>>,
 }
@@ -688,37 +651,26 @@ pub struct ConsoleImage {
 #[serde(default)]
 pub struct OperationInfo {
     /// Type of the operation.
-    #[serde(default, rename = "Operation", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Operation", skip_serializing_if = "is_default")]
     pub operation: Option<OperationType>,
 
     /// Start time of the operation.
-    #[serde(
-        default,
-        rename = "StartTimestamp",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "StartTimestamp", skip_serializing_if = "is_default")]
     pub start_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
     /// End time of the operation.
-    #[serde(
-        default,
-        rename = "EndTimestamp",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "EndTimestamp", skip_serializing_if = "is_default")]
     pub end_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
     /// Contains extra information if the operation failed. If this field is
     /// not present, the operation succeeded.
-    #[serde(
-        default,
-        rename = "FailureInfo",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "FailureInfo", skip_serializing_if = "is_default")]
     pub failure_info: Option<OperationFailureInfo>,
 }
 
 /// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum OperationType {
     /// Not known.
     #[default]
@@ -763,16 +715,18 @@ pub enum OperationType {
 #[serde(default)]
 pub struct OperationFailureInfo {
     /// The `HRESULT` of the operation.
-    #[serde(default, rename = "Result", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Result", skip_serializing_if = "is_default")]
     pub result: Option<i32>,
 }
 
 /// Payload of an operation's notification.
 /// Added in schema 2.6. It has no fields.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
 pub struct OperationNotificationInfo {}
 
 /// Progress of an operation.
 /// Added in schema 2.6. It has no fields.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
 pub struct OperationProgress {}

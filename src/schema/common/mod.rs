@@ -10,12 +10,13 @@
 
 /// Storage limits and layers.
 pub mod resources {
-    use crate::schema::utils::Guid;
+    use crate::Guid;
     use crate::schema::utils::is_default;
     use serde::{Deserialize, Serialize};
 
     /// Limits on how fast storage is read and written. 0 is no limit.
     #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+    #[serde(default)]
     pub struct StorageQoS {
         /// The most operations per second.
         #[serde(rename = "IopsMaximum")]
@@ -28,6 +29,7 @@ pub mod resources {
 
     /// How the host caches a layer's files.
     #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+    #[non_exhaustive]
     pub enum CacheMode {
         /// The default, which is usually `Enabled`.
         #[default]
@@ -40,20 +42,28 @@ pub mod resources {
         Private,
         /// In the private memory of the VM, but others can read it.
         PrivateAllowSharing,
+        /// A name that this version of the crate doesn't know.
+        #[serde(untagged)]
+        Other(String),
     }
 
     /// What a path names.
     #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+    #[non_exhaustive]
     pub enum PathType {
         /// A path on the machine that reads it.
         #[default]
         AbsolutePath,
         /// The name of a VM's virtual SMB share.
         VirtualSmbShareName,
+        /// A name that this version of the crate doesn't know.
+        #[serde(untagged)]
+        Other(String),
     }
 
     /// A read-only layer of a container's file system.
     #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+    #[serde(default)]
     pub struct Layer {
         /// The ID of the layer, which the computestorage functions derive
         /// from its folder's name.
@@ -69,7 +79,7 @@ pub mod resources {
         pub path_type: PathType,
 
         /// How the host caches the layer's files.
-        #[serde(default, rename = "Cache", skip_serializing_if = "is_default")]
+        #[serde(rename = "Cache", skip_serializing_if = "is_default")]
         pub cache: Option<CacheMode>,
     }
 

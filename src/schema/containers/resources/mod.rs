@@ -8,6 +8,7 @@
 
 //! What a container has, and may use.
 
+use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
@@ -15,31 +16,33 @@ use serde::{Deserialize, Serialize};
 /// Specifies CPU limits for a container.
 /// Count, Maximum and Weight are all mutually exclusive.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Processor {
     /// Optional property that represents the fraction of the configured processor
     /// count in a container in relation to the processors available in the host.
     /// The fraction ultimately determines the portion of processor cycles that the
     /// threads in a container can use during each scheduling interval,
     /// as the number of cycles per 10,000 cycles.
-    #[serde(default, rename = "Count", skip_serializing_if = "is_default")]
+    #[serde(rename = "Count", skip_serializing_if = "is_default")]
     pub count: Option<u32>,
 
     /// Optional property that limits the share of processor time given to the container
     /// relative to other workloads on the processor.
     /// The processor weight is a value between 0 and 10000.
-    #[serde(default, rename = "Weight", skip_serializing_if = "is_default")]
+    #[serde(rename = "Weight", skip_serializing_if = "is_default")]
     pub weight: Option<u64>,
 
     /// Optional property that determines the portion of processor cycles
     /// that the threads in a container can use during each scheduling interval,
     /// as the number of cycles per 10,000 cycles.
     /// Set processor maximum to a percentage times 100.
-    #[serde(default, rename = "Maximum", skip_serializing_if = "is_default")]
+    #[serde(rename = "Maximum", skip_serializing_if = "is_default")]
     pub maximum: Option<u64>,
 }
 
 /// The memory of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Memory {
     /// The most it can use, in MiB.
     #[serde(rename = "SizeInMB")]
@@ -48,62 +51,46 @@ pub struct Memory {
 
 /// Who can use Hyper-V sockets to and from a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct HvSocket {
     /// The services and their access. A container in a VM inherits the VM's.
-    #[serde(default, rename = "Config", skip_serializing_if = "is_default")]
+    #[serde(rename = "Config", skip_serializing_if = "is_default")]
     pub config: Option<schema::hvsocket::HvSocketSystemConfig>,
 
     /// Whether PowerShell Direct works with the container.
-    #[serde(
-        default,
-        rename = "EnablePowerShellDirect",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "EnablePowerShellDirect", skip_serializing_if = "is_default")]
     pub enable_powershell_direct: bool,
 }
 
 /// The network of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Networking {
     /// Whether names without a dot are looked up as they are.
     #[serde(
-        default,
         rename = "AllowUnqualifiedDnsQuery",
         skip_serializing_if = "is_default"
     )]
     pub allow_unqualified_dns_query: bool,
 
     /// The suffixes to try for short names, separated by commas.
-    #[serde(
-        default,
-        rename = "DnsSearchList",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "DnsSearchList", skip_serializing_if = "is_default")]
     pub dns_search_list: String,
 
     /// The ID of a container whose network this one shares.
     #[serde(
-        default,
         rename = "NetworkSharedContainerName",
-        skip_serializing_if = "String::is_empty"
+        skip_serializing_if = "is_default"
     )]
     pub network_shared_container_name: String,
 
     /// Guid in windows, string in linux
-    #[serde(
-        default,
-        rename = "Namespace",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "Namespace", skip_serializing_if = "is_default")]
     pub namespace: String,
 
     /// The IDs of HNS endpoints. New programs use `namespace`.
-    #[serde(
-        default,
-        rename = "NetworkAdapters",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub network_adapters: Vec<schema::utils::Guid>,
+    #[serde(rename = "NetworkAdapters", skip_serializing_if = "is_default")]
+    pub network_adapters: Vec<Guid>,
 }
 
 /// This class is used by a modify request to add or remove a combined layers
@@ -114,17 +101,14 @@ pub struct Networking {
 /// For linux, the GCS unions the specified layers and ScratchPath together, placing
 /// the resulting union filesystem at ContainerRootPath.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CombinedLayers {
     /// The layers to put together.
-    #[serde(default, rename = "Layers", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Layers", skip_serializing_if = "is_default")]
     pub layers: Vec<schema::common::resources::Layer>,
 
     /// The folder for what the container changes.
-    #[serde(
-        default,
-        rename = "ScratchPath",
-        skip_serializing_if = "String::is_empty"
-    )]
+    #[serde(rename = "ScratchPath", skip_serializing_if = "is_default")]
     pub scratch_path: String,
 
     /// Where the result shows up.
@@ -134,12 +118,13 @@ pub struct CombinedLayers {
 
 /// The file system of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Storage {
     /// List of layers that describe the parent hierarchy for a container's
     /// storage. These layers combined together, presented as a disposable
     /// and/or committable working storage, are used by the container to
     /// record all changes done to the parent layers.
-    #[serde(rename = "Layers", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Layers", skip_serializing_if = "is_default")]
     pub layers: Vec<schema::common::resources::Layer>,
 
     /// Path that points to the scratch space of a container, where parent
@@ -149,12 +134,36 @@ pub struct Storage {
     pub path: String,
 
     /// Limits on how fast the container reads and writes.
-    #[serde(default, rename = "QoS", skip_serializing_if = "is_default")]
+    #[serde(rename = "QoS", skip_serializing_if = "is_default")]
     pub qos: Option<schema::common::resources::StorageQoS>,
+
+    /// Where a container with [`IsolationType::HostProcess`] finds its files,
+    /// instead of in `C:\hpc`.
+    /// Not in Microsoft's reference.
+    #[serde(
+        rename = "PrivilegedContainerRootPath",
+        skip_serializing_if = "is_default"
+    )]
+    pub privileged_container_root_path: Option<String>,
+}
+
+/// How a container is isolated from the VM that it runs in. Not in Microsoft's
+/// reference.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub enum IsolationType {
+    /// Hardly: its processes are among the VM's own, and can use the VM's files
+    /// and network.
+    #[default]
+    HostProcess,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A folder of the host in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MappedDirectory {
     /// The host's folder.
     #[serde(rename = "HostPath")]
@@ -169,22 +178,19 @@ pub struct MappedDirectory {
     pub container_path: String,
 
     /// Whether the container can only read the folder.
-    #[serde(default, rename = "ReadOnly", skip_serializing_if = "is_default")]
+    #[serde(rename = "ReadOnly", skip_serializing_if = "is_default")]
     pub read_only: bool,
 
     /// When set to true, the mapped directory in the compute system's guest
     /// will support cloud files.
     /// Added in schema 2.3.
-    #[serde(
-        default,
-        rename = "SupportCloudFiles",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "SupportCloudFiles", skip_serializing_if = "is_default")]
     pub support_cloud_files: Option<bool>,
 }
 
 /// What the path of a pipe names.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum MappedPipePathType {
     /// A pipe on the machine that reads the path, which goes to Windows
     /// unchanged.
@@ -192,10 +198,14 @@ pub enum MappedPipePathType {
     AbsolutePath,
     /// A pipe of a VM's host, which the VM reaches over virtual SMB.
     VirtualSmbPipeName,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A named pipe of the host in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MappedPipe {
     /// The name of the pipe in the container, without `\\.\pipe\`.
     #[serde(rename = "ContainerPipeName")]
@@ -213,6 +223,7 @@ pub struct MappedPipe {
 /// Represents the flush state of the registry hive
 /// for a windows container's job object.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryFlushState {
     /// Determines whether the flush state of the registry hive
     /// is enabled or not.

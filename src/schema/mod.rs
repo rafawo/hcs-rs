@@ -14,6 +14,13 @@
 //! default value means something to HCS, so older hosts never see it unless you
 //! set it. [`Version`] says which version a document is for.
 //!
+//! Reading a document gives fields that it leaves out their default value.
+//! Names that this version of the crate doesn't know are kept in the `Other`
+//! variant of an enum, which also writes them.
+//!
+//! End structs with `..Default::default()`, as below: new versions of the
+//! schema add fields.
+//!
 //! ```
 //! use hcs_rs::schema::{ComputeSystem, Container, GuestOs, Version};
 //!
@@ -47,25 +54,26 @@ pub mod processors;
 pub mod registry;
 pub mod requests;
 pub mod responses;
-pub mod utils;
+pub(crate) mod utils;
 pub mod virtual_machines;
 
+use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A schema version. A minor version has everything that the smaller ones
 /// have. Major versions don't mix.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Version {
     /// The major version.
-    #[serde(rename = "Major")]
+    #[serde(default, rename = "Major")]
     pub major: u32,
     /// The minor version.
-    #[serde(rename = "Minor")]
+    #[serde(default, rename = "Minor")]
     pub minor: u32,
 }
 
-impl std::default::Default for Version {
+impl Default for Version {
     fn default() -> Self {
         Version::schema_version_rs5()
     }
@@ -74,118 +82,112 @@ impl std::default::Default for Version {
 impl Version {
     /// The schema of Windows 10, version 1809, and Windows Server 2019 (build
     /// 17763). The default.
-    pub fn schema_version_rs5() -> Self {
+    pub const fn schema_version_rs5() -> Self {
         Self { major: 2, minor: 1 }
     }
 
     /// The schema of Windows 10, version 1903 (build 18362).
-    pub fn schema_version_19h1() -> Self {
+    pub const fn schema_version_19h1() -> Self {
         Self { major: 2, minor: 2 }
     }
 
     /// The schema of Windows 10, version 2004 (build 19041).
-    pub fn schema_version_20h1() -> Self {
+    pub const fn schema_version_20h1() -> Self {
         Self { major: 2, minor: 3 }
     }
 
     /// The schema of Windows Server 2022 (build 20348).
-    pub fn schema_version_server_2022() -> Self {
+    pub const fn schema_version_server_2022() -> Self {
         Self { major: 2, minor: 5 }
     }
 
     /// The schema of Windows 11, version 21H2 (build 22000).
-    pub fn schema_version_win11() -> Self {
+    pub const fn schema_version_win11() -> Self {
         Self { major: 2, minor: 6 }
     }
 }
 
 /// Settings of the operating system in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct GuestOs {
     /// The computer name.
-    #[serde(default, rename = "HostName", skip_serializing_if = "is_default")]
+    #[serde(rename = "HostName", skip_serializing_if = "is_default")]
     pub hostname: String,
 }
 
 /// A container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Container {
     /// Settings of its operating system.
-    #[serde(default, rename = "GuestOs", skip_serializing_if = "is_default")]
+    #[serde(rename = "GuestOs", skip_serializing_if = "is_default")]
     pub guest_os: GuestOs,
 
     /// Its file system.
-    #[serde(default, rename = "Storage", skip_serializing_if = "is_default")]
+    #[serde(rename = "Storage", skip_serializing_if = "is_default")]
     pub storage: containers::resources::Storage,
 
     /// The host's folders that it sees.
-    #[serde(
-        default,
-        rename = "MappedDirectories",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "MappedDirectories", skip_serializing_if = "is_default")]
     pub mapped_directories: Vec<containers::resources::MappedDirectory>,
 
     /// The host's named pipes that it sees.
-    #[serde(default, rename = "MappedPipes", skip_serializing_if = "is_default")]
+    #[serde(rename = "MappedPipes", skip_serializing_if = "is_default")]
     pub mapped_pipes: Vec<containers::resources::MappedPipe>,
 
     /// How much memory it can use.
-    #[serde(default, rename = "Memory", skip_serializing_if = "is_default")]
+    #[serde(rename = "Memory", skip_serializing_if = "is_default")]
     pub memory: Option<containers::resources::Memory>,
 
     /// How much processor time it can use.
-    #[serde(default, rename = "Processor", skip_serializing_if = "is_default")]
+    #[serde(rename = "Processor", skip_serializing_if = "is_default")]
     pub processor: Option<containers::resources::Processor>,
 
     /// Its network.
-    #[serde(default, rename = "Networking", skip_serializing_if = "is_default")]
+    #[serde(rename = "Networking", skip_serializing_if = "is_default")]
     pub networking: containers::resources::Networking,
 
     /// Who can use its Hyper-V sockets.
-    #[serde(default, rename = "HvSocket", skip_serializing_if = "is_default")]
+    #[serde(rename = "HvSocket", skip_serializing_if = "is_default")]
     pub hvsocket: containers::resources::HvSocket,
 
     /// Its credentials for a group managed service account.
     #[serde(
-        default,
         rename = "ContainerCredentialGuard",
         skip_serializing_if = "is_default"
     )]
     pub container_credential_guard: Option<containers::credential_guard::CcgState>,
 
     /// Changes to its registry when it is created.
-    #[serde(
-        default,
-        rename = "RegistryChanges",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "RegistryChanges", skip_serializing_if = "is_default")]
     pub registry_changes: registry::RegistryChanges,
 
     /// The host's devices that it can use.
-    #[serde(
-        default,
-        rename = "AssignedDevices",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "AssignedDevices", skip_serializing_if = "is_default")]
     pub assigned_devices: Vec<device_assignment::Device>,
 
     /// Optional list of container device extensions to use during device
     /// assignment scenarios.
     /// Added in schema 2.3.
     #[serde(
-        default,
         rename = "AdditionalDeviceNamespace",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
-    pub additional_device_namespace: Option<crate::schema::container_definition::DeviceDefinition>,
+    pub additional_device_namespace: Option<container_definition::DeviceDefinition>,
+
+    /// How a container in a VM is isolated from the VM, if not as usual.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "IsolationType", skip_serializing_if = "is_default")]
+    pub isolation_type: Option<containers::resources::IsolationType>,
 }
 
 /// A virtual machine.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VirtualMachine {
     /// Whether the VM stops, instead of starting again, when it resets.
-    #[serde(default, rename = "StopOnReset", skip_serializing_if = "is_default")]
+    #[serde(rename = "StopOnReset", skip_serializing_if = "is_default")]
     pub stop_on_reset: bool,
 
     /// How it boots.
@@ -197,37 +199,29 @@ pub struct VirtualMachine {
     pub compute_topology: virtual_machines::resources::compute::Topology,
 
     /// Its devices.
-    #[serde(default, rename = "Devices", skip_serializing_if = "is_default")]
+    #[serde(rename = "Devices", skip_serializing_if = "is_default")]
     pub devices: virtual_machines::Devices,
 
     /// The files with its firmware's state, which only lives in memory
     /// otherwise.
-    #[serde(default, rename = "GuestState", skip_serializing_if = "is_default")]
+    #[serde(rename = "GuestState", skip_serializing_if = "is_default")]
     pub guest_state: Option<virtual_machines::GuestState>,
 
     /// The saved state it starts from, instead of booting.
-    #[serde(default, rename = "RestoreState", skip_serializing_if = "is_default")]
+    #[serde(rename = "RestoreState", skip_serializing_if = "is_default")]
     pub restore_state: Option<virtual_machines::RestoreState>,
 
     /// Changes to a Windows guest's registry when it boots.
-    #[serde(
-        default,
-        rename = "RegistryChanges",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "RegistryChanges", skip_serializing_if = "is_default")]
     pub registry_changes: registry::RegistryChanges,
 
     /// Limits on how fast it reads and writes its disks.
-    #[serde(default, rename = "StorageQoS", skip_serializing_if = "is_default")]
+    #[serde(rename = "StorageQoS", skip_serializing_if = "is_default")]
     pub storage_qos: Option<common::resources::StorageQoS>,
 
     /// The connection of HCS to the agent in the VM. With it, starting the VM
     /// waits for the agent.
-    #[serde(
-        default,
-        rename = "GuestConnection",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "GuestConnection", skip_serializing_if = "is_default")]
     pub guest_connection: Option<virtual_machines::GuestConnection>,
 
     /// The virtual machine's version that defines which virtual device's
@@ -235,45 +229,40 @@ pub struct VirtualMachine {
     /// supports. If a version isn't specified, the latest version will be
     /// used.
     /// Added in schema 2.5.
-    #[serde(default, rename = "Version", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Version", skip_serializing_if = "is_default")]
     pub version: Option<Version>,
 
     /// An object that configures the different guest services the virtual
     /// machine will support. Most of these are Windows specific.
     /// Added in schema 2.5.
-    #[serde(default, rename = "Services", skip_serializing_if = "Option::is_none")]
-    pub services: Option<crate::schema::virtual_machines::services::Services>,
+    #[serde(rename = "Services", skip_serializing_if = "is_default")]
+    pub services: Option<virtual_machines::services::Services>,
 
     /// How the VM receives a live migration, if it is a destination.
     /// Not in Microsoft's reference.
-    #[serde(
-        default,
-        rename = "MigrationOptions",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "MigrationOptions", skip_serializing_if = "is_default")]
     pub migration_options: Option<migration::MigrationInitializeOptions>,
 
     /// How the VM is isolated from the host, if it is a confidential VM.
     /// Not in Microsoft's reference.
-    #[serde(
-        default,
-        rename = "SecuritySettings",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "SecuritySettings", skip_serializing_if = "is_default")]
     pub security_settings: Option<virtual_machines::SecuritySettings>,
 
     /// Not in Microsoft's reference.
-    #[serde(
-        default,
-        rename = "DebugOptions",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "DebugOptions", skip_serializing_if = "is_default")]
     pub debug_options: Option<virtual_machines::DebugOptions>,
+
+    /// The ID of the resource partition that the VM belongs to. The partition
+    /// has a CPU group of its own, so the VM can't be in another one.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "ResourcePartitionId", skip_serializing_if = "is_default")]
+    pub resource_partition_id: Option<Guid>,
 }
 
 /// A new compute system: one of `container`, `virtual_machine` and
 /// `hosted_system`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ComputeSystem {
     /// Who the system belongs to, for finding it again.
     #[serde(rename = "Owner")]
@@ -284,32 +273,23 @@ pub struct ComputeSystem {
     pub schema_version: Version,
 
     /// The ID of the VM that runs `hosted_system`.
-    #[serde(
-        default,
-        rename = "HostingSystemId",
-        skip_serializing_if = "is_default"
-    )]
+    #[serde(rename = "HostingSystemId", skip_serializing_if = "is_default")]
     pub hosting_system_id: String,
 
     /// The container to run in that VM: a [`HostedSystem`] for Windows.
-    #[serde(
-        default,
-        rename = "HostedSystem",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "HostedSystem", skip_serializing_if = "is_default")]
     pub hosted_system: serde_json::Value,
 
     /// A container on the host.
-    #[serde(default, rename = "Container", skip_serializing_if = "is_default")]
+    #[serde(rename = "Container", skip_serializing_if = "is_default")]
     pub container: Option<Container>,
 
     /// A VM.
-    #[serde(default, rename = "VirtualMachine", skip_serializing_if = "is_default")]
+    #[serde(rename = "VirtualMachine", skip_serializing_if = "is_default")]
     pub virtual_machine: Option<VirtualMachine>,
 
     /// Whether the system stops when its last handle closes.
     #[serde(
-        default,
         rename = "ShouldTerminateOnLastHandleClosed",
         skip_serializing_if = "is_default"
     )]
@@ -318,6 +298,7 @@ pub struct ComputeSystem {
 
 /// A Windows container in a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct HostedSystem {
     /// The schema version of the document.
     #[serde(rename = "SchemaVersion")]

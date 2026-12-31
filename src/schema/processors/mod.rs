@@ -8,6 +8,8 @@
 
 //! Processor topology, features and CPU groups.
 
+use crate::Guid;
+use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A processor feature. The first ones are of x64, the ones from `Asid16` of
@@ -15,6 +17,7 @@ use serde::{Deserialize, Serialize};
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "the names of processor features")]
+#[non_exhaustive]
 pub enum ProcessorFeature {
     #[default]
     Sse3,
@@ -153,6 +156,7 @@ pub enum ProcessorFeature {
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "the names of processor features")]
+#[non_exhaustive]
 pub enum XsaveProcessorFeature {
     #[default]
     Xsave,
@@ -205,6 +209,7 @@ pub enum XsaveProcessorFeature {
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum NonArchitecturalCoreSharing {
     /// The guest isn't told.
     #[default]
@@ -220,6 +225,7 @@ pub enum NonArchitecturalCoreSharing {
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ProcessorFeatureSetMode {
     /// Default mode that throws error when feature values not supported by the
     /// host are configured.
@@ -228,225 +234,172 @@ pub enum ProcessorFeatureSetMode {
     /// mode that filters and leaves out the feature values not supported by
     /// the host.
     Permissive,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessorFeatureSet {
     /// Processor features.
-    #[serde(
-        default,
-        rename = "ProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "ProcessorFeatures", skip_serializing_if = "is_default")]
     pub processor_features: Vec<ProcessorFeature>,
 
     /// Xsave processor features.
-    #[serde(
-        default,
-        rename = "XsaveProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "XsaveProcessorFeatures", skip_serializing_if = "is_default")]
     pub xsave_processor_features: Vec<XsaveProcessorFeature>,
 
     /// Processor feature set mode.
-    #[serde(
-        default,
-        rename = "ProcessorFeatureSetMode",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "ProcessorFeatureSetMode", skip_serializing_if = "is_default")]
     pub processor_feature_set_mode: Option<ProcessorFeatureSetMode>,
 }
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessorCapabilitiesInfo {
     /// Processor features.
-    #[serde(
-        default,
-        rename = "ProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "ProcessorFeatures", skip_serializing_if = "is_default")]
     pub processor_features: Vec<ProcessorFeature>,
 
     /// Xsave processor features.
-    #[serde(
-        default,
-        rename = "XsaveProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "XsaveProcessorFeatures", skip_serializing_if = "is_default")]
     pub xsave_processor_features: Vec<XsaveProcessorFeature>,
 
     /// Processor cache line flush size.
-    #[serde(
-        default,
-        rename = "CacheLineFlushSize",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "CacheLineFlushSize", skip_serializing_if = "is_default")]
     pub cache_line_flush_size: Option<u64>,
 
     /// Processor physical address bits.
     #[serde(
-        default,
         rename = "ImplementedPhysicalAddressBits",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
     pub implemented_physical_address_bits: Option<u64>,
 
     /// Processor non architectural core sharing.
     #[serde(
-        default,
         rename = "NonArchitecturalCoreSharing",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
     pub non_architectural_core_sharing: Option<NonArchitecturalCoreSharing>,
 }
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VmProcessorRequirements {
     /// Processor features.
-    #[serde(
-        default,
-        rename = "ProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "ProcessorFeatures", skip_serializing_if = "is_default")]
     pub processor_features: Vec<ProcessorFeature>,
 
     /// Xsave processor features.
-    #[serde(
-        default,
-        rename = "XsaveProcessorFeatures",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "XsaveProcessorFeatures", skip_serializing_if = "is_default")]
     pub xsave_processor_features: Vec<XsaveProcessorFeature>,
 
     /// Processor cache line flush size.
-    #[serde(
-        default,
-        rename = "CacheLineFlushSize",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "CacheLineFlushSize", skip_serializing_if = "is_default")]
     pub cache_line_flush_size: Option<u64>,
 
     /// Processor physical address bits.
     #[serde(
-        default,
         rename = "ImplementedPhysicalAddressBits",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
     pub implemented_physical_address_bits: Option<u64>,
 
     /// Processor non architectural core sharing.
     #[serde(
-        default,
         rename = "NonArchitecturalCoreSharing",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
     pub non_architectural_core_sharing: Option<NonArchitecturalCoreSharing>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessorLimits {
     /// Maximum amount of host CPU resources that the virtual machine can use.
-    #[serde(default, rename = "Limit", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Limit", skip_serializing_if = "is_default")]
     pub limit: Option<u64>,
 
     /// Value describing the relative priority of this virtual machine compared
     /// to other virtual machines.
-    #[serde(default, rename = "Weight", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Weight", skip_serializing_if = "is_default")]
     pub weight: Option<u64>,
 
     /// Minimum amount of host CPU resources that the virtual machine is
     /// guaranteed.
-    #[serde(
-        default,
-        rename = "Reservation",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "Reservation", skip_serializing_if = "is_default")]
     pub reservation: Option<u64>,
 
     /// Provides the target maximum CPU frequency, in MHz, for a virtual
     /// machine.
-    #[serde(
-        default,
-        rename = "MaximumFrequencyMHz",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "MaximumFrequencyMHz", skip_serializing_if = "is_default")]
     pub maximum_frequency_mhz: Option<u32>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessorTopology {
     /// How many logical processors the host has.
-    #[serde(
-        default,
-        rename = "LogicalProcessorCount",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "LogicalProcessorCount", skip_serializing_if = "is_default")]
     pub logical_processor_count: Option<u32>,
 
     /// Each of them.
-    #[serde(
-        default,
-        rename = "LogicalProcessors",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "LogicalProcessors", skip_serializing_if = "is_default")]
     pub logical_processors: Vec<LogicalProcessor>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct LogicalProcessor {
     /// Its number.
-    #[serde(default, rename = "LpIndex", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "LpIndex", skip_serializing_if = "is_default")]
     pub lp_index: Option<u32>,
 
     /// The number of its NUMA node.
-    #[serde(
-        default,
-        rename = "NodeNumber",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "NodeNumber", skip_serializing_if = "is_default")]
     pub node_number: Option<u8>,
 
     /// The processor package it is in.
-    #[serde(default, rename = "PackageId", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "PackageId", skip_serializing_if = "is_default")]
     pub package_id: Option<u32>,
 
     /// The core it is on.
-    #[serde(default, rename = "CoreId", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "CoreId", skip_serializing_if = "is_default")]
     pub core_id: Option<u32>,
 
     /// The number of the host's virtual processor that runs on it.
-    #[serde(
-        default,
-        rename = "RootVpIndex",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "RootVpIndex", skip_serializing_if = "is_default")]
     pub root_vp_index: Option<i32>,
 
     /// Added in schema 2.4.
-    #[serde(default, rename = "Subnodes", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Subnodes", skip_serializing_if = "is_default")]
     pub subnodes: Vec<Subnode>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Subnode {
     /// What it is.
-    #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<SubnodeType>,
+    #[serde(rename = "Type", skip_serializing_if = "is_default")]
+    pub subnode_type: Option<SubnodeType>,
 
     /// Its ID.
-    #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Id", skip_serializing_if = "is_default")]
     pub id: Option<u64>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SubnodeType {
     /// Any of them.
     #[default]
@@ -464,108 +417,87 @@ pub enum SubnodeType {
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CpuGroup {
     /// The group's ID.
-    #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
-    pub id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "Id", skip_serializing_if = "is_default")]
+    pub id: Option<Guid>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CpuGroupConfigurations {
     /// Each of the groups.
-    #[serde(default, rename = "CpuGroups", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "CpuGroups", skip_serializing_if = "is_default")]
     pub cpu_groups: Vec<CpuGroupConfig>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CpuGroupConfig {
     /// The group's ID.
-    #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "GroupId", skip_serializing_if = "is_default")]
+    pub group_id: Option<Guid>,
 
     /// The processors in it.
-    #[serde(default, rename = "Affinity", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Affinity", skip_serializing_if = "is_default")]
     pub affinity: Option<CpuGroupAffinity>,
 
     /// Its properties.
-    #[serde(
-        default,
-        rename = "GroupProperties",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "GroupProperties", skip_serializing_if = "is_default")]
     pub group_properties: Vec<CpuGroupProperty>,
 
     /// Hypervisor CPU group IDs exposed to clients.
     /// Added in schema 2.5.
-    #[serde(
-        default,
-        rename = "HypervisorGroupId",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "HypervisorGroupId", skip_serializing_if = "is_default")]
     pub hypervisor_group_id: Option<u64>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CpuGroupAffinity {
     /// How many processors there are.
-    #[serde(
-        default,
-        rename = "LogicalProcessorCount",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "LogicalProcessorCount", skip_serializing_if = "is_default")]
     pub logical_processor_count: Option<u32>,
 
     /// Their numbers.
-    #[serde(
-        default,
-        rename = "LogicalProcessors",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "LogicalProcessors", skip_serializing_if = "is_default")]
     pub logical_processors: Vec<u32>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CpuGroupProperty {
     /// Which property it is. 65536 is the cap of the group's processor time.
-    #[serde(
-        default,
-        rename = "PropertyCode",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "PropertyCode", skip_serializing_if = "is_default")]
     pub property_code: Option<u32>,
 
     /// Its value.
-    #[serde(
-        default,
-        rename = "PropertyValue",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "PropertyValue", skip_serializing_if = "is_default")]
     pub property_value: Option<u64>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct HostProcessorModificationRequest {
     /// What to do.
-    #[serde(default, rename = "Operation", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Operation", skip_serializing_if = "is_default")]
     pub operation: Option<ModifyServiceOperation>,
 
     /// The matching details: a [`CreateGroupOperation`], a
     /// [`DeleteGroupOperation`] or a [`SetPropertyOperation`].
-    #[serde(
-        default,
-        rename = "OperationDetails",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "OperationDetails", skip_serializing_if = "is_default")]
     pub operation_details: Option<serde_json::Value>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ModifyServiceOperation {
     /// Creates a group.
     #[default]
@@ -574,90 +506,82 @@ pub enum ModifyServiceOperation {
     DeleteGroup,
     /// Sets a property of a group.
     SetProperty,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CreateGroupOperation {
     /// An ID for the group.
-    #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "GroupId", skip_serializing_if = "is_default")]
+    pub group_id: Option<Guid>,
 
     /// How many processors it gets.
-    #[serde(
-        default,
-        rename = "LogicalProcessorCount",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "LogicalProcessorCount", skip_serializing_if = "is_default")]
     pub logical_processor_count: Option<u32>,
 
     /// Their numbers.
-    #[serde(
-        default,
-        rename = "LogicalProcessors",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "LogicalProcessors", skip_serializing_if = "is_default")]
     pub logical_processors: Vec<u32>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeleteGroupOperation {
     /// The group, which must have no VMs.
-    #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "GroupId", skip_serializing_if = "is_default")]
+    pub group_id: Option<Guid>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SetPropertyOperation {
     /// The group.
-    #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "GroupId", skip_serializing_if = "is_default")]
+    pub group_id: Option<Guid>,
 
     /// Which property to set. 65536 is the cap of the group's processor time.
-    #[serde(
-        default,
-        rename = "PropertyCode",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "PropertyCode", skip_serializing_if = "is_default")]
     pub property_code: Option<u32>,
 
     /// Its new value.
-    #[serde(
-        default,
-        rename = "PropertyValue",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "PropertyValue", skip_serializing_if = "is_default")]
     pub property_value: Option<u64>,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SystemProcessorModificationRequest {
     /// The group to move the system to.
-    #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
-    pub group_id: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "GroupId", skip_serializing_if = "is_default")]
+    pub group_id: Option<Guid>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct IdleProcessorsRequest {
     /// How many processors to leave idle.
-    #[serde(
-        default,
-        rename = "IdleProcessorCount",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "IdleProcessorCount", skip_serializing_if = "is_default")]
     pub idle_processor_count: Option<u32>,
 }
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
+#[non_exhaustive]
 pub enum EnlightenmentModifications {
     #[default]
     Unreported,
     FavorAutoEoi,
     RsvdZ1,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }

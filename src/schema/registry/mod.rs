@@ -8,12 +8,12 @@
 
 //! Changes to a Windows guest's registry.
 
-use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A registry hive.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum RegistryHive {
     /// `HKEY_LOCAL_MACHINE\SYSTEM`.
     #[default]
@@ -24,10 +24,14 @@ pub enum RegistryHive {
     Security,
     /// `HKEY_LOCAL_MACHINE\SAM`.
     Sam,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// The type of a registry value.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum RegistryValueType {
     /// No type (`REG_NONE`).
     #[default]
@@ -46,6 +50,9 @@ pub enum RegistryValueType {
     QWord,
     /// The type in [`RegistryValue::custom_type`].
     CustomType,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl std::default::Default for RegistryValueData {
@@ -60,10 +67,7 @@ pub enum RegistryValueData {
     /// Text, for the three text types.
     StringValue(String),
     /// Bytes.
-    #[serde(
-        serialize_with = "schema::utils::as_base64",
-        deserialize_with = "schema::utils::from_base64"
-    )]
+    #[serde(with = "crate::schema::utils::base64_text")]
     BinaryValue(Vec<u8>),
     /// A 32-bit number.
     DWordValue(u32),
@@ -73,6 +77,7 @@ pub enum RegistryValueData {
 
 /// A registry key.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryKey {
     /// The hive it is in.
     #[serde(rename = "Hive")]
@@ -83,12 +88,13 @@ pub struct RegistryKey {
     pub name: String,
 
     /// Whether it goes away when the guest stops.
-    #[serde(default, rename = "Volatile", skip_serializing_if = "is_default")]
+    #[serde(rename = "Volatile", skip_serializing_if = "is_default")]
     pub volatile: bool,
 }
 
 /// A registry value.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryValue {
     /// The key it is in.
     #[serde(rename = "Key")]
@@ -103,24 +109,25 @@ pub struct RegistryValue {
     pub value_type: RegistryValueType,
 
     /// Its data.
-    #[serde(default, flatten, skip_serializing_if = "is_default")]
+    #[serde(flatten, skip_serializing_if = "is_default")]
     pub value_data: Option<RegistryValueData>,
 
     /// Only used if RegistryValueType is CustomType
     /// The data is in BinaryValue
-    #[serde(default, rename = "CustomType", skip_serializing_if = "is_default")]
+    #[serde(rename = "CustomType", skip_serializing_if = "is_default")]
     pub custom_type: Option<u32>,
 }
 
 /// Changes to the registry.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryChanges {
     /// Values to set. Their keys are created.
-    #[serde(default, rename = "AddValues", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "AddValues", skip_serializing_if = "is_default")]
     pub add_values: Vec<RegistryValue>,
 
     /// Keys to delete.
-    #[serde(default, rename = "DeleteKeys", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "DeleteKeys", skip_serializing_if = "is_default")]
     pub delete_keys: Vec<RegistryKey>,
 }
 
@@ -187,14 +194,14 @@ mod tests {
             &serde_json::to_string(&RegistryValue {
                 key: get_sample_regkey(),
                 name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::ExpandedString,
+                value_type: RegistryValueType::MultiString,
                 value_data: Some(RegistryValueData::StringValue(String::from(
                     "string_val1\0string_val2"
                 ))),
                 custom_type: None,
             })
             .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"ExpandedString","StringValue":"string_val1\u0000string_val2"}"#
+            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"MultiString","StringValue":"string_val1\u0000string_val2"}"#
         )
     }
 

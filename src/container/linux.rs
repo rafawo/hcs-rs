@@ -18,12 +18,12 @@ use serde_json::{Value, json};
 use winerror_rs::Result;
 
 use super::{Child, Command, Container, Root, Stdio};
+use crate::Guid;
 use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
 use crate::json::to_json;
 use crate::schema;
 use crate::schema::responses::system::SystemExitStatus;
-use crate::schema::utils::Guid;
 use crate::utility_vm::{AssignedDevice, Guest, Resources, UtilityVm, oci_device};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";

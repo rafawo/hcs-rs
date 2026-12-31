@@ -14,27 +14,25 @@ use serde::{Deserialize, Serialize};
 
 /// The layers under a layer.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct LayerData {
     /// The schema version of the document.
-    #[serde(default, rename = "SchemaVersion", skip_serializing_if = "is_default")]
+    #[serde(rename = "SchemaVersion")]
     pub schema_version: schema::Version,
 
     /// The parent layers, the topmost first.
-    #[serde(default, rename = "Layers", skip_serializing_if = "is_default")]
+    #[serde(rename = "Layers", skip_serializing_if = "is_default")]
     pub layers: Vec<schema::common::resources::Layer>,
 
     /// The file system filter that joins the layers, for
     /// `attach_overlay_filter`. Not in Microsoft's reference.
-    #[serde(
-        default,
-        rename = "FilterType",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "FilterType", skip_serializing_if = "is_default")]
     pub filter_type: Option<FileSystemFilterType>,
 }
 
 /// A filter that joins a container's layers. Not in Microsoft's reference.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum FileSystemFilterType {
     /// Union file system.
     #[default]

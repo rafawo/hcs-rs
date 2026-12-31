@@ -15,8 +15,8 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use super::Undo;
+use crate::Guid;
 use crate::json::host_path;
-use crate::schema::utils::Guid;
 use crate::sync::{Promise, lock};
 
 /// What can be shared.

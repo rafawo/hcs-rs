@@ -9,11 +9,14 @@
 //! Changes for the agent in a VM to make, in the `GuestRequest` of a
 //! [`ModifySettingRequest`](crate::schema::requests::system::ModifySettingRequest).
 
+use crate::Guid;
 use crate::schema;
+use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// What a [`GuestModifySettingRequest`] changes.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum ModifyResourceType {
     /// The memory of a container.
     #[default]
@@ -30,7 +33,7 @@ pub enum ModifyResourceType {
     NetworkNamespace,
     /// Added in schema 2.3.
     CimMount,
-    /// A network adapter.
+    /// A network adapter. Not in Microsoft's reference.
     Network,
     /// Only for Linux guests. Not in Microsoft's reference.
     SCSIDevice,
@@ -38,10 +41,14 @@ pub enum ModifyResourceType {
     VPCIDevice,
     /// Only for Linux guests. Not in Microsoft's reference.
     VPMemDevice,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A change for the agent to make.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct GuestModifySettingRequest {
     /// What to change.
     #[serde(rename = "ResourceType")]
@@ -52,16 +59,13 @@ pub struct GuestModifySettingRequest {
     pub request_type: schema::requests::ModifyRequestType,
 
     /// The new settings, whose type depends on `resource_type`.
-    #[serde(
-        default,
-        rename = "Settings",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "Settings", skip_serializing_if = "is_default")]
     pub settings: serde_json::Value,
 }
 
-/// The step of a change to a network adapter.
+/// The step of a change to a network adapter. Not in Microsoft's reference.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum NetworkModifyRequestType {
     /// Announces an adapter, before the VM gets it.
     #[default]
@@ -70,6 +74,9 @@ pub enum NetworkModifyRequestType {
     Add,
     /// Removes it.
     Remove,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl std::default::Default for NetworkAdapterId {
@@ -78,31 +85,30 @@ impl std::default::Default for NetworkAdapterId {
     }
 }
 
-/// Which network adapter to change.
+/// Which network adapter to change. Not in Microsoft's reference.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub enum NetworkAdapterId {
     /// The adapter's ID.
     AdapterId(String),
-    /// Used for RS4 guests
-    AdapterInstanceID(schema::utils::Guid),
+    /// The ID of the adapter's instance, for guests older than Windows Server
+    /// 2019.
+    AdapterInstanceID(Guid),
 }
 
-/// A change to a network adapter for the agent to make.
+/// A change to a network adapter for the agent to make. Not in Microsoft's
+/// reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct NetworkModifySettingRequest {
     /// The step.
     #[serde(rename = "RequestType")]
     pub request_type: NetworkModifyRequestType,
 
     /// The adapter.
-    #[serde(default, flatten)]
+    #[serde(flatten)]
     pub adapter_id: NetworkAdapterId,
 
     /// Its HNS endpoint, for `PreAdd`.
-    #[serde(
-        default,
-        rename = "Settings",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "Settings", skip_serializing_if = "is_default")]
     pub settings: serde_json::Value,
 }

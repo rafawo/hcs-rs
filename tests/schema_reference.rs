@@ -425,19 +425,54 @@ fn every_type_and_field_of_the_reference_round_trips() {
 }
 
 #[test]
-fn names_this_version_does_not_know_are_kept() {
-    use hcs_rs::schema::processors::{ProcessorCapabilitiesInfo, ProcessorFeature};
+fn every_field_can_be_missing() {
+    let reference = Reference::load();
+    for &(name, check) in TYPES {
+        // An addition without credentials would be read as a removal.
+        let needs_a_field = name == "ContainerCredentialGuardAddInstanceRequest";
+        if reference.0[name].is_object() && !needs_a_field {
+            let read = check(&json!({}));
+            assert!(read.is_ok(), "{name}: {read:?}");
+        }
+    }
+}
 
-    let document = json!({ "ProcessorFeatures": ["Sse3", "FromTheFuture"] });
-    let info: ProcessorCapabilitiesInfo = serde_json::from_value(document.clone()).unwrap();
-    assert_eq!(
-        info.processor_features,
-        [
-            ProcessorFeature::Sse3,
-            ProcessorFeature::Other("FromTheFuture".to_owned())
-        ]
-    );
-    assert_eq!(serde_json::to_value(info).unwrap(), document);
+#[test]
+fn names_this_version_does_not_know_are_kept() {
+    let reference = Reference::load();
+    let name = json!("FromTheFuture");
+    for &(kind, check) in TYPES {
+        if reference.0[kind].is_array() {
+            assert_eq!(check(&name), Ok(name.clone()), "{kind}");
+        }
+    }
+}
+
+#[test]
+fn fields_that_only_hcsshim_has_round_trip() {
+    let id = "db20fa3e-c476-447f-94a5-51b8322c4c4f";
+    let container = json!({
+        "IsolationType": "HostProcess",
+        "Storage": { "Path": "C:\\scratch", "PrivilegedContainerRootPath": "C:\\root" },
+    });
+    let machine = json!({
+        "Chipset": { "FirmwareFile": { "Parameters": "AQID" } },
+        "ComputeTopology": { "Memory": { "SizeInMB": 512 }, "Processor": { "Count": 2 } },
+        "ResourcePartitionId": id,
+    });
+    let properties = json!({
+        "Id": "a container",
+        "SystemType": "Container",
+        "SystemGUID": id,
+        "LCOWMetrics": { "memory": { "usage": { "usage": 4096 } } },
+    });
+
+    let read = round_trip::<hcs_rs::schema::Container>(&container);
+    assert_eq!(read, Ok(container));
+    let read = round_trip::<hcs_rs::schema::VirtualMachine>(&machine);
+    assert_eq!(read, Ok(machine));
+    let read = round_trip::<hcs_rs::schema::responses::system::Properties>(&properties);
+    assert_eq!(read, Ok(properties));
 }
 
 #[test]
