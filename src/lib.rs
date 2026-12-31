@@ -14,6 +14,8 @@
 //! behind the default `schema` feature, are portable, so documents can be
 //! built and tested on any OS. Every error is a [`winerror_rs::Error`].
 
+#[cfg(all(windows, feature = "cimfs"))]
+pub mod cimfs;
 #[cfg(windows)]
 pub mod computecore;
 #[cfg(windows)]

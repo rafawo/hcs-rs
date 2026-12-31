@@ -28,6 +28,8 @@ storage = ["schema", "dep:virtdisk-rs"]
 # Native import and export of image layers as tar archives: Windows layers on
 # Windows, Linux layers on any OS. Adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
+# CimFS images, and Windows layers in them. Windows Server 2025 only.
+cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
 # Windows containers, process isolated or in utility VMs, and the commands run
 # in them. Windows only.
 containers = ["storage"]

@@ -27,6 +27,7 @@
 //! changed, which is how a container becomes a new layer. A [`LayerStore`]
 //! keeps imported layers so that images share them.
 //!
+//! With the `cimfs` feature, `layers::cim` keeps layers in CimFS images.
 //! Linux image layers are in [`linux`], which works on any OS. The rest of
 //! this module is for Windows only.
 //!
@@ -51,6 +52,8 @@
 // Most of what the text above links to is only there on Windows.
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 
+#[cfg(all(windows, feature = "cimfs"))]
+pub mod cim;
 #[cfg(windows)]
 mod export;
 mod format;

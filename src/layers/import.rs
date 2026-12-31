@@ -290,11 +290,19 @@ pub(super) fn decompressed<'a>(archive: impl Read + 'a) -> Result<Box<dyn Read +
 }
 
 /// Where an entry's backup stream goes.
-enum Output {
+pub(super) enum Output {
     /// To the file itself, through `BackupWrite`.
     Restore(BackupStream),
     /// To a file of its own, as `HcsImportLayer` reads it.
     Raw(File),
+    /// To a file in a CimFS image, and maybe a copy of its data. The
+    /// image already has the metadata.
+    #[cfg(feature = "cimfs")]
+    Image {
+        image: std::rc::Rc<std::cell::RefCell<crate::cimfs::ImageWriter>>,
+        name: String,
+        copy: Option<File>,
+    },
 }
 
 impl Output {
@@ -304,7 +312,52 @@ impl Output {
             Self::Raw(file) => file
                 .write_all(bytes)
                 .map_err(|error| io_error(error, Path::new(what))),
+            #[cfg(feature = "cimfs")]
+            Self::Image { image, name, copy } => {
+                let mut written = image.borrow_mut().write_all(bytes);
+                if let Some(copy) = copy {
+                    written = written.and_then(|()| copy.write_all(bytes));
+                }
+                written.map_err(|error| io_error(error, Path::new(name)))
+            }
         }
+    }
+
+    /// Starts a record of `size` bytes, which `write` then writes.
+    fn start_record(&mut self, id: u32, stream_name: &str, size: u64, what: &str) -> Result<()> {
+        #[cfg(feature = "cimfs")]
+        if let Self::Image { image, name, copy } = self {
+            if id == format::BACKUP_ALTERNATE_DATA {
+                *copy = None;
+                let path = format!("{name}{stream_name}");
+                return image.borrow_mut().add_alternate_stream(&path, size);
+            }
+            return Ok(());
+        }
+        self.write(&format::stream_header(id, size, stream_name), what)
+    }
+
+    /// Writes the metadata in `file` as the first records.
+    fn write_metadata(&mut self, file: &NewFile<'_>) -> Result<()> {
+        for (id, bytes, what) in [
+            (
+                format::BACKUP_SECURITY_DATA,
+                file.security_descriptor,
+                "security descriptor",
+            ),
+            (
+                format::BACKUP_EA_DATA,
+                &file.extended_attributes,
+                "extended attributes",
+            ),
+            (format::BACKUP_REPARSE_DATA, &file.reparse_data, "link"),
+        ] {
+            if !bytes.is_empty() {
+                self.start_record(id, "", bytes.len() as u64, what)?;
+                self.write(bytes, what)?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -325,6 +378,8 @@ impl Current {
             Output::Restore(stream) => set_basic_info(stream.handle(), &self.info),
             // The attributes are at the start of the file.
             Output::Raw(_) => Ok(()),
+            #[cfg(feature = "cimfs")]
+            Output::Image { .. } => Ok(()),
         }
         .map_err(|error| error.set_detail(format!("could not finish {}", self.name)))
     }
@@ -342,7 +397,7 @@ fn copy_record(
         format::BACKUP_DATA => "data".to_owned(),
         _ => format!("stream {stream_name}"),
     };
-    output.write(&format::stream_header(id, size, stream_name), &what)?;
+    output.start_record(id, stream_name, size, &what)?;
     let mut buffer = vec![0u8; size.min(1 << 20) as usize];
     let mut left = size;
     while left > 0 {
@@ -359,15 +414,25 @@ fn copy_record(
     Ok(size)
 }
 
+/// A file, folder or link in an archive.
+pub(super) struct NewFile<'a> {
+    pub(super) components: &'a [&'a str],
+    pub(super) info: &'a BasicInfo,
+    /// Empty if the archive has none, as the other metadata.
+    pub(super) security_descriptor: &'a [u8],
+    pub(super) extended_attributes: Vec<u8>,
+    /// Only links have it.
+    pub(super) reparse_data: Vec<u8>,
+    /// The size of its data.
+    #[cfg_attr(not(feature = "cimfs"), allow(dead_code))]
+    pub(super) size: u64,
+}
+
 /// The layer that an archive's entries are written to.
-trait Target {
-    /// Creates a file, folder or link. `None` if its content is not needed.
-    fn create(
-        &mut self,
-        components: &[&str],
-        info: &BasicInfo,
-        is_link: bool,
-    ) -> Result<Option<Output>>;
+pub(super) trait Target {
+    /// Creates a file, folder or link with its metadata. `None` if its
+    /// content is not needed.
+    fn create(&mut self, file: &NewFile<'_>) -> Result<Option<Output>>;
     fn link(&mut self, name: &[&str], target: &[&str]) -> Result<()>;
     /// Handles a deleted path.
     fn delete(&mut self, components: &[&str]) -> Result<()>;
@@ -390,22 +455,19 @@ struct BaseLayer {
 }
 
 impl Target for BaseLayer {
-    fn create(
-        &mut self,
-        components: &[&str],
-        info: &BasicInfo,
-        _is_link: bool,
-    ) -> Result<Option<Output>> {
+    fn create(&mut self, file: &NewFile<'_>) -> Result<Option<Output>> {
+        let (components, info) = (file.components, file.info);
         let name = components.join("/");
         let attributes = info.attributes;
         let handle = self
             .root
             .open_relative(components, Open::Create { attributes })?;
-        let stream = BackupStream::new(handle, &name, true);
+        let mut output = Output::Restore(BackupStream::new(handle, &name, true));
+        output.write_metadata(file)?;
         if info.is_dir() {
             self.directories.push((name, *info));
         }
-        Ok(Some(Output::Restore(stream)))
+        Ok(Some(output))
     }
 
     fn link(&mut self, name: &[&str], target: &[&str]) -> Result<()> {
@@ -463,7 +525,7 @@ impl ChildLayer {
                     attributes: FILE_ATTRIBUTE_DIRECTORY,
                     ..basic_info(self.staging.handle())?
                 };
-                self.create(&[name], &info, false)?;
+                self.create_file(&[name], &info, false)?;
             }
         }
         Ok(())
@@ -555,10 +617,9 @@ impl ChildLayer {
         let handle = self.root.open_relative(components, open)?;
         Ok(Output::Restore(BackupStream::new(handle, &name, true)))
     }
-}
 
-impl Target for ChildLayer {
-    fn create(
+    /// Creates an entry where its layer files go, without metadata.
+    fn create_file(
         &mut self,
         components: &[&str],
         info: &BasicInfo,
@@ -625,6 +686,17 @@ impl Target for ChildLayer {
         output.write(&info.attributes.to_le_bytes(), &name)?;
         Ok(Some(output))
     }
+}
+
+impl Target for ChildLayer {
+    fn create(&mut self, file: &NewFile<'_>) -> Result<Option<Output>> {
+        let is_link = !file.reparse_data.is_empty();
+        let mut output = self.create_file(file.components, file.info, is_link)?;
+        if let Some(output) = &mut output {
+            output.write_metadata(file)?;
+        }
+        Ok(output)
+    }
 
     fn link(&mut self, name: &[&str], target: &[&str]) -> Result<()> {
         let (name_text, target_text) = (name.join("/"), target.join("/"));
@@ -687,7 +759,7 @@ impl Target for ChildLayer {
 }
 
 /// Reads the archive's entries into `target`.
-fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<ImportedLayer> {
+pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<ImportedLayer> {
     let mut tar = tar::Archive::new(decompressed(archive)?);
     let mut imported = ImportedLayer::default();
     let mut current: Option<Current> = None;
@@ -779,49 +851,33 @@ fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<ImportedLayer> 
                     imported.has_utility_vm = true;
                 }
 
-                let Some(mut stream) =
-                    target.create(&components, &info, kind == EntryType::Symlink)?
-                else {
-                    continue;
-                };
-                if let Some(descriptor) = &meta.security_descriptor {
-                    stream.write(
-                        &format::stream_header(
-                            format::BACKUP_SECURITY_DATA,
-                            descriptor.len() as u64,
-                            "",
-                        ),
-                        "security descriptor",
-                    )?;
-                    stream.write(descriptor, "security descriptor")?;
-                }
-                if !meta.extended_attributes.is_empty() {
-                    let eas = format::encode_extended_attributes(&meta.extended_attributes)
-                        .map_err(|error| format_error(&name, error))?;
-                    stream.write(
-                        &format::stream_header(format::BACKUP_EA_DATA, eas.len() as u64, ""),
-                        "extended attributes",
-                    )?;
-                    stream.write(&eas, "extended attributes")?;
-                }
-                if kind == EntryType::Symlink {
+                let metadata_error = |error| format_error(&name, error);
+                let reparse_data = if kind == EntryType::Symlink {
                     let target = entry
                         .link_name_bytes()
                         .map(|bytes| String::from_utf8_lossy(&bytes).replace('/', "\\"))
                         .unwrap_or_default();
-                    let reparse = format::encode_reparse_point(&target, meta.mount_point)
-                        .map_err(|error| format_error(&name, error))?;
-                    stream.write(
-                        &format::stream_header(
-                            format::BACKUP_REPARSE_DATA,
-                            reparse.len() as u64,
-                            "",
-                        ),
-                        "link",
-                    )?;
-                    stream.write(&reparse, "link")?;
-                }
-                if kind == EntryType::Regular || kind == EntryType::Continuous {
+                    format::encode_reparse_point(&target, meta.mount_point)
+                        .map_err(metadata_error)?
+                } else {
+                    Vec::new()
+                };
+                let has_data = kind == EntryType::Regular || kind == EntryType::Continuous;
+                let file = NewFile {
+                    components: &components,
+                    info: &info,
+                    security_descriptor: meta.security_descriptor.as_deref().unwrap_or_default(),
+                    extended_attributes: format::encode_extended_attributes(
+                        &meta.extended_attributes,
+                    )
+                    .map_err(metadata_error)?,
+                    reparse_data,
+                    size: if has_data { entry.size() } else { 0 },
+                };
+                let Some(mut stream) = target.create(&file)? else {
+                    continue;
+                };
+                if has_data {
                     let size = entry.size();
                     imported.bytes +=
                         copy_record(&mut stream, format::BACKUP_DATA, "", size, &mut entry)?;
