@@ -39,7 +39,6 @@
 
 mod bridge;
 mod process;
-mod promise;
 
 use core::fmt;
 use std::io;
@@ -56,11 +55,13 @@ use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
 
 use self::bridge::{Bridge, Call, VM};
-use self::promise::Promise;
 use crate::computecore::{block_on, block_on_until};
 use crate::container::{Child, Command};
+use crate::error::unexpected;
+use crate::json::from_json;
 use crate::schema::responses::system::Properties;
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream};
+use crate::sync::Promise;
 #[cfg(feature = "confidential")]
 use crate::utility_vm::confidential::{SecurityPolicy, fragment_request};
 use crate::utility_vm::{Guest, UtilityVm};
@@ -156,10 +157,7 @@ impl GuestListener {
 
     fn listen(vm: &UtilityVm) -> Result<Self> {
         let properties = vm.system().properties(None)?;
-        let properties: Properties = serde_json::from_str(&properties).map_err(|error| {
-            let detail = format!("HCS returned invalid properties: {error}: {properties}");
-            Error::with_detail(codes::E_UNEXPECTED, detail)
-        })?;
+        let properties: Properties = from_json(&properties, "the VM's properties")?;
         let id = properties.runtime_id;
         let os = vm.machine.guest;
         let addr = match os {
@@ -194,7 +192,7 @@ impl GuestListener {
             let mut data = [0; ENTROPY_LEN];
             random(&mut data)?;
             io::Write::write_all(&mut stream, &data)?;
-            stream.close_write()?;
+            stream.close_write_async().await?;
             self.entropy = None;
         }
         if let Some((listener, _)) = &mut self.log {
@@ -289,7 +287,7 @@ impl GuestConnection {
         let capabilities: GuestCapabilities =
             serde_json::from_value(capabilities).map_err(|error| {
                 let detail = format!("the guest's capabilities aren't valid: {error}");
-                Error::with_detail(codes::E_UNEXPECTED, detail)
+                unexpected(detail)
             })?;
         if first && capabilities.send_host_create_message {
             let config = json!({ "SystemType": "Container" }).to_string();
@@ -492,10 +490,7 @@ impl GuestContainer {
         let mut response = block_on(bridge.call(Call::Properties, &self.id, request))?;
         // A document in a string.
         match response["Properties"].take() {
-            Value::String(text) => serde_json::from_str(&text).map_err(|error| {
-                let detail = format!("the guest's properties aren't valid: {error}: {text}");
-                Error::with_detail(codes::E_UNEXPECTED, detail)
-            }),
+            Value::String(text) => from_json(&text, "the guest's properties"),
             properties => Ok(properties),
         }
     }

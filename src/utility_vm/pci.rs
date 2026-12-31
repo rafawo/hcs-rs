@@ -14,9 +14,10 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use winerror_rs::{Error, Result, codes};
 
-use super::resources::{Undo, guest_request, read_only_share, value};
+use super::resources::{Undo, guest_request, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::computecore::block_on;
+use crate::json::to_value;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
 use crate::schema::requests::system::ModifySettingRequest;
@@ -112,7 +113,7 @@ impl Resources {
     async fn pci_device(&mut self, id: &Guid, device: &VirtualPciDevice) -> Result<()> {
         let mut request = ModifySettingRequest {
             resource_path: format!("VirtualMachine/Devices/VirtualPci/{id}"),
-            settings: value(device),
+            settings: to_value(device),
             ..ModifySettingRequest::default()
         };
         // A Linux guest answers when the device showed up. A Windows guest

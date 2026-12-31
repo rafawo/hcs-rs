@@ -38,15 +38,15 @@ mod hvsocket;
 mod named_pipe;
 
 use core::ffi::c_void;
-use core::future::poll_fn;
-use core::task::{Poll, Waker};
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::System::Threading::{
     CallbackMayRunLong, PTP_CALLBACK_INSTANCE, TrySubmitThreadpoolCallback,
 };
+
+use crate::sync::{Promise, lock};
 
 pub use hvsocket::{HvSocketAddr, HvSocketListener, HvSocketStream, vm_id, vsock_service_id};
 pub use named_pipe::{NamedPipeListener, NamedPipeOptions, NamedPipeStream};
@@ -195,26 +195,14 @@ async fn on_pool<T: Send + 'static>(
         job();
     }
 
-    struct Shared<T> {
-        result: Option<io::Result<T>>,
-        waker: Option<Waker>,
-    }
-    let shared = Arc::new(Mutex::new(Shared {
-        result: None,
-        waker: None,
-    }));
-    let worker = Arc::clone(&shared);
+    let result = Arc::new(Mutex::new(None));
+    let done = Promise::new();
+    let (output, finished) = (Arc::clone(&result), done.clone());
     let job: Job = Box::new(move || {
         let result = catch_unwind(AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err(io::Error::other("the blocking call panicked")));
-        let waker = {
-            let mut shared = worker.lock().unwrap_or_else(PoisonError::into_inner);
-            shared.result = Some(result);
-            shared.waker.take()
-        };
-        if let Some(waker) = waker {
-            waker.wake();
-        }
+        *lock(&output) = Some(result);
+        finished.set(());
     });
     {
         let context = Box::into_raw(Box::new(job));
@@ -227,15 +215,7 @@ async fn on_pool<T: Send + 'static>(
             return Err(error);
         }
     }
-    poll_fn(|context| {
-        let mut shared = shared.lock().unwrap_or_else(PoisonError::into_inner);
-        match shared.result.take() {
-            Some(result) => Poll::Ready(result),
-            None => {
-                shared.waker = Some(context.waker().clone());
-                Poll::Pending
-            }
-        }
-    })
-    .await
+    done.wait().await;
+    let result = lock(&result).take();
+    result.unwrap_or_else(|| unreachable!("it was set before `done`"))
 }

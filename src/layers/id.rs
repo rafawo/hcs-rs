@@ -11,9 +11,10 @@
 use std::path::Path;
 
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{HResult, Result};
 use winutils_rs::guid::Guid;
 
+use crate::error::invalid;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::LayerData;
 
@@ -29,12 +30,8 @@ const LAYER_NAMESPACE: Guid = Guid::from_fields(
 /// folder name. The same folder name always gives the same ID.
 pub fn layer_id(path: &Path) -> Result<Guid> {
     let name = path.file_name().and_then(|name| name.to_str());
-    let name = name.ok_or_else(|| {
-        Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("{} has no usable folder name", path.display()),
-        )
-    })?;
+    let name =
+        name.ok_or_else(|| invalid(format!("{} has no usable folder name", path.display())))?;
     let mut input = LAYER_NAMESPACE.to_u128().to_be_bytes().to_vec();
     input.extend(name.encode_utf16().flat_map(u16::to_le_bytes));
     let mut hash = [0u8; 20];

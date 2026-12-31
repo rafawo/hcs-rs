@@ -57,10 +57,19 @@
 // Most of what the text above links to is only there on Windows.
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 
+use std::io::{self, BufRead, BufReader, Read};
+
+mod backup;
+#[cfg(windows)]
+mod backup_api;
+#[cfg(windows)]
+mod child;
 #[cfg(all(windows, feature = "cimfs"))]
 pub mod cim;
 #[cfg(windows)]
 mod export;
+#[cfg(windows)]
+mod files;
 mod format;
 #[cfg(windows)]
 mod hash;
@@ -69,12 +78,14 @@ mod id;
 #[cfg(windows)]
 mod import;
 pub mod linux;
+#[cfg(windows)]
+mod privileges;
 #[cfg(feature = "pull")]
 mod pull;
 #[cfg(windows)]
 mod store;
 #[cfg(windows)]
-mod writer;
+mod unpack;
 
 #[cfg(feature = "pull")]
 pub use self::pull::{pull_linux, pull_linux_with};
@@ -89,3 +100,14 @@ pub use self::{
     import::{BaseLayerImport, ImportedLayer, import_base_layer, import_layer},
     store::{LayerStore, StoredLayer, chain_id},
 };
+
+/// Wraps `archive` in a gzip decoder if it starts with the gzip magic.
+fn decompressed<'a>(archive: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
+    let mut reader = BufReader::with_capacity(1 << 20, archive);
+    let gzip = reader.fill_buf()?.starts_with(&[0x1F, 0x8B]);
+    Ok(if gzip {
+        Box::new(flate2::read::MultiGzDecoder::new(reader))
+    } else {
+        Box::new(reader)
+    })
+}

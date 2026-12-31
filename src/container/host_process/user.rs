@@ -20,11 +20,12 @@ use windows_sys::Win32::Security::{
     TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{Error, Result};
 use winutils_rs::guid::Guid;
 use winutils_rs::wide::to_wide;
 
-use crate::ffi::WideArg;
+use crate::error::check_win32;
+use crate::ffi::{WideArg, check_bool};
 
 /// The user of a container's processes.
 #[derive(Debug)]
@@ -33,13 +34,6 @@ pub(super) struct Account {
     token: Option<OwnedHandle>,
     /// A user that was made for the container.
     temporary: Option<String>,
-}
-
-fn net(code: u32, what: impl FnOnce() -> String) -> Result<()> {
-    match code {
-        0 => Ok(()),
-        code => Err(Error::with_detail(HResult::from_win32(code), what())),
-    }
 }
 
 fn is_local_group(name: &str) -> bool {
@@ -126,7 +120,7 @@ impl Account {
                 core::ptr::null_mut(),
             )
         };
-        net(code, || format!("could not create the user {name}"))?;
+        check_win32(code, || format!("could not create the user {name}"))?;
         let mut account = Self {
             token: None,
             temporary: Some(name.clone()),
@@ -147,7 +141,7 @@ impl Account {
                 1,
             )
         };
-        net(code, || format!("could not add {name} to {group}"))?;
+        check_win32(code, || format!("could not add {name} to {group}"))?;
         let kind = LOGON32_LOGON_INTERACTIVE;
         account.token = Some(log_on(&name, ".", Some(&password), kind)?);
         Ok(account)
@@ -165,9 +159,7 @@ impl Account {
         }
         let mut token = core::ptr::null_mut();
         // SAFETY: the pseudo handle needs no closing, and the output is valid.
-        if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
-            return Err(Error::from_last_error());
-        }
+        check_bool(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
         // SAFETY: the call returned a new handle, which nothing else owns.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         work(token.as_raw_handle())
@@ -181,7 +173,7 @@ impl Account {
         let name_arg = WideArg::new(&name);
         // SAFETY: the name lives across the call.
         let code = unsafe { NetUserDel(core::ptr::null(), name_arg.as_ptr()) };
-        net(code, || format!("could not delete the user {name}"))
+        check_win32(code, || format!("could not delete the user {name}"))
     }
 }
 

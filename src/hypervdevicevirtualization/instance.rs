@@ -24,6 +24,7 @@ use super::{
     HdvDestroyGuestMemoryAperture, HdvDestroySectionBackedMmioRange, HdvReadGuestMemory,
     HdvRegisterDoorbell, HdvUnregisterDoorbell, HdvWriteGuestMemory, MmioMappingFlags, PciBar,
 };
+use crate::error::invalid;
 use crate::ffi::check;
 use crate::handle::RawHcsHandle;
 
@@ -63,10 +64,9 @@ unsafe impl Send for DeviceInstance {}
 unsafe impl Sync for DeviceInstance {}
 
 fn too_long(len: usize) -> Error {
-    Error::with_detail(
-        codes::E_INVALIDARG,
-        format!("{len} bytes is more than one call can transfer (4 GiB - 1)"),
-    )
+    invalid(format!(
+        "{len} bytes is more than one call can transfer (4 GiB - 1)"
+    ))
 }
 
 impl DeviceInstance {

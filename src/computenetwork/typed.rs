@@ -8,30 +8,19 @@
 
 //! HCN calls with the documents of [`crate::netschema`].
 
-use serde::Serialize;
-use serde::de::DeserializeOwned;
 use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
 
 use super::{Endpoint, LoadBalancer, Namespace, Network};
+use crate::error::unexpected;
+use crate::json::{from_json, to_json};
 use crate::netschema::{
     EndpointPolicy, HostComputeEndpoint, HostComputeLoadBalancer, HostComputeNamespace,
     HostComputeNetwork, HostComputeQuery, ModifyRequest, NetworkPolicy, RequestType,
 };
 
-fn to_json(document: &impl Serialize) -> String {
-    serde_json::to_string(document).expect("HCN documents serialize")
-}
-
-fn from_json<T: DeserializeOwned>(document: &str) -> Result<T> {
-    serde_json::from_str(document).map_err(|error| {
-        Error::with_detail(
-            codes::E_UNEXPECTED,
-            format!("HCN returned a document this crate can't read: {error}: {document}"),
-        )
-    })
-}
+const ANSWER: &str = "HCN's answer";
 
 /// HCN has codes of its own only for some kinds of object.
 fn is_not_found(error: &Error) -> bool {
@@ -62,7 +51,7 @@ macro_rules! typed {
             #[doc = concat!("The ", $what, "s that match `query`.")]
             pub fn list(query: &HostComputeQuery) -> Result<Vec<$document>> {
                 let query = to_json(query);
-                let ids: Vec<Guid> = from_json(&Self::enumerate(Some(&query))?)?;
+                let ids: Vec<Guid> = from_json(&Self::enumerate(Some(&query))?, ANSWER)?;
                 let mut found = Vec::with_capacity(ids.len());
                 for id in ids {
                     match Self::open(&id).and_then(|object| object.document()) {
@@ -77,14 +66,14 @@ macro_rules! typed {
 
             #[doc = concat!("The ", $what, "'s properties.")]
             pub fn document(&self) -> Result<$document> {
-                from_json(&self.properties(None)?)
+                from_json(&self.properties(None)?, ANSWER)
             }
 
             #[doc = concat!("The ", $what, "'s ID.")]
             pub fn id(&self) -> Result<Guid> {
                 self.document()?
                     .id
-                    .ok_or_else(|| Error::with_detail(codes::E_UNEXPECTED, "HCN returned no ID"))
+                    .ok_or_else(|| unexpected("HCN returned no ID"))
             }
         }
     };

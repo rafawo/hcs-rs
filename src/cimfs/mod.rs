@@ -51,13 +51,13 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
 };
-use windows_sys::core::GUID;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Error, Result};
 use winutils_rs::guid::Guid;
 
 pub use self::block::{BlockImage, MountOptions, RootHash};
 use self::ffi::*;
-use crate::ffi::{WideArg, check};
+use crate::error::{invalid, unexpected};
+use crate::ffi::{WideArg, check, raw_guid};
 
 /// Seconds from 1601, when a `FILETIME` starts, to 1970.
 const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
@@ -191,10 +191,10 @@ impl ImageWriter {
         unsafe { CimCloseStream(stream) }?;
         match std::mem::take(&mut self.left) {
             0 => Ok(()),
-            left => Err(Error::with_detail(
-                codes::E_UNEXPECTED,
-                format!("{} still needs {left} bytes", self.path),
-            )),
+            left => Err(unexpected(format!(
+                "{} still needs {left} bytes",
+                self.path
+            ))),
         }
     }
 
@@ -376,10 +376,6 @@ pub struct MountedImage {
     path: PathBuf,
 }
 
-fn native(id: Guid) -> GUID {
-    GUID::from_u128(id.to_u128())
-}
-
 impl MountedImage {
     /// Mounts the image `name` in `folder`.
     pub fn mount(folder: &Path, name: &str) -> Result<Self> {
@@ -392,7 +388,7 @@ impl MountedImage {
         let (folder_arg, name_arg) = (WideArg::path(folder), WideArg::new(name));
         // SAFETY: the strings and the ID live across the call.
         check(unsafe {
-            CimMountImage(folder_arg.as_ptr(), name_arg.as_ptr(), 0, &native(volume))
+            CimMountImage(folder_arg.as_ptr(), name_arg.as_ptr(), 0, raw_guid(&volume))
         }?)
         .map_err(|error| {
             error.set_detail(format!("could not mount {}", folder.join(name).display()))
@@ -434,7 +430,7 @@ impl MountedImage {
             return Ok(());
         };
         // SAFETY: the ID lives across the call.
-        check(unsafe { CimDismountImage(&native(volume)) }?)
+        check(unsafe { CimDismountImage(raw_guid(&volume)) }?)
     }
 }
 
@@ -470,12 +466,8 @@ pub fn remove_image(folder: &Path, name: &str) -> Result<()> {
         Error::from(error).set_detail(format!("could not remove {}", path.display()))
     };
     let header = std::fs::read(&path).map_err(error)?;
-    let files = content_files(&header).ok_or_else(|| {
-        Error::with_detail(
-            codes::E_INVALIDARG,
-            format!("{} is not an image", path.display()),
-        )
-    })?;
+    let files = content_files(&header)
+        .ok_or_else(|| invalid(format!("{} is not an image", path.display())))?;
     for file in files {
         match std::fs::remove_file(folder.join(file)) {
             Err(failed) if failed.kind() != io::ErrorKind::NotFound => return Err(error(failed)),

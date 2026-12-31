@@ -14,10 +14,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
 use super::{Child, Command, Container, Root, Stdio};
 use crate::computecore::{ComputeSystem, block_on};
+use crate::error::invalid;
+use crate::json::to_json;
 use crate::schema;
 use crate::schema::responses::system::SystemExitStatus;
 use crate::schema::utils::Guid;
@@ -334,10 +336,7 @@ impl LinuxContainerBuilder {
         layers: &[P],
     ) -> Result<LinuxContainer> {
         if vm.machine.guest != Guest::Linux {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                "a Linux container needs a Linux VM",
-            ));
+            return Err(invalid("a Linux container needs a Linux VM"));
         }
         let layers: Vec<_> = layers.iter().map(|path| path.as_ref().to_owned()).collect();
         // Removes what it added if something fails.
@@ -388,7 +387,7 @@ impl LinuxContainerBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let document = serde_json::to_string(&system).expect("ComputeSystem serializes");
+        let document = to_json(&system);
         let system = ComputeSystem::create_async(&self.id, &document).await?;
         Ok(LinuxContainer {
             container: Container {

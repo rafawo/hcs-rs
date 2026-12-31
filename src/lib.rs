@@ -24,12 +24,18 @@ pub mod computenetwork;
 pub mod computestorage;
 #[cfg(windows)]
 mod dll;
+mod error;
 #[cfg(windows)]
 mod ffi;
 #[cfg(windows)]
 pub mod handle;
 #[cfg(windows)]
 pub mod hypervdevicevirtualization;
+
+#[cfg(all(windows, feature = "schema"))]
+mod json;
+#[cfg(windows)]
+mod sync;
 
 #[cfg(feature = "schema")]
 pub mod netschema;

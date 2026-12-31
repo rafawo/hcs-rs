@@ -45,11 +45,13 @@ use std::rc::Rc;
 use windows_sys::Wdk::System::OfflineRegistry::ORHKEY;
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
 use windows_sys::core::PCWSTR;
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, HResult, Result};
 
-use super::import::{self, ImportedLayer, NewFile, Output, Staging, Target, io_error};
+use super::import::{ImportedLayer, Staging, io_error};
+use super::unpack::{NewFile, Output, Target, unpack};
 use crate::cimfs::{BlockImage, FileMetadata, ImageWriter, MountedImage, system_time};
 use crate::dll::{Dll, dll_functions};
+use crate::error::{check_win32, invalid};
 use crate::ffi::WideArg;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
@@ -78,20 +80,13 @@ const HIVES: [(&str, &str); 5] = [
 /// A registry hive in a file, not loaded in the registry.
 struct Hive(ORHKEY);
 
-fn win32(code: WIN32_ERROR, what: impl FnOnce() -> String) -> Result<()> {
-    match code {
-        0 => Ok(()),
-        code => Err(Error::with_detail(HResult::from_win32(code), what())),
-    }
-}
-
 impl Hive {
     fn open(path: &Path) -> Result<Self> {
         let path_arg = WideArg::path(path);
         let mut hive = core::ptr::null_mut();
         // SAFETY: the path lives across the call and `hive` is a valid output.
         let code = unsafe { OROpenHive(path_arg.as_ptr(), &mut hive) }?;
-        win32(code, || {
+        check_win32(code, || {
             format!("could not open the hive {}", path.display())
         })?;
         Ok(Self(hive))
@@ -103,7 +98,7 @@ impl Hive {
         let mut merged = core::ptr::null_mut();
         // SAFETY: both hives are open and `merged` is a valid output.
         let code = unsafe { ORMergeHives(hives.as_ptr(), 2, &mut merged) }?;
-        win32(code, || "could not merge registry hives".to_owned())?;
+        check_win32(code, || "could not merge registry hives".to_owned())?;
         Ok(Self(merged))
     }
 
@@ -111,7 +106,7 @@ impl Hive {
         let path_arg = WideArg::path(path);
         // SAFETY: the hive is open and the path lives across the call.
         let code = unsafe { ORSaveHive(self.0, path_arg.as_ptr(), 10, 0) }?;
-        win32(code, || {
+        check_win32(code, || {
             format!("could not save the hive {}", path.display())
         })
     }
@@ -163,8 +158,8 @@ impl Target for CimLayer<'_> {
             change_time: time(file.info.change_time),
             last_access_time: time(file.info.last_access_time),
             security_descriptor: file.security_descriptor.to_vec(),
-            extended_attributes: file.extended_attributes.clone(),
-            reparse_data: file.reparse_data.clone(),
+            extended_attributes: file.extended_attributes.to_vec(),
+            reparse_data: file.reparse_data.to_vec(),
         };
         let mut image = self.image.borrow_mut();
         if file.info.is_dir() {
@@ -207,10 +202,9 @@ impl Target for CimLayer<'_> {
         let name = components.join("\\");
         match self.parent {
             Parent::None => {
-                return Err(Error::with_detail(
-                    codes::E_INVALIDARG,
-                    format!("{name}: a base layer can't delete files from a parent"),
-                ));
+                return Err(invalid(format!(
+                    "{name}: a base layer can't delete files from a parent"
+                )));
             }
             Parent::Merged(_) => return self.image.borrow_mut().add_tombstone(&name),
             Parent::Forked { .. } => {}
@@ -266,7 +260,7 @@ impl<'a> CimLayer<'a> {
 
     /// Unpacks `archive` and finishes the image.
     fn import(mut self, archive: impl Read) -> Result<ImportedLayer> {
-        let imported = import::unpack(archive, &mut self)?;
+        let imported = unpack(archive, &mut self)?;
         self.add_links()?;
         match self.parent {
             Parent::None => self.finish_base()?,

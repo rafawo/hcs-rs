@@ -22,11 +22,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
 use windows_sys::Win32::System::IO::OVERLAPPED;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Error, Result};
 
+use super::decompressed;
 use super::hash::Sha256;
-use super::import::{decompressed, io_error};
+use super::import::io_error;
+use super::unpack::archive_error;
 use super::{export_sandbox, import_base_layer, import_layer, layer_data};
+use crate::error::invalid;
 use crate::schema::layer_management::LayerData;
 use crate::storage::{self, Sandbox};
 
@@ -97,10 +100,9 @@ fn digest_hex(digest: &str) -> Result<&str> {
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
         })
         .ok_or_else(|| {
-            Error::with_detail(
-                codes::E_INVALIDARG,
-                format!("{digest:?} is not a digest like sha256:<64 lowercase hex digits>"),
-            )
+            invalid(format!(
+                "{digest:?} is not a digest like sha256:<64 lowercase hex digits>"
+            ))
         })
 }
 
@@ -188,10 +190,10 @@ impl LayerStore {
             Some(parent) => self
                 .get(parent.chain_id())?
                 .ok_or_else(|| {
-                    Error::with_detail(
-                        codes::E_INVALIDARG,
-                        format!("the parent layer {} is not in the store", parent.chain_id()),
-                    )
+                    invalid(format!(
+                        "the parent layer {} is not in the store",
+                        parent.chain_id()
+                    ))
                 })?
                 .paths(),
         };
@@ -199,7 +201,7 @@ impl LayerStore {
         self.remove_unfinished(hex)?;
         let path = self.root.join(hex);
         let imported = (|| {
-            let mut tar = Hashed::new(decompressed(archive)?)?;
+            let mut tar = Hashed::new(decompressed(archive).map_err(archive_error)?)?;
             let imported = if parents.is_empty() {
                 import_base_layer(&path, &mut tar)?
             } else {

@@ -21,6 +21,7 @@ use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide;
 
 use super::DeviceInstance;
+use crate::error::{invalid, unexpected};
 
 /// One of the six base address registers of a PCI device
 /// (`HDV_PCI_BAR_SELECTOR`).
@@ -262,7 +263,7 @@ fn bar(raw: HDV_PCI_BAR_SELECTOR) -> Result<PciBar> {
     usize::try_from(raw)
         .ok()
         .and_then(PciBar::from_index)
-        .ok_or_else(|| Error::with_detail(codes::E_INVALIDARG, format!("unknown BAR {raw}")))
+        .ok_or_else(|| invalid(format!("unknown BAR {raw}")))
 }
 
 fn length(length: u64) -> Result<usize> {
@@ -278,8 +279,7 @@ unsafe extern "system" fn initialize<D: PciDevice>(context: *const c_void) -> HR
     unsafe {
         call::<D>(context, |slot| match slot.instance.get() {
             Some(instance) => slot.device.initialize(instance),
-            None => Err(Error::with_detail(
-                codes::E_UNEXPECTED,
+            None => Err(unexpected(
                 "the device was initialized before it was created",
             )),
         })

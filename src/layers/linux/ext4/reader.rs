@@ -100,7 +100,9 @@ impl<R: Read + Seek> Reader<R> {
         if reader.inodes_per_group == 0
             || reader.inode_size < 128
             || reader.inode_size as u64 > reader.block_size
-            || reader.descriptor_size < 32
+            || !reader.inode_size.is_power_of_two()
+            || !(32..=1024).contains(&reader.descriptor_size)
+            || !reader.descriptor_size.is_power_of_two()
         {
             return Err(corrupt("superblock"));
         }
@@ -135,7 +137,7 @@ impl<R: Read + Seek> Reader<R> {
             table |= u64::from(u32_at(descriptor, 40)) << 32;
         }
         let at = index * self.inode_size as u64;
-        let block = self.block(table + at / self.block_size)?;
+        let block = self.block(table.saturating_add(at / self.block_size))?;
         let at = (at % self.block_size) as usize;
         self.parse_inode(number, &block[at..at + self.inode_size])
     }
@@ -144,42 +146,16 @@ impl<R: Read + Seek> Reader<R> {
         let mode = u16_at(bytes, 0);
         let mut block = [0; 60];
         block.copy_from_slice(&bytes[40..100]);
-        let device = || match u32_at(&block, 0) {
-            0 => {
-                let device = u32_at(&block, 4);
-                (device >> 8 & 0xFFF, device & 0xFF | device >> 12 & 0xF_FF00)
-            }
-            device => (device >> 8 & 0xFF, device & 0xFF),
-        };
-        let kind = match mode & S_IFMT {
-            S_IFDIR => Kind::Directory,
-            S_IFREG => Kind::File,
-            S_IFLNK => Kind::Symlink,
-            S_IFCHR => Kind::CharDevice(device().0, device().1),
-            S_IFBLK => Kind::BlockDevice(device().0, device().1),
-            S_IFIFO => Kind::Fifo,
-            S_IFSOCK => Kind::Socket,
-            _ => return Err(corrupt(format!("mode {mode:#o} of inode {number}"))),
-        };
+        let kind = file_kind(mode, &block)
+            .ok_or_else(|| corrupt(format!("mode {mode:#o} of inode {number}")))?;
+        // What the inode has beyond the 128 bytes of ext2's.
         let extra_size = if bytes.len() > 130 {
             usize::from(u16_at(bytes, 128))
         } else {
             0
         };
-        let time = |at: usize, extra: usize| {
-            let low = i64::from(u32_at(bytes, at) as i32);
-            if 128 + extra_size < extra + 4 || bytes.len() < extra + 4 {
-                return UnixTime {
-                    seconds: low,
-                    nanoseconds: 0,
-                };
-            }
-            let extra = u32_at(bytes, extra);
-            UnixTime {
-                seconds: low + (i64::from(extra & 3) << 32),
-                nanoseconds: extra >> 2,
-            }
-        };
+        let inline = 128 + extra_size;
+        let fields = &bytes[..inline.min(bytes.len())];
         let low_and_high = |low: usize, high: usize| {
             u32::from(u16_at(bytes, low)) | u32::from(u16_at(bytes, high)) << 16
         };
@@ -188,12 +164,11 @@ impl<R: Read + Seek> Reader<R> {
             mode: mode & !S_IFMT,
             uid: low_and_high(2, 120),
             gid: low_and_high(24, 122),
-            accessed: time(8, 140),
-            changed: time(12, 132),
-            modified: time(16, 136),
+            accessed: time_at(fields, 8, 140),
+            changed: time_at(fields, 12, 132),
+            modified: time_at(fields, 16, 136),
             xattrs: Vec::new(),
         };
-        let inline = 128 + extra_size;
         if extra_size != 0 && inline + 4 < bytes.len() && u32_at(bytes, inline) == XATTR_MAGIC {
             // Values are found from the first entry.
             let area = &bytes[inline + 4..];
@@ -346,6 +321,42 @@ impl<R: Read + Seek> Reader<R> {
         }
         entries.sort();
         Ok(entries)
+    }
+}
+
+/// What the mode of an inode says it is. The numbers of a device are in its
+/// block field.
+fn file_kind(mode: u16, block: &[u8; 60]) -> Option<Kind> {
+    let (major, minor) = match u32_at(block, 0) {
+        0 => {
+            let device = u32_at(block, 4);
+            (device >> 8 & 0xFFF, device & 0xFF | device >> 12 & 0xF_FF00)
+        }
+        device => (device >> 8 & 0xFF, device & 0xFF),
+    };
+    Some(match mode & S_IFMT {
+        S_IFDIR => Kind::Directory,
+        S_IFREG => Kind::File,
+        S_IFLNK => Kind::Symlink,
+        S_IFCHR => Kind::CharDevice(major, minor),
+        S_IFBLK => Kind::BlockDevice(major, minor),
+        S_IFIFO => Kind::Fifo,
+        S_IFSOCK => Kind::Socket,
+        _ => return None,
+    })
+}
+
+/// The time at `at`. Its nanoseconds, and what a year after 2038 needs, are at
+/// `extra`, if the inode has that field.
+fn time_at(fields: &[u8], at: usize, extra: usize) -> UnixTime {
+    let low = i64::from(u32_at(fields, at) as i32);
+    let extra = match fields.len() >= extra + 4 {
+        true => u32_at(fields, extra),
+        false => 0,
+    };
+    UnixTime {
+        seconds: low + (i64::from(extra & 3) << 32),
+        nanoseconds: extra >> 2,
     }
 }
 

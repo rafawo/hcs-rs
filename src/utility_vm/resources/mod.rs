@@ -20,19 +20,21 @@ mod shares;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, MutexGuard, PoisonError};
+use std::sync::{Arc, MutexGuard};
 
-use serde::Serialize;
 use serde_json::Value;
 use winerror_rs::{Error, Result, codes};
 
 use super::Machine;
 use crate::computecore::{block_on, grant_vm_access, revoke_vm_access};
+use crate::error::invalid;
+use crate::json::{to_json, to_value};
 use crate::schema;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::utils::Guid;
+use crate::sync::lock;
 use disks::{Disks, Pmem};
 use shares::ShareNames;
 
@@ -65,20 +67,12 @@ impl Devices {
     }
 }
 
-fn invalid(detail: String) -> Error {
-    Error::with_detail(codes::E_INVALIDARG, detail)
-}
-
-pub(super) fn value(document: &impl Serialize) -> Value {
-    serde_json::to_value(document).expect("schema documents serialize")
-}
-
 pub(super) fn guest_request(
     request_type: ModifyRequestType,
     resource_type: ModifyResourceType,
     settings: Value,
 ) -> Value {
-    value(&GuestModifySettingRequest {
+    to_value(&GuestModifySettingRequest {
         resource_type,
         request_type,
         settings,
@@ -159,7 +153,7 @@ impl Resources {
     }
 
     pub(super) async fn modify(&self, request: &ModifySettingRequest) -> Result<()> {
-        let request = serde_json::to_string(request).expect("requests serialize");
+        let request = to_json(request);
         self.machine.system.modify_async(&request).await
     }
 
@@ -298,7 +292,7 @@ impl Drop for Resources {
 
 impl Machine {
     fn devices(&self) -> MutexGuard<'_, Devices> {
-        self.devices.lock().unwrap_or_else(PoisonError::into_inner)
+        lock(&self.devices)
     }
 
     /// Returns what removes `key`, if this was its last user.

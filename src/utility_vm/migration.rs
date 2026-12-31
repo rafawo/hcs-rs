@@ -10,11 +10,12 @@
 
 use std::os::windows::io::{AsSocket, BorrowedSocket};
 
-use serde::Serialize;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
 use super::{UtilityVm, UtilityVmBuilder};
 use crate::computecore::{LIVE_MIGRATION_SOCKET, Operation, OperationFuture, block_on};
+use crate::error::unexpected;
+use crate::json::to_json;
 use crate::schema::migration::{
     CompatibilityInfo, MigrationFinalOperation, MigrationFinalizedOptions,
     MigrationInitializeOptions, MigrationMemoryTransport, MigrationNetworkSettings,
@@ -25,14 +26,6 @@ use crate::schema::responses::system::Properties;
 /// Both sides must name the same one. Each migration has its own connection,
 /// so there is only one.
 const SESSION: u32 = 1;
-
-fn json(document: &impl Serialize) -> String {
-    serde_json::to_string(document).expect("migration options serialize")
-}
-
-fn invalid(what: &str) -> Error {
-    Error::with_detail(codes::E_UNEXPECTED, what)
-}
 
 fn options(origin: MigrationOrigin) -> MigrationInitializeOptions {
     MigrationInitializeOptions {
@@ -120,9 +113,9 @@ impl UtilityVm {
             .ok()
             .and_then(|mut properties| properties.property_responses.remove(QUERY))
             .and_then(|response| serde_json::from_value(response.response?).ok())
-            .ok_or_else(|| invalid("HCS returned no compatibility information"))?;
+            .ok_or_else(|| unexpected("HCS returned no compatibility information"))?;
         self.system()
-            .initialize_live_migration_on_source_async(Some(&json(&options(
+            .initialize_live_migration_on_source_async(Some(&to_json(&options(
                 MigrationOrigin::Source,
             ))))
             .await?;
@@ -133,7 +126,7 @@ impl UtilityVm {
     /// done. The VM is paused when it returns.
     pub fn send(&self, connection: &impl AsSocket) -> Result<()> {
         let system = self.system();
-        let options = json(&session());
+        let options = to_json(&session());
         block_on(with_socket(connection.as_socket(), |operation| {
             system.start_live_migration_on_source_with(operation, Some(&options))
         })?)?;
@@ -145,7 +138,7 @@ impl UtilityVm {
     /// source over `connection`, which must stay open until this is done.
     pub fn receive(&self, connection: &impl AsSocket) -> Result<()> {
         let system = self.system();
-        let options = json(&StartOptions {
+        let options = to_json(&StartOptions {
             destination_migration_options: Some(session()),
         });
         block_on(with_socket(connection.as_socket(), |operation| {
@@ -159,7 +152,7 @@ impl UtilityVm {
             origin: Some(origin),
         };
         self.system()
-            .start_live_migration_transfer(Some(&json(&options)))
+            .start_live_migration_transfer(Some(&to_json(&options)))
     }
 
     /// Ends the migration on this side. After a transfer that worked on both
@@ -174,6 +167,7 @@ impl UtilityVm {
             origin: Some(origin),
             finalized_operation: Some(end),
         };
-        self.system().finalize_live_migration(Some(&json(&options)))
+        self.system()
+            .finalize_live_migration(Some(&to_json(&options)))
     }
 }

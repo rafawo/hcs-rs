@@ -41,7 +41,7 @@ mod vhd;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, BufWriter, Read, Seek, Write};
+use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use tar::EntryType;
@@ -112,13 +112,7 @@ pub fn import_layer(disk: &Path, archive: impl Read) -> Result<ImportedLinuxLaye
 }
 
 fn write_disk(file: File, archive: impl Read) -> io::Result<ImportedLinuxLayer> {
-    let mut archive = BufReader::with_capacity(1 << 16, archive);
-    let gzip = archive.fill_buf()?.starts_with(&[0x1F, 0x8B]);
-    let archive: Box<dyn Read + '_> = if gzip {
-        Box::new(flate2::read::MultiGzDecoder::new(archive))
-    } else {
-        Box::new(archive)
-    };
+    let archive = super::decompressed(archive)?;
     let disk = BufWriter::with_capacity(1 << 20, file);
     let (mut imported, size, mut disk) = write_ext4(disk, archive)?;
     disk.write_all(&vhd::footer(size))?;
@@ -166,48 +160,18 @@ fn add_entry<W: Write + Seek>(
         *layer.metadata_mut(Writer::<W>::ROOT) = metadata;
         return Ok(());
     };
-    let mut parent = Writer::<W>::ROOT;
-    for &component in parents {
-        parent = match layer.lookup(parent, component) {
-            Some(node) if layer.is_directory(node) => node,
-            // A path never goes through a link, which could lead anywhere.
-            Some(node) if !layer.is_whiteout(node) => {
-                return Err(invalid("its parent is not a directory"));
-            }
-            _ => {
-                let metadata = Metadata {
-                    mode: 0o755,
-                    modified: metadata.modified,
-                    accessed: metadata.modified,
-                    changed: metadata.modified,
-                    ..Metadata::default()
-                };
-                new_directory(layer, parent, component, metadata)?
-            }
-        };
-    }
-
+    let parent = parent_folder(layer, parents, metadata.modified)?;
     if name == OPAQUE_WHITEOUT {
         make_opaque(layer.metadata_mut(parent));
         imported.deleted += 1;
         return Ok(());
     }
     if let Some(deleted) = name.strip_prefix(WHITEOUT_PREFIX) {
-        if deleted.starts_with(WHITEOUT_PREFIX) {
-            // Other records of aufs, which no layer needs.
-            return Ok(());
+        // Other records of aufs start with it twice. No layer needs them.
+        if !deleted.starts_with(WHITEOUT_PREFIX) {
+            delete(layer, parent, deleted)?;
+            imported.deleted += 1;
         }
-        match layer.lookup(parent, deleted) {
-            // The same archive has a new directory with that name, which must
-            // not show what the layers below have in theirs.
-            Some(node) if layer.is_directory(node) => make_opaque(layer.metadata_mut(node)),
-            Some(_) => {}
-            None => {
-                let whiteout = layer.special(Metadata::default(), WHITEOUT);
-                layer.link(parent, deleted, whiteout)?;
-            }
-        }
-        imported.deleted += 1;
         return Ok(());
     }
 
@@ -271,6 +235,50 @@ fn add_entry<W: Write + Seek>(
     };
     layer.link(parent, name, node)?;
     imported.files += 1;
+    Ok(())
+}
+
+/// Finds the folder `path`, and adds what is missing of it.
+fn parent_folder<W: Write + Seek>(
+    layer: &mut Writer<W>,
+    path: &[&[u8]],
+    modified: UnixTime,
+) -> io::Result<usize> {
+    let mut parent = Writer::<W>::ROOT;
+    for &component in path {
+        parent = match layer.lookup(parent, component) {
+            Some(node) if layer.is_directory(node) => node,
+            // A path never goes through a link, which could lead anywhere.
+            Some(node) if !layer.is_whiteout(node) => {
+                return Err(invalid("its parent is not a directory"));
+            }
+            _ => {
+                let metadata = Metadata {
+                    mode: 0o755,
+                    modified,
+                    accessed: modified,
+                    changed: modified,
+                    ..Metadata::default()
+                };
+                new_directory(layer, parent, component, metadata)?
+            }
+        };
+    }
+    Ok(parent)
+}
+
+/// Hides `name`, which a layer below has.
+fn delete<W: Write + Seek>(layer: &mut Writer<W>, parent: usize, name: &[u8]) -> io::Result<()> {
+    match layer.lookup(parent, name) {
+        // The same archive has a new directory with that name, which must
+        // not show what the layers below have in theirs.
+        Some(node) if layer.is_directory(node) => make_opaque(layer.metadata_mut(node)),
+        Some(_) => {}
+        None => {
+            let whiteout = layer.special(Metadata::default(), WHITEOUT);
+            layer.link(parent, name, whiteout)?;
+        }
+    }
     Ok(())
 }
 
