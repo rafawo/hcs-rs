@@ -140,13 +140,46 @@ fn runs_a_hyper_v_isolated_container() {
         .create_in(&vm, &second_sandbox, &top.layer_data().unwrap())
         .unwrap();
     second.start().unwrap();
+
+    // What the first one changed becomes a layer, which another container in
+    // the VM runs on.
+    let status = container
+        .command("cmd")
+        .raw_arg(r"/c echo made in a VM> C:\made.txt")
+        .user("ContainerAdministrator")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    // Shut down cleanly, so the changes are all on disk.
+    container.shutdown().unwrap();
+    container.wait(Some(TIMEOUT)).unwrap();
     container.close().unwrap();
+    let layer = store.commit(&sandbox, &top).unwrap();
+    let made = std::fs::read(layer.path().join(r"Files\made.txt")).unwrap();
+    assert_eq!(text(&made), "made in a VM");
+    let third_sandbox = layer.create_sandbox(&dir.join("third.vhdx")).unwrap();
+    let third = Container::builder(&format!("{id}-third"))
+        .create_in(&vm, &third_sandbox, &layer.layer_data().unwrap())
+        .unwrap();
+    third.start().unwrap();
+    let output = third
+        .command("cmd")
+        .raw_arg(r"/c type C:\made.txt & if exist C:\Windows\System32\cmd.exe echo base")
+        .output()
+        .unwrap();
+    println!("on the new layer: {output:?}");
+    let output = text(&output.stdout);
+    assert!(output.starts_with("made in a VM"), "{output}");
+    assert!(output.ends_with("base"), "{output}");
+    third.close().unwrap();
+
     // It keeps the VM running.
     drop(vm);
     nat.check(&second);
     second.close().unwrap();
     nat.delete();
     assert!(ComputeSystem::open(&id).is_err());
+    store.remove(&layer).unwrap();
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
