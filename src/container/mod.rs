@@ -66,7 +66,7 @@ use crate::schema::layer_management::LayerData;
 use crate::schema::responses::system::SystemExitStatus;
 use crate::schema::utils::Guid;
 use crate::storage::{MountedSandbox, Sandbox};
-use crate::utility_vm::{Resources, UtilityVm};
+use crate::utility_vm::{Guest, Resources, UtilityVm};
 
 pub use command::{Child, Command, ExitStatus, Output, Stdio};
 
@@ -231,6 +231,12 @@ impl ContainerBuilder {
         sandbox: &Sandbox,
         layers: &LayerData,
     ) -> Result<Container> {
+        if vm.machine.guest != Guest::Windows {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "a Windows container needs a Windows VM",
+            ));
+        }
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
         let qos = self.container.storage.qos.take();

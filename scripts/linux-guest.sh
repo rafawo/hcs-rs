@@ -1,0 +1,51 @@
+#!/usr/bin/env bash
+# Builds the Linux guest that tests/virtual_machine.rs boots: `kernel` and
+# `initrd.img`, in the folder given as the only argument. Runs on Linux, and
+# needs Docker, Go, a C compiler, make, cpio and unzip.
+#
+# On Windows, set HCS_RS_LINUX_GUEST to the folder to run the Linux tests.
+set -euo pipefail
+
+# The kernel that WSL 2 uses, from the feed that WSL's own build uses.
+kernel=6.18.64.2-1
+feed=https://pkgs.dev.azure.com/shine-oss/wsl/_packaging/WslDependencies/nuget/v3/flat2
+# Microsoft's guest agent for Linux is part of hcsshim.
+hcsshim=59f2424f25284ce444e9d04e6751781b8a33caa9
+alpine=alpine:3.22
+
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+cd "$work"
+
+curl -fsSL --retry 3 -o kernel.zip \
+    "$feed/microsoft.wsl.kernel/$kernel/microsoft.wsl.kernel.$kernel.nupkg"
+sha256sum kernel.zip
+unzip -q kernel.zip -d package
+find package -type f -exec ls -l {} +
+cp "$(find package -type f -path '*x64*' -name kernel)" "$out/kernel"
+
+docker build -q -t hcs-rs-linux-guest - <<EOF
+FROM $alpine
+RUN apk add --no-cache runc e2fsprogs
+EOF
+container=$(docker create hcs-rs-linux-guest)
+docker export "$container" | gzip > base.tar.gz
+docker rm "$container" > /dev/null
+
+git init -q hcsshim
+git -C hcsshim fetch -q --depth 1 https://github.com/microsoft/hcsshim "$hcsshim"
+git -C hcsshim checkout -q FETCH_HEAD
+make -C hcsshim BASE="$work/base.tar.gz" out/initrd.img
+cp hcsshim/out/initrd.img "$out/"
+
+cat > "$out/SOURCES.txt" <<EOF
+kernel: Microsoft.WSL.Kernel $kernel (GPL-2.0). Its source and configuration
+  (Microsoft/config-wsl) are the tag linux-msft-wsl-${kernel%-*} of
+  https://github.com/microsoft/WSL2-Linux-Kernel
+initrd.img: $alpine with runc and e2fsprogs
+  (https://gitlab.alpinelinux.org/alpine/aports), and the guest agent from
+  https://github.com/microsoft/hcsshim at $hcsshim (MIT)
+EOF
+ls -l "$out"

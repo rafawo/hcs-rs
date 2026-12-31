@@ -42,6 +42,9 @@
 //! # }
 //! ```
 //!
+//! [`UtilityVm::linux`] boots a Linux kernel instead, and runs commands in
+//! it. Containers can't be created in one yet.
+//!
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
 
@@ -69,7 +72,7 @@ use crate::schema::virtual_machines::resources::storage::{
     Attachment, Scsi, VirtualSmb, VirtualSmbShare,
 };
 use crate::schema::virtual_machines::resources::{
-    Chipset, HvSocket, Uefi, UefiBootDevice, UefiBootEntry,
+    Chipset, ComPort, HvSocket, LinuxKernelDirect, Uefi, UefiBootDevice, UefiBootEntry,
 };
 use crate::schema::virtual_machines::{Devices, GuestConnection};
 
@@ -82,16 +85,23 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 /// ID only has to be the same everywhere.
 const SCSI_CONTROLLER: &str = "df6d0690-79e5-55b6-a5ec-c1e2f77f580a";
 
+/// Finding that there is no serial port takes the kernel a while.
+const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
+const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200";
+
 /// Administrators and the system can listen on the VM's Hyper-V sockets.
 const HV_SOCKET_ACCESS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
 
-/// How to create a [`UtilityVm`]. Start with [`UtilityVm::windows`].
+/// How to create a [`UtilityVm`]. Start with [`UtilityVm::windows`] or
+/// [`UtilityVm::linux`].
 #[derive(Debug, Clone)]
 #[must_use = "a builder does nothing until `create` is called"]
 pub struct UtilityVmBuilder {
     id: String,
     owner: String,
-    scratch: PathBuf,
+    guest: Guest,
+    /// The files the VM opens.
+    files: Vec<PathBuf>,
     machine: schema::VirtualMachine,
 }
 
@@ -117,6 +127,24 @@ impl UtilityVmBuilder {
         self
     }
 
+    /// Connects the VM's serial port to the named pipe `pipe`, such as
+    /// `\\.\pipe\vm-console`, for its boot messages. The VM creates the
+    /// pipe when it starts; connect to it then.
+    pub fn console_pipe(mut self, pipe: &str) -> Self {
+        let port = ComPort {
+            named_pipe: pipe.to_owned(),
+            ..ComPort::default()
+        };
+        self.machine.devices.com_ports.insert(0, port);
+        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
+            let line = &mut kernel.kernel_cmd_line;
+            *line = line
+                .replace(NO_SERIAL_PORT, SERIAL_PORT)
+                .replace(" quiet ", " ");
+        }
+        self
+    }
+
     /// Changes the VM's document directly, for what the other methods don't
     /// cover.
     pub fn configure(mut self, change: impl FnOnce(&mut schema::VirtualMachine)) -> Self {
@@ -131,7 +159,13 @@ impl UtilityVmBuilder {
 
     /// Creates the VM as [`create`](Self::create) does.
     pub async fn create_async(self) -> Result<UtilityVm> {
-        grant_vm_access(&self.id, &self.scratch)?;
+        for file in &self.files {
+            grant_vm_access(&self.id, file)?;
+        }
+        let disks = match self.guest {
+            Guest::Windows => BTreeSet::from([0]),
+            Guest::Linux => BTreeSet::new(),
+        };
         let system = schema::ComputeSystem {
             owner: self.owner,
             virtual_machine: Some(self.machine),
@@ -145,25 +179,59 @@ impl UtilityVmBuilder {
                 id: self.id,
                 system,
                 shares: AtomicU32::new(0),
-                disks: Mutex::new(BTreeSet::from([0])),
+                guest: self.guest,
+                disks: Mutex::new(disks),
                 namespaces: Mutex::default(),
             }),
         })
     }
 }
 
+/// The operating system in a VM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Guest {
+    Windows,
+    Linux,
+}
+
 /// What a [`UtilityVm`] shares with the containers in it.
 #[derive(Debug)]
 pub(crate) struct Machine {
     pub(crate) id: String,
+    pub(crate) guest: Guest,
     pub(crate) system: ComputeSystem,
     /// How many shares were added, to name the next one.
     shares: AtomicU32,
-    /// The numbers (LUNs) in use on the SCSI controller. 0 is the VM's own
-    /// disk.
+    /// The numbers (LUNs) in use on the SCSI controller. 0 is a Windows
+    /// VM's own disk.
     disks: Mutex<BTreeSet<u32>>,
     /// The network namespaces that containers use.
     namespaces: Mutex<HashMap<Guid, resources::Namespace>>,
+}
+
+fn default_topology() -> Topology {
+    let processors = std::thread::available_parallelism().map_or(1, usize::from);
+    Topology {
+        memory: Memory {
+            size_in_mb: 1024,
+            allow_overcommit: true,
+            enable_hot_hint: true,
+            ..Memory::default()
+        },
+        processor: Processor {
+            count: processors.min(2) as u32,
+            ..Processor::default()
+        },
+    }
+}
+
+fn default_sockets() -> HvSocket {
+    HvSocket {
+        hvsocket_config: HvSocketSystemConfig {
+            default_bind_security_descriptor: Some(HV_SOCKET_ACCESS.to_owned()),
+            ..HvSocketSystemConfig::default()
+        },
+    }
 }
 
 impl Machine {
@@ -212,7 +280,6 @@ impl UtilityVm {
     /// [`prepare_utility_vm_image`]: crate::storage::prepare_utility_vm_image
     /// [`create_utility_vm_scratch`]: crate::storage::create_utility_vm_scratch
     pub fn windows(id: &str, utility_vm: &Path, scratch: &Path) -> UtilityVmBuilder {
-        let processors = std::thread::available_parallelism().map_or(1, usize::from);
         let mut machine = schema::VirtualMachine {
             stop_on_reset: true,
             chipset: Chipset {
@@ -226,18 +293,7 @@ impl UtilityVm {
                 }),
                 ..Chipset::default()
             },
-            compute_topology: Topology {
-                memory: Memory {
-                    size_in_mb: 1024,
-                    allow_overcommit: true,
-                    enable_hot_hint: true,
-                    ..Memory::default()
-                },
-                processor: Processor {
-                    count: processors.min(2) as u32,
-                    ..Processor::default()
-                },
-            },
+            compute_topology: default_topology(),
             devices: Devices {
                 scsi: HashMap::from([(
                     SCSI_CONTROLLER.to_owned(),
@@ -251,12 +307,7 @@ impl UtilityVm {
                         )]),
                     },
                 )]),
-                hvsocket: Some(HvSocket {
-                    hvsocket_config: HvSocketSystemConfig {
-                        default_bind_security_descriptor: Some(HV_SOCKET_ACCESS.to_owned()),
-                        ..HvSocketSystemConfig::default()
-                    },
-                }),
+                hvsocket: Some(default_sockets()),
                 virtual_smb: Some(VirtualSmb {
                     // The name the boot loader looks for.
                     shares: vec![VirtualSmbShare {
@@ -287,7 +338,52 @@ impl UtilityVm {
         UtilityVmBuilder {
             id: id.to_owned(),
             owner: "hcs-rs".to_owned(),
-            scratch: scratch.to_owned(),
+            guest: Guest::Windows,
+            files: vec![scratch.to_owned()],
+            machine,
+        }
+    }
+
+    /// Describes a Linux VM, which needs Windows Server 2022 or newer. No
+    /// other compute system can have the same `id` at the same time.
+    ///
+    /// `kernel` is a Linux kernel with the Hyper-V drivers built in, such as
+    /// WSL 2's. `initrd` is the VM's file system, loaded into memory: any
+    /// Linux distribution's, plus Microsoft's guest agent for Linux
+    /// (`/init` and `/bin/gcs`), which hcsshim's repository builds.
+    pub fn linux(id: &str, kernel: &Path, initrd: &Path) -> UtilityVmBuilder {
+        let kernel_direct = LinuxKernelDirect {
+            kernel_file_path: kernel.display().to_string(),
+            init_rd_path: initrd.display().to_string(),
+            // What comes after `--` is for `/init`: the agent to run.
+            kernel_cmd_line: format!(
+                "{NO_SERIAL_PORT} panic=-1 quiet pci=off brd.rd_nr=0 pmtmr=0 -- \
+                 /bin/gcs -v4 -log-format text -loglevel info"
+            ),
+        };
+        let machine = schema::VirtualMachine {
+            stop_on_reset: true,
+            chipset: Chipset {
+                linux_kernel_direct: Some(kernel_direct),
+                ..Chipset::default()
+            },
+            compute_topology: default_topology(),
+            devices: Devices {
+                scsi: HashMap::from([(SCSI_CONTROLLER.to_owned(), Scsi::default())]),
+                hvsocket: Some(default_sockets()),
+                ..Devices::default()
+            },
+            guest_connection: Some(GuestConnection {
+                use_vsock: true,
+                use_connected_suspend: true,
+            }),
+            ..schema::VirtualMachine::default()
+        };
+        UtilityVmBuilder {
+            id: id.to_owned(),
+            owner: "hcs-rs".to_owned(),
+            guest: Guest::Linux,
+            files: vec![kernel.to_owned(), initrd.to_owned()],
             machine,
         }
     }
@@ -312,11 +408,15 @@ impl UtilityVm {
         self.system().start_async(None).await
     }
 
-    /// Prepares to run `program` in the VM itself, outside its containers. It
-    /// runs as `NT AUTHORITY\SYSTEM`, because the VM has no accounts of its
-    /// own to log on.
+    /// Prepares to run `program` in the VM itself, outside its containers. In
+    /// a Windows VM it runs as `NT AUTHORITY\SYSTEM`, because the VM has no
+    /// accounts of its own to log on. In a Linux VM it runs as root, and
+    /// starts in `/`.
     pub fn command(&self, program: &str) -> Command<'_> {
-        Command::new(self.system(), program).user(r"NT AUTHORITY\SYSTEM")
+        match self.machine.guest {
+            Guest::Windows => Command::new(self.system(), program).user(r"NT AUTHORITY\SYSTEM"),
+            Guest::Linux => Command::linux(self.system(), program),
+        }
     }
 
     /// Stops the VM at once, with everything in it.

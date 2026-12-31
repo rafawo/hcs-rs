@@ -104,12 +104,30 @@ impl<'a> Command<'a> {
         }
     }
 
+    /// A command for a Linux guest, which gets its arguments as a list.
+    pub(crate) fn linux(system: &'a ComputeSystem, program: &str) -> Self {
+        Self {
+            system,
+            parameters: ProcessParameters {
+                command_args: vec![program.to_owned()],
+                working_directory: "/".to_owned(),
+                ..ProcessParameters::default()
+            },
+            stdout: None,
+            stderr: None,
+        }
+    }
+
     /// Adds an argument, quoted if needed.
     ///
     /// `cmd /c` doesn't parse its command the usual way; use
     /// [`raw_arg`](Self::raw_arg) for one with quotes.
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
-        push_arg(&mut self.parameters.command_line, arg.as_ref());
+        if self.parameters.command_args.is_empty() {
+            push_arg(&mut self.parameters.command_line, arg.as_ref());
+        } else {
+            self.parameters.command_args.push(arg.as_ref().to_owned());
+        }
         self
     }
 
@@ -120,6 +138,9 @@ impl<'a> Command<'a> {
 
     /// Adds text to the command line as it is, after a space.
     pub fn raw_arg(mut self, text: &str) -> Self {
+        if !self.parameters.command_args.is_empty() {
+            return self.arg(text);
+        }
         self.parameters.command_line.push(' ');
         self.parameters.command_line.push_str(text);
         self

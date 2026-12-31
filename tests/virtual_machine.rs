@@ -20,12 +20,14 @@ mod common;
 mod nat;
 
 use std::io::{Read, Write};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use common::{nanoserver, temp_dir};
 use hcs_rs::computecore::ComputeSystem;
-use hcs_rs::container::Container;
+use hcs_rs::container::{Container, Stdio};
 use hcs_rs::layers::LayerStore;
+use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
 use hcs_rs::utility_vm::UtilityVm;
 use nat::Nat;
 
@@ -64,8 +66,6 @@ fn starts_a_machine_without_disks() {
 /// A Windows utility VM from Nano Server, and a container in it.
 #[test]
 fn runs_a_hyper_v_isolated_container() {
-    use hcs_rs::sockets::NamedPipeListener;
-
     let dir = temp_dir("utility-vm");
     let store = LayerStore::open(&dir.join("layers")).unwrap();
     let mut top = None;
@@ -121,7 +121,7 @@ fn runs_a_hyper_v_isolated_container() {
     let child = container
         .command("cmd")
         .raw_arg(r"/c findstr host < \\.\pipe\host")
-        .stdout(hcs_rs::container::Stdio::Piped)
+        .stdout(Stdio::Piped)
         .spawn()
         .unwrap();
     let mut stream = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
@@ -149,4 +149,69 @@ fn runs_a_hyper_v_isolated_container() {
     assert!(ComputeSystem::open(&id).is_err());
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Where the kernel and initrd for Linux VMs are, or `None` to skip.
+fn linux_guest() -> Option<PathBuf> {
+    let folder = std::env::var_os("HCS_RS_LINUX_GUEST").map(PathBuf::from);
+    if folder.is_none() {
+        println!("skipped: HCS_RS_LINUX_GUEST is not set");
+    }
+    folder
+}
+
+#[test]
+fn runs_commands_in_a_linux_vm() {
+    let Some(guest) = linux_guest() else { return };
+    let id = format!("hcs-rs-test-linux-{}", std::process::id());
+    let pipe = format!(r"\\.\pipe\{id}");
+    let vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"))
+        .console_pipe(&pipe)
+        .create()
+        .unwrap();
+    // Its boot messages, in case it doesn't start.
+    let console = std::thread::spawn(move || {
+        let mut stream = match NamedPipeStream::connect(&pipe, TIMEOUT) {
+            Ok(stream) => stream,
+            Err(error) => return println!("no console: {error}"),
+        };
+        let mut buffer = [0; 4096];
+        while let Ok(len @ 1..) = stream.read(&mut buffer) {
+            print!("{}", String::from_utf8_lossy(&buffer[..len]));
+        }
+    });
+    let started = std::time::Instant::now();
+    vm.start().unwrap();
+    println!("the VM started in {:?}", started.elapsed());
+
+    let output = vm.command("uname").arg("-a").output().unwrap();
+    println!("{output:?}");
+    assert!(text(&output.stdout).starts_with("Linux "));
+
+    let output = vm
+        .command("sh")
+        .args(["-c", "echo \"$GREETING from $PWD\"; echo oops >&2; exit 7"])
+        .env("GREETING", "hello")
+        .env("PATH", "/bin:/usr/bin")
+        .current_dir("/tmp")
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "hello from /tmp");
+    assert_eq!(text(&output.stderr), "oops");
+    assert_eq!(output.status.code(), 7);
+
+    let mut child = vm
+        .command("sort")
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    let stdin = child.stdin.as_mut().unwrap();
+    stdin.write_all(b"two\none\n").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(text(&output.stdout), "one\ntwo");
+
+    vm.close().unwrap();
+    console.join().unwrap();
 }
