@@ -285,9 +285,11 @@ impl UtilityVm {
         self.system().start_async(None).await
     }
 
-    /// Prepares to run `program` in the VM itself, outside its containers.
+    /// Prepares to run `program` in the VM itself, outside its containers. It
+    /// runs as `NT AUTHORITY\SYSTEM`, because the VM has no accounts of its
+    /// own to log on.
     pub fn command(&self, program: &str) -> Command<'_> {
-        Command::new(self.system(), program)
+        Command::new(self.system(), program).user(r"NT AUTHORITY\SYSTEM")
     }
 
     /// Stops the VM at once, with everything in it.
