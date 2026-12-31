@@ -30,6 +30,8 @@ storage = ["schema", "dep:virtdisk-rs"]
 layers = ["storage", "dep:tar", "dep:flate2"]
 # CimFS images, and Windows layers in them. Windows Server 2025 only.
 cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
+# Pulling images from registries into layer stores. Adds dkreg.
+pull = ["layers", "dep:dkreg"]
 # Windows containers, process isolated or in utility VMs, and the commands run
 # in them. Windows only.
 containers = ["storage"]
@@ -51,6 +53,7 @@ tokio = ["dep:tokio"]
 bitflags = "2"
 base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
+dkreg = { version = "0.1", optional = true }
 flate2 = { version = "1", optional = true }
 hex = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

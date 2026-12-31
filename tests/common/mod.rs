@@ -20,6 +20,7 @@ pub fn temp_dir(name: &str) -> PathBuf {
 
 /// Nano Server from the Microsoft Container Registry (about 120 MB),
 /// downloaded once for the tests that use it.
+#[cfg(windows)]
 pub fn nanoserver() -> &'static dkreg::StoredImage {
     use dkreg::{Client, ImageRef, ImageStore, Platform};
     use std::sync::OnceLock;
