@@ -125,40 +125,59 @@ impl UtilityVm {
     /// Sends the VM over `connection`, which must stay open until this is
     /// done. The VM is paused when it returns.
     pub fn send(&self, connection: &impl AsSocket) -> Result<()> {
+        block_on(self.send_async(connection))
+    }
+
+    /// Sends the VM as [`send`](Self::send) does.
+    pub async fn send_async(&self, connection: &impl AsSocket) -> Result<()> {
         let system = self.system();
         let options = to_json(&session());
-        block_on(with_socket(connection.as_socket(), |operation| {
+        with_socket(connection.as_socket(), |operation| {
             system.start_live_migration_on_source_with(operation, Some(&options))
-        })?)?;
-        self.transfer(MigrationOrigin::Source)
+        })?
+        .await?;
+        self.transfer(MigrationOrigin::Source).await
     }
 
     /// Starts a VM that was created with
     /// [`migrated_from`](UtilityVmBuilder::migrated_from) by receiving the
     /// source over `connection`, which must stay open until this is done.
     pub fn receive(&self, connection: &impl AsSocket) -> Result<()> {
+        block_on(self.receive_async(connection))
+    }
+
+    /// Receives the VM as [`receive`](Self::receive) does.
+    pub async fn receive_async(&self, connection: &impl AsSocket) -> Result<()> {
         let system = self.system();
         let options = to_json(&StartOptions {
             destination_migration_options: Some(session()),
         });
-        block_on(with_socket(connection.as_socket(), |operation| {
+        with_socket(connection.as_socket(), |operation| {
             system.start_with(operation, Some(&options))
-        })?)?;
-        self.transfer(MigrationOrigin::Destination)
+        })?
+        .await?;
+        self.transfer(MigrationOrigin::Destination).await
     }
 
-    fn transfer(&self, origin: MigrationOrigin) -> Result<()> {
+    async fn transfer(&self, origin: MigrationOrigin) -> Result<()> {
         let options = MigrationTransferOptions {
             origin: Some(origin),
         };
         self.system()
-            .start_live_migration_transfer(Some(&to_json(&options)))
+            .start_live_migration_transfer_async(Some(&to_json(&options)))
+            .await
     }
 
     /// Ends the migration on this side. After a transfer that worked on both
     /// sides, stop the VM on the source, then resume it on the destination.
     /// After one that failed, do it the other way around.
     pub fn finish_migration(&self, end: MigrationFinalOperation) -> Result<()> {
+        block_on(self.finish_migration_async(end))
+    }
+
+    /// Ends the migration as [`finish_migration`](Self::finish_migration)
+    /// does.
+    pub async fn finish_migration_async(&self, end: MigrationFinalOperation) -> Result<()> {
         let origin = match self.machine.destination {
             true => MigrationOrigin::Destination,
             false => MigrationOrigin::Source,
@@ -168,6 +187,7 @@ impl UtilityVm {
             finalized_operation: Some(end),
         };
         self.system()
-            .finalize_live_migration(Some(&to_json(&options)))
+            .finalize_live_migration_async(Some(&to_json(&options)))
+            .await
     }
 }

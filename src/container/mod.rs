@@ -9,7 +9,7 @@
 //! Running containers, and commands in them.
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! # fn layers() -> hcs_rs::schema::layer_management::LayerData { todo!() }
 //! use std::path::Path;
 //!
@@ -360,14 +360,24 @@ impl Container {
 
     /// Changes the most memory the running container can use, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
-        let update = system::update(self.system(), "Container/Memory/SizeInMB", &size);
-        block_on(update)
+        block_on(self.set_memory_mb_async(size))
+    }
+
+    /// Changes the memory as [`set_memory_mb`](Self::set_memory_mb) does.
+    pub async fn set_memory_mb_async(&self, size: u64) -> Result<()> {
+        system::update(self.system(), "Container/Memory/SizeInMB", &size).await
     }
 
     /// Changes the processor limits of the running container. Set one of
     /// the fields: HCS takes only one.
     pub fn set_processor_limits(&self, limits: &Processor) -> Result<()> {
-        block_on(system::update(self.system(), "Container/Processor", limits))
+        block_on(self.set_processor_limits_async(limits))
+    }
+
+    /// Changes the limits as
+    /// [`set_processor_limits`](Self::set_processor_limits) does.
+    pub async fn set_processor_limits_async(&self, limits: &Processor) -> Result<()> {
+        system::update(self.system(), "Container/Processor", limits).await
     }
 
     /// Keeps the container's processes on some of the host's processors: a
@@ -423,21 +433,34 @@ impl Container {
         self.close_inner()
     }
 
+    /// Closes the container as [`close`](Self::close) does, but waits for it
+    /// to stop as long as it takes.
+    pub async fn close_async(mut self) -> Result<()> {
+        let stopped = match self.terminate_async().await {
+            Ok(()) => self.wait_async().await.map(drop),
+            error => error,
+        };
+        stopped.and(self.unmount().await)
+    }
+
     fn close_inner(&mut self) -> Result<()> {
         if self.system.is_none() {
             return Ok(());
         }
-        // The sandbox is in use until the container stopped.
         let stopped = self
             .terminate()
             .and_then(|()| self.wait(Some(CLOSE_TIMEOUT)).map(drop));
+        stopped.and(block_on(self.unmount()))
+    }
+
+    /// The last step, since the container uses the sandbox until it stopped.
+    async fn unmount(&mut self) -> Result<()> {
         self.system = None;
-        let unmounted = match self.root.take() {
+        match self.root.take() {
             Some(Root::Host(sandbox)) => sandbox.unmount(),
-            Some(Root::Vm(mut resources)) => block_on(resources.release()),
+            Some(Root::Vm(mut resources)) => resources.release().await,
             None => Ok(()),
-        };
-        stopped.and(unmounted)
+        }
     }
 }
 

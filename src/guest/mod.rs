@@ -15,7 +15,7 @@
 //! [`GuestConnection`].
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //! use std::time::Duration;
 //!
@@ -28,7 +28,7 @@
 //! // The guest connects while it starts.
 //! let mut listener = GuestListener::bind(&vm)?;
 //! vm.start()?;
-//! let guest = listener.accept(Duration::from_secs(60))?;
+//! let guest = listener.accept(Some(Duration::from_secs(60)))?;
 //! let output = guest.command("uname").arg("-a").output()?;
 //! println!("{}", String::from_utf8_lossy(&output.stdout));
 //! # Ok(())
@@ -87,8 +87,16 @@ const ENTROPY_LEN: usize = 512;
 /// The port where a Linux guest's `vsockexec -e 109` writes the agent's log.
 const LOG_PORT: u32 = 109;
 
-fn timed_out(what: &str) -> Error {
-    Error::with_detail(codes::HCS_E_OPERATION_TIMEOUT, what)
+/// Waits for `future`, forever if `timeout` is `None`. `what` says what
+/// didn't happen in time.
+fn wait_for<T>(
+    future: impl Future<Output = Result<T>>,
+    timeout: Option<Duration>,
+    what: &str,
+) -> Result<T> {
+    let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+    let timed_out = || Err(Error::with_detail(codes::HCS_E_OPERATION_TIMEOUT, what));
+    block_on_until(future, deadline).unwrap_or_else(timed_out)
 }
 
 /// Waits for the agent in a VM to connect.
@@ -176,11 +184,11 @@ impl GuestListener {
         })
     }
 
-    /// Waits for the VM to start and its agent to connect.
-    pub fn accept(&mut self, timeout: Duration) -> Result<GuestConnection> {
-        let deadline = Instant::now().checked_add(timeout);
-        block_on_until(self.accept_async(), deadline)
-            .unwrap_or_else(|| Err(timed_out("the guest didn't connect")))
+    /// Waits for the VM to start and its agent to connect, forever if
+    /// `timeout` is `None`. It fails with `HCS_E_OPERATION_TIMEOUT` if the
+    /// timeout passes first.
+    pub fn accept(&mut self, timeout: Option<Duration>) -> Result<GuestConnection> {
+        wait_for(self.accept_async(), timeout, "the guest didn't connect")
     }
 
     /// Resolves when the VM's agent has connected.
@@ -208,12 +216,12 @@ impl GuestListener {
         GuestConnection::new(stream, self.os, true).await
     }
 
-    /// Waits for the agent of a VM that already ran, elsewhere or with
-    /// another connection, such as after a live migration.
-    pub fn accept_again(&mut self, timeout: Duration) -> Result<GuestConnection> {
-        let deadline = Instant::now().checked_add(timeout);
-        block_on_until(self.accept_again_async(), deadline)
-            .unwrap_or_else(|| Err(timed_out("the guest didn't connect")))
+    /// Waits as [`accept`](Self::accept) does, for the agent of a VM that
+    /// already ran, elsewhere or with another connection, such as after a
+    /// live migration.
+    pub fn accept_again(&mut self, timeout: Option<Duration>) -> Result<GuestConnection> {
+        let connection = self.accept_again_async();
+        wait_for(connection, timeout, "the guest didn't connect again")
     }
 
     /// Resolves when the agent has connected, as
@@ -358,7 +366,14 @@ impl GuestConnection {
     /// policy is the right one.
     #[cfg(feature = "confidential")]
     pub fn set_security_policy(&self, policy: &SecurityPolicy) -> Result<()> {
-        self.modify(&policy.request())
+        block_on(self.set_security_policy_async(policy))
+    }
+
+    /// Gives the agent its policy as
+    /// [`set_security_policy`](Self::set_security_policy) does.
+    #[cfg(feature = "confidential")]
+    pub async fn set_security_policy_async(&self, policy: &SecurityPolicy) -> Result<()> {
+        self.modify_async(&policy.request()).await
     }
 
     /// Gives the agent of a confidential VM an addition to its policy: a
@@ -369,7 +384,15 @@ impl GuestConnection {
     /// **Not tested**, see [`confidential`](crate::utility_vm::confidential).
     #[cfg(feature = "confidential")]
     pub fn add_policy_fragment(&self, fragment: &[u8], media_type: &str) -> Result<()> {
-        self.modify(&fragment_request(fragment, media_type))
+        block_on(self.add_policy_fragment_async(fragment, media_type))
+    }
+
+    /// Adds to the policy as
+    /// [`add_policy_fragment`](Self::add_policy_fragment) does.
+    #[cfg(feature = "confidential")]
+    pub async fn add_policy_fragment_async(&self, fragment: &[u8], media_type: &str) -> Result<()> {
+        let request = fragment_request(fragment, media_type);
+        self.modify_async(&request).await
     }
 
     /// Creates the container `id` from a document: hcsshim's
@@ -404,14 +427,27 @@ impl GuestConnection {
 
     /// Makes a Linux guest forget a container that exited.
     pub fn delete_container_state(&self, id: &str) -> Result<()> {
+        block_on(self.delete_container_state_async(id))
+    }
+
+    /// Makes the guest forget a container as
+    /// [`delete_container_state`](Self::delete_container_state) does.
+    pub async fn delete_container_state_async(&self, id: &str) -> Result<()> {
         let request = self.inner.bridge.call(Call::DeleteState, id, json!({}));
-        block_on(request).map(drop)
+        request.await.map(drop)
     }
 
     /// What the agent's threads are doing, to find out why it hangs. Only
     /// for a Linux guest.
     pub fn dump_stacks(&self) -> Result<String> {
-        let response = block_on(self.inner.bridge.call(Call::DumpStacks, VM, json!({})))?;
+        block_on(self.dump_stacks_async())
+    }
+
+    /// What the threads are doing, as [`dump_stacks`](Self::dump_stacks)
+    /// returns.
+    pub async fn dump_stacks_async(&self) -> Result<String> {
+        let request = self.inner.bridge.call(Call::DumpStacks, VM, json!({}));
+        let response = request.await?;
         let stacks = response["GuestStacks"].as_str().unwrap_or_default();
         Ok(stacks.to_owned())
     }
@@ -480,16 +516,26 @@ impl GuestContainer {
     /// Changes the running container. `request` is what
     /// [`GuestConnection::modify`] takes.
     pub fn modify(&self, request: &Value) -> Result<()> {
-        block_on(self.guest.inner.modify(&self.id, request))
+        block_on(self.modify_async(request))
+    }
+
+    /// Changes the container as [`modify`](Self::modify) does.
+    pub async fn modify_async(&self, request: &Value) -> Result<()> {
+        self.guest.inner.modify(&self.id, request).await
     }
 
     /// The properties of the types in `types`, such as `Statistics`, as a
     /// `Properties` document.
     pub fn properties(&self, types: &[&str]) -> Result<Value> {
+        block_on(self.properties_async(types))
+    }
+
+    /// The properties, as [`properties`](Self::properties) returns.
+    pub async fn properties_async(&self, types: &[&str]) -> Result<Value> {
         let query = json!({ "PropertyTypes": types }).to_string();
         let request = json!({ "Query": query });
         let bridge = &self.guest.inner.bridge;
-        let mut response = block_on(bridge.call(Call::Properties, &self.id, request))?;
+        let mut response = bridge.call(Call::Properties, &self.id, request).await?;
         // A document in a string.
         match response["Properties"].take() {
             Value::String(text) => from_json(&text, "the guest's properties"),
@@ -499,24 +545,37 @@ impl GuestContainer {
 
     /// Asks the container to shut down. It may take a while, or never do it.
     pub fn shutdown(&self) -> Result<()> {
-        block_on(self.call(Call::Shutdown))
+        block_on(self.shutdown_async())
+    }
+
+    /// Asks the container to shut down as [`shutdown`](Self::shutdown) does.
+    pub async fn shutdown_async(&self) -> Result<()> {
+        self.call(Call::Shutdown).await
     }
 
     /// Stops the container at once.
     pub fn terminate(&self) -> Result<()> {
-        block_on(self.call(Call::Terminate))
+        block_on(self.terminate_async())
     }
 
-    /// Waits until the container exits, or the connection closes. It fails
-    /// with `HCS_E_OPERATION_TIMEOUT` if the timeout passes first.
+    /// Stops the container at once.
+    pub async fn terminate_async(&self) -> Result<()> {
+        self.call(Call::Terminate).await
+    }
+
+    /// Waits until the container exits, or the connection closes, forever if
+    /// `timeout` is `None`. It fails with `HCS_E_OPERATION_TIMEOUT` if the
+    /// timeout passes first.
     ///
     /// Linux's agent reports the exit only once the output of the
     /// [`init`](Self::init) process was read to its end or its pipes were
     /// dropped.
-    pub fn wait(&self, timeout: Duration) -> Result<()> {
-        let deadline = Instant::now().checked_add(timeout);
-        block_on_until(self.wait_async(), deadline)
-            .ok_or_else(|| timed_out("the container still runs"))
+    pub fn wait(&self, timeout: Option<Duration>) -> Result<()> {
+        let exited = async {
+            self.wait_async().await;
+            Ok(())
+        };
+        wait_for(exited, timeout, "the container still runs")
     }
 
     /// Resolves when the container exits, or the connection closes.

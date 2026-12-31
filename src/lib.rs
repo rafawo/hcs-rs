@@ -26,8 +26,9 @@
 //!
 //! # What the modules have in common
 //!
-//! Every error is a [`winerror_rs::Error`]. Its detail is what HCS or HCN said
-//! about it, if they said anything.
+//! Every error is an [`Error`]. Its detail is what HCS or HCN said about it,
+//! if they said anything, and its code can be compared with those in
+//! [`codes`].
 //!
 //! Handles close on drop; `handle` has the ways to pass them to and from other
 //! code. A call that takes time blocks, and has an `*_async` form that can be
@@ -89,10 +90,14 @@ pub mod utility_vm;
 #[cfg(all(windows, feature = "images"))]
 pub mod wim;
 
-/// The result of an HCS call. Errors are [`winerror_rs::Error`], which
-/// carries the `HRESULT` and, where HCS returns one, the result document as
-/// its detail.
-pub type HcsResult<T> = winerror_rs::Result<T>;
+// What the signatures here use, so that a program can name it without a
+// dependency of its own.
+#[cfg(feature = "schema")]
+pub use chrono;
+#[cfg(feature = "schema")]
+pub use serde_json;
+pub use winerror_rs::{Error, HResult, Result, codes};
+pub use winutils_rs::guid::Guid;
 
 /// Compiles the README's examples.
 #[cfg(all(doctest, windows, feature = "containers", feature = "pull"))]

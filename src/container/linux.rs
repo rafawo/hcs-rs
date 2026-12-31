@@ -437,7 +437,7 @@ impl LinuxContainerBuilder {
 /// [`export_scratch`] makes into a layer.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// use std::path::Path;
 ///
 /// use hcs_rs::container::LinuxContainer;
@@ -539,7 +539,13 @@ impl LinuxContainer {
 
     /// The most memory the container can use from now on, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
-        self.set_limits(json!({ "memory": { "limit": mib(size) } }))
+        block_on(self.set_memory_mb_async(size))
+    }
+
+    /// Changes the memory as [`set_memory_mb`](Self::set_memory_mb) does.
+    pub async fn set_memory_mb_async(&self, size: u64) -> Result<()> {
+        let limits = json!({ "memory": { "limit": mib(size) } });
+        self.set_limits_async(limits).await
     }
 
     /// Changes the running container's limits: the `resources` of the
@@ -547,13 +553,18 @@ impl LinuxContainer {
     ///
     /// [OCI runtime specification]: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#control-groups
     pub fn set_limits(&self, resources: Value) -> Result<()> {
+        block_on(self.set_limits_async(resources))
+    }
+
+    /// Changes the limits as [`set_limits`](Self::set_limits) does.
+    pub async fn set_limits_async(&self, resources: Value) -> Result<()> {
         // HCS passes the request to the guest as it is.
         let request = json!({
             "ResourceType": "ContainerConstraints",
             "RequestType": "Update",
             "Settings": { "Linux": resources },
         });
-        self.system().modify(&request.to_string())
+        self.system().modify_async(&request.to_string()).await
     }
 
     /// Sends SIGTERM to the container's first process, so that it can
@@ -593,6 +604,12 @@ impl LinuxContainer {
     /// went wrong.
     pub fn close(self) -> Result<()> {
         self.container.close()
+    }
+
+    /// Closes the container as [`close`](Self::close) does, but waits for it
+    /// to stop as long as it takes.
+    pub async fn close_async(self) -> Result<()> {
+        self.container.close_async().await
     }
 }
 

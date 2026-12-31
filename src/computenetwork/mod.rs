@@ -21,7 +21,7 @@
 //!
 //! ```no_run
 //! # #[cfg(feature = "schema")]
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use hcs_rs::computenetwork::{Namespace, Network};
 //! use hcs_rs::netschema::{
 //!     EndpointPolicy, HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork, Protocol,
@@ -73,9 +73,6 @@ pub use self::guest_service::{
 pub use self::notification::{
     Notification, NotificationCallback, NotificationKind, register_service_callback,
 };
-
-/// The result of an HCN call.
-pub type HcnResult<T> = winerror_rs::Result<T>;
 
 static COMPUTENETWORK: Dll = Dll::new(
     "computenetwork.dll",

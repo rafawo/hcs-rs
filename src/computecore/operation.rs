@@ -169,7 +169,7 @@ enum Callback {
 /// `*_async` methods and [`OperationFuture`](super::OperationFuture).
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// use std::sync::mpsc;
 ///
 /// use hcs_rs::computecore::{ComputeSystem, Operation};

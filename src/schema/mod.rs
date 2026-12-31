@@ -27,8 +27,8 @@
 //!     should_terminate_on_last_handle_closed: true,
 //!     ..ComputeSystem::default()
 //! };
-//! println!("{}", serde_json::to_string_pretty(&system)?);
-//! # Ok::<(), serde_json::Error>(())
+//! println!("{}", hcs_rs::serde_json::to_string_pretty(&system)?);
+//! # Ok::<(), hcs_rs::serde_json::Error>(())
 //! ```
 //!
 //! [HCS schema]: https://learn.microsoft.com/virtualization/api/hcs/schemareference

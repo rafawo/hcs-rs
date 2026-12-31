@@ -104,18 +104,26 @@ impl ComputeSystem {
     /// Creates a compute system with `id` from a `ComputeSystem` document.
     /// Blocks until the system is created; it isn't started yet.
     pub fn create(id: &str, configuration: &str) -> Result<Self> {
-        let operation = Operation::new()?;
-        let system = Self::create_with(&operation, id, configuration)?;
-        operation.wait(None)?;
-        Ok(system)
+        Self::created(|operation| Self::create_with(operation, id, configuration))
     }
 
     /// Creates a compute system as [`create`](Self::create) does. Resolves
     /// when it is created.
     pub async fn create_async(id: &str, configuration: &str) -> Result<Self> {
+        Self::created_async(|operation| Self::create_with(operation, id, configuration)).await
+    }
+
+    fn created(create: impl FnOnce(&Operation) -> Result<Self>) -> Result<Self> {
+        let operation = Operation::new()?;
+        let system = create(&operation)?;
+        operation.wait(None)?;
+        Ok(system)
+    }
+
+    async fn created_async(create: impl FnOnce(&Operation) -> Result<Self>) -> Result<Self> {
         let mut system = None;
         OperationFuture::start(|operation| {
-            system = Some(Self::create_with(operation, id, configuration)?);
+            system = Some(create(operation)?);
             Ok(())
         })?
         .await?;
@@ -141,6 +149,28 @@ impl ComputeSystem {
             )
         })?;
         Ok(Self::from_handle(handle, true))
+    }
+
+    /// Creates a compute system as [`create`](Self::create) does, in the
+    /// namespace `namespace`. Added in Windows Server 2022.
+    pub fn create_in_namespace(namespace: &str, id: &str, configuration: &str) -> Result<Self> {
+        Self::created(|operation| {
+            Self::create_in_namespace_with(operation, namespace, id, configuration)
+        })
+    }
+
+    /// Creates a compute system as
+    /// [`create_in_namespace`](Self::create_in_namespace) does. Resolves when
+    /// it is created. Added in Windows Server 2022.
+    pub async fn create_in_namespace_async(
+        namespace: &str,
+        id: &str,
+        configuration: &str,
+    ) -> Result<Self> {
+        Self::created_async(|operation| {
+            Self::create_in_namespace_with(operation, namespace, id, configuration)
+        })
+        .await
     }
 
     /// Starts creating a compute system in the namespace `namespace` on
@@ -224,6 +254,30 @@ impl ComputeSystem {
     /// [`enumerate`](Self::enumerate) does. Added in Windows Server 2022.
     pub fn enumerate_in_namespace(namespace: &str, query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
+        Self::enumerate_in_namespace_with(&operation, namespace, query)?;
+        operation.wait(None)
+    }
+
+    /// Lists the compute systems as
+    /// [`enumerate_in_namespace`](Self::enumerate_in_namespace) does.
+    /// Resolves to the list. Added in Windows Server 2022.
+    pub async fn enumerate_in_namespace_async(
+        namespace: &str,
+        query: Option<&str>,
+    ) -> Result<String> {
+        OperationFuture::start(|operation| {
+            Self::enumerate_in_namespace_with(operation, namespace, query)
+        })?
+        .await
+    }
+
+    /// Starts listing the compute systems in the namespace `namespace` on
+    /// `operation`; its result is the list. Added in Windows Server 2022.
+    pub fn enumerate_in_namespace_with(
+        operation: &Operation,
+        namespace: &str,
+        query: Option<&str>,
+    ) -> Result<()> {
         let namespace = WideArg::new(namespace);
         let query = WideArg::new(query.unwrap_or("{}"));
         // SAFETY: the strings are NUL-terminated and the operation is open.
@@ -233,8 +287,7 @@ impl ComputeSystem {
                 query.as_ptr(),
                 operation,
             )
-        })?;
-        operation.wait(None)
+        })
     }
 
     options_call!(

@@ -201,7 +201,7 @@ fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
 /// Server 2022 or later, and administrator rights.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// # let mounted: hcs_rs::storage::MountedSandbox = todo!();
 /// use hcs_rs::container::HostProcessContainer;
 ///

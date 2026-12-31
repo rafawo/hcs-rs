@@ -24,14 +24,14 @@
 //! missing when the VM starts, the start fails.
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::sync::OnceLock;
 //!
 //! use hcs_rs::computecore::ComputeSystem;
 //! use hcs_rs::hypervdevicevirtualization::{
 //!     DeviceHost, DeviceInstance, PciDetails, PciDevice, PciPnpId,
 //! };
-//! use winutils_rs::guid::Guid;
+//! use hcs_rs::Guid;
 //!
 //! #[derive(Default)]
 //! struct Scratch {
@@ -39,23 +39,23 @@
 //! }
 //!
 //! impl PciDevice for Scratch {
-//!     fn initialize(&self, device: &DeviceInstance) -> winerror_rs::Result<()> {
+//!     fn initialize(&self, device: &DeviceInstance) -> hcs_rs::Result<()> {
 //!         let _ = self.instance.set(device.clone());
 //!         Ok(())
 //!     }
 //!
-//!     fn details(&self) -> winerror_rs::Result<PciDetails> {
+//!     fn details(&self) -> hcs_rs::Result<PciDetails> {
 //!         Ok(PciDetails {
 //!             pnp_id: PciPnpId { vendor_id: 0x1414, device_id: 0x0001, ..PciPnpId::default() },
 //!             probed_bars: [0; 6],
 //!         })
 //!     }
 //!
-//!     fn read_config_space(&self, _offset: u32) -> winerror_rs::Result<u32> {
+//!     fn read_config_space(&self, _offset: u32) -> hcs_rs::Result<u32> {
 //!         Ok(0)
 //!     }
 //!
-//!     fn write_config_space(&self, _offset: u32, _value: u32) -> winerror_rs::Result<()> {
+//!     fn write_config_space(&self, _offset: u32, _value: u32) -> hcs_rs::Result<()> {
 //!         Ok(())
 //!     }
 //! }

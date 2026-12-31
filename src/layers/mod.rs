@@ -43,7 +43,7 @@
 //! # #[cfg(not(windows))]
 //! # fn main() {}
 //! # #[cfg(windows)]
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::fs::File;
 //! use std::path::Path;
 //!

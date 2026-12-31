@@ -22,8 +22,8 @@
 //! let mut endpoint = HostComputeEndpoint::new("web-1");
 //! let web = EndpointPolicy::port_mapping(Protocol::TCP, 8080, 80);
 //! endpoint.policies.push(web);
-//! println!("{}", serde_json::to_string_pretty(&network)?);
-//! # Ok::<(), serde_json::Error>(())
+//! println!("{}", hcs_rs::serde_json::to_string_pretty(&network)?);
+//! # Ok::<(), hcs_rs::serde_json::Error>(())
 //! ```
 
 mod policy;

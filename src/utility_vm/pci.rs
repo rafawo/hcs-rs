@@ -65,7 +65,7 @@ impl UtilityVmBuilder {
 /// [hcsshim](https://github.com/microsoft/hcsshim) does.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// # fn vm() -> hcs_rs::utility_vm::UtilityVm { todo!() }
 /// // A running VM whose builder had `pci_devices`.
 /// let vm = vm();
@@ -97,8 +97,13 @@ impl AssignedDevice {
     }
 
     /// Takes the device from the VM.
-    pub fn remove(mut self) -> Result<()> {
-        block_on(self.resources.release())
+    pub fn remove(self) -> Result<()> {
+        block_on(self.remove_async())
+    }
+
+    /// Takes the device from the VM as [`remove`](Self::remove) does.
+    pub async fn remove_async(mut self) -> Result<()> {
+        self.resources.release().await
     }
 }
 

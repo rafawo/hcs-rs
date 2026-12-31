@@ -9,7 +9,7 @@ The crate is rewritten: safe types instead of thin wrappers, current dependencie
 Breaking changes:
 
 - Edition 2024. The minimum Rust version is 1.85.
-- Errors are `winerror_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `winerror_rs::codes`.
+- Errors are `hcs_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `hcs_rs::Result` replaces `HcsResult`. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `hcs_rs::codes`.
 - The features `19h1`, `bindings` and `utilities` are gone. Schema 2.2 is always there, and its fields that were required are `Option`. The C declarations are private.
 - `computecore` has owned types, closures for callbacks, and `&str`, `Path` and `String` for parameters and results.
 

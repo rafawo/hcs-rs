@@ -25,7 +25,7 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 
 - **windows-sys never shows.** No public signature has one of its types. CI checks the documentation for them.
 - **`unsafe` stays at the call.** Each `unsafe` block has a `SAFETY` comment, which clippy checks, and safe code around it. The few unsafe public functions take raw handles or pointers.
-- **Blocking and async are one implementation.** Above `computecore`, the `*_async` form has the code, and the blocking one is `block_on` of it. In `computecore`, both wait for the same `Operation`. No runtime is needed: a callback of HCS or of the Windows thread pool wakes the task.
+- **Blocking and async are one implementation.** Above `computecore`, the `*_async` form has the code, and the blocking one is `block_on` of it. In `computecore`, both wait for the same `Operation`. No runtime is needed: a callback of HCS or of the Windows thread pool wakes the task. A blocking wait takes a timeout, as an `Option`. The async form has none, since runtimes have their own.
 - **Windows never gets a pointer to a callback.** It gets a key of a `sync::Registry`, so a call that comes late, after the callback was removed, does nothing.
 - **Things that stop or undo on drop** also have a method that does it and returns errors, such as `close`.
 - **What the crate picks, the caller can pick.** Every automatic choice, such as the place of a disk in a VM, has a method or parameter to make it.
