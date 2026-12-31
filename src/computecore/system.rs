@@ -291,6 +291,60 @@ impl ComputeSystem {
         handle
     );
 
+    options_call!(
+        /// Prepares a running VM to migrate to another host. `options` is a
+        /// `MigrationInitializeOptions` document. Not in Microsoft's
+        /// reference; only newer Windows versions have it.
+        initialize_live_migration_on_source,
+        initialize_live_migration_on_source_with,
+        initialize_live_migration_on_source_async,
+        HcsInitializeLiveMigrationOnSource,
+        handle
+    );
+    options_call!(
+        /// Starts the source's side of a live migration. The operation needs
+        /// the connection to the other host, from
+        /// [`Operation::add_socket`], so use the `_with` form. `options` is
+        /// a `MigrationStartOptions` document. Not in Microsoft's reference;
+        /// only newer Windows versions have it.
+        start_live_migration_on_source,
+        start_live_migration_on_source_with,
+        start_live_migration_on_source_async,
+        HcsStartLiveMigrationOnSource,
+        handle
+    );
+    options_call!(
+        /// Sends or receives the VM's memory, on either side of a live
+        /// migration. `options` is a `MigrationTransferOptions` document.
+        /// Not in Microsoft's reference; only newer Windows versions have
+        /// it.
+        start_live_migration_transfer,
+        start_live_migration_transfer_with,
+        start_live_migration_transfer_async,
+        HcsStartLiveMigrationTransfer,
+        handle
+    );
+    options_call!(
+        /// Ends a live migration, by resuming or stopping the VM on this
+        /// side. `options` is a `MigrationFinalizedOptions` document. Not in
+        /// Microsoft's reference; only newer Windows versions have it.
+        finalize_live_migration,
+        finalize_live_migration_with,
+        finalize_live_migration_async,
+        HcsFinalizeLiveMigration,
+        handle
+    );
+    options_call!(
+        /// Cancels a live migration. `options` is a `MigrationCancelOptions`
+        /// document. Not in Microsoft's reference; only newer Windows
+        /// versions have it.
+        cancel_live_migration,
+        cancel_live_migration_with,
+        cancel_live_migration_async,
+        HcsCancelLiveMigration,
+        handle
+    );
+
     /// The compute system's properties, as a `Properties` document.
     /// `query` is a `System_PropertyQuery` document; `None` returns the
     /// basic properties.

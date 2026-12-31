@@ -60,3 +60,7 @@ pub use service::*;
 pub use system::ComputeSystem;
 
 pub use crate::handle::{Borrowed, RawHcsHandle};
+
+/// Where [`Operation::add_socket`] puts the connection to the other host of
+/// a live migration.
+pub const LIVE_MIGRATION_SOCKET: &str = "hcs:/VirtualMachine/LiveMigrationSocket";

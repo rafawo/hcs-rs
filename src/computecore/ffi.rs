@@ -79,3 +79,35 @@ dll_functions! {
     fn HcsWaitForOperationResultAndProcessInfo(operation: HCS_OPERATION, timeoutms: u32, processinformation: *mut HCS_PROCESS_INFORMATION, resultdocument: *mut PWSTR) -> HRESULT;
     fn HcsWaitForProcessExit(computesystem: HCS_PROCESS, timeoutms: u32, result: *mut PWSTR) -> HRESULT;
 }
+
+// Their types are those in hcsshim, which Microsoft maintains too.
+dll_functions! {
+    undeclared from COMPUTECORE;
+
+    fn HcsCancelLiveMigration(computesystem: HCS_SYSTEM, operation: HCS_OPERATION, options: PCWSTR) -> HRESULT;
+    fn HcsFinalizeLiveMigration(computesystem: HCS_SYSTEM, operation: HCS_OPERATION, options: PCWSTR) -> HRESULT;
+    fn HcsGetOperationProperties(operation: HCS_OPERATION, options: PCWSTR, resultdocument: *mut PWSTR) -> HRESULT;
+    fn HcsInitializeLiveMigrationOnSource(computesystem: HCS_SYSTEM, operation: HCS_OPERATION, options: PCWSTR) -> HRESULT;
+    fn HcsStartLiveMigrationOnSource(computesystem: HCS_SYSTEM, operation: HCS_OPERATION, options: PCWSTR) -> HRESULT;
+    fn HcsStartLiveMigrationTransfer(computesystem: HCS_SYSTEM, operation: HCS_OPERATION, options: PCWSTR) -> HRESULT;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Which of the newer functions this Windows has.
+    #[test]
+    fn newer_exports() {
+        for name in [
+            "HcsCancelLiveMigration",
+            "HcsFinalizeLiveMigration",
+            "HcsGetOperationProperties",
+            "HcsInitializeLiveMigrationOnSource",
+            "HcsStartLiveMigrationOnSource",
+            "HcsStartLiveMigrationTransfer",
+        ] {
+            println!("{name}: {:?}", COMPUTECORE.exports(name));
+        }
+    }
+}

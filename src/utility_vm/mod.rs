@@ -59,13 +59,13 @@ use std::time::{Duration, Instant};
 use winerror_rs::{Error, Result, codes};
 
 use crate::computecore::{ComputeSystem, block_on, block_on_until, grant_vm_access};
-use crate::container::{Command, stopping};
+use crate::container::{Command, limits, stopping};
 use crate::schema;
 use crate::schema::hvsocket::HvSocketSystemConfig;
 use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
 };
-use crate::schema::responses::system::SystemExitStatus;
+use crate::schema::responses::system::{Statistics, SystemExitStatus};
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare,
@@ -123,6 +123,15 @@ impl UtilityVmBuilder {
     /// Default 2, or 1 if the host has one.
     pub fn processor_count(mut self, count: u32) -> Self {
         self.machine.compute_topology.processor.count = count;
+        self
+    }
+
+    /// Lets the VM run VMs of its own (nested virtualization).
+    pub fn nested_virtualization(mut self) -> Self {
+        self.machine
+            .compute_topology
+            .processor
+            .expose_virtualization_extensions = true;
         self
     }
 
@@ -422,6 +431,22 @@ impl UtilityVm {
             Guest::Windows => Command::new(self.system(), program).user(r"NT AUTHORITY\SYSTEM"),
             Guest::Linux => Command::linux(self.system(), program),
         }
+    }
+
+    /// The processor time, memory and storage the VM used so far.
+    pub fn statistics(&self) -> Result<Statistics> {
+        block_on(self.statistics_async())
+    }
+
+    /// What the VM used, as [`statistics`](Self::statistics) returns.
+    pub async fn statistics_async(&self) -> Result<Statistics> {
+        limits::statistics(self.system()).await
+    }
+
+    /// Changes the memory of the running VM, in MiB.
+    pub fn set_memory_mb(&self, size: u64) -> Result<()> {
+        let path = "VirtualMachine/ComputeTopology/Memory/SizeInMB";
+        block_on(limits::update(self.system(), path, &size))
     }
 
     /// Stops the VM at once, with everything in it.

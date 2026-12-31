@@ -67,6 +67,8 @@ windows-sys = { version = "0.101", features = [
     "Win32_System_HostComputeSystem",
     "Win32_System_Hypervisor",
     "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
 ] }
 virtdisk-rs = { version = "3", optional = true }

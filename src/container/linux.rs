@@ -120,6 +120,7 @@ fn default_spec() -> Value {
                 &["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]),
             mount("/dev/mqueue", "mqueue", "mqueue", &safe),
             mount("/sys", "sysfs", "sysfs", &["nosuid", "noexec", "nodev", "ro"]),
+            mount("/sys/fs/cgroup", "cgroup", "cgroup", &["nosuid", "noexec", "nodev", "ro"]),
             mount("/run", "tmpfs", "tmpfs", &["nosuid", "strictatime", "mode=755", "size=65536k"]),
         ],
         "linux": {
@@ -130,6 +131,7 @@ fn default_spec() -> Value {
                 { "type": "uts" },
                 { "type": "mount" },
                 { "type": "network" },
+                { "type": "cgroup" },
             ],
             "maskedPaths": [
                 "/proc/acpi",
@@ -461,6 +463,25 @@ impl LinuxContainer {
     /// starts in `/`.
     pub fn command(&self, program: &str) -> Command<'_> {
         Command::in_linux_container(self.system(), program, self.env.clone())
+    }
+
+    /// The most memory the container can use from now on, in MiB.
+    pub fn set_memory_mb(&self, size: u64) -> Result<()> {
+        self.set_limits(json!({ "memory": { "limit": size << 20 } }))
+    }
+
+    /// Changes the running container's limits: the `resources` of the
+    /// `linux` part of an [OCI runtime specification].
+    ///
+    /// [OCI runtime specification]: https://github.com/opencontainers/runtime-spec/blob/main/config-linux.md#control-groups
+    pub fn set_limits(&self, resources: Value) -> Result<()> {
+        // HCS passes the request to the guest as it is.
+        let request = json!({
+            "ResourceType": "ContainerConstraints",
+            "RequestType": "Update",
+            "Settings": { "Linux": resources },
+        });
+        self.system().modify(&request.to_string())
     }
 
     /// Sends SIGTERM to the container's first process, so that it can

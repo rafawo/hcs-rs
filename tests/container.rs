@@ -23,6 +23,7 @@ use common::{nanoserver, temp_dir};
 use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
 use hcs_rs::container::{Container, ContainerBuilder, Stdio};
 use hcs_rs::layers::{LayerStore, StoredLayer};
+use hcs_rs::schema::containers::resources::Processor;
 use hcs_rs::storage::Sandbox;
 use nat::Nat;
 
@@ -112,6 +113,24 @@ fn runs_commands() {
         .output()
         .unwrap();
     assert_eq!(output.stdout.len(), 20_000 * 12);
+
+    let statistics = container.statistics().unwrap();
+    println!("{statistics:#?}");
+    assert!(statistics.processor.total_runtime100ns > 0);
+    assert!(statistics.memory.memory_usage_commit_bytes > 0);
+    container.set_memory_mb(768).unwrap();
+    let half = Processor {
+        maximum: Some(5000),
+        ..Processor::default()
+    };
+    container.set_processor_limits(&half).unwrap();
+    // Only the system account can.
+    println!(
+        "affinity: {:?}",
+        container.set_processor_affinity(&[(0, 1)])
+    );
+    let output = container.command("cmd").args(["/c", "ver"]).output();
+    assert!(output.unwrap().status.success());
 
     let error = container.command("no-such-program").spawn().unwrap_err();
     println!("{error:#}");

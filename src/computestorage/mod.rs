@@ -51,6 +51,14 @@ dll_functions! {
     fn HcsSetupBaseOSVolume(layerpath: PCWSTR, volumepath: PCWSTR, options: PCWSTR) -> HRESULT;
 }
 
+// Their types are those in hcsshim, which Microsoft maintains too.
+dll_functions! {
+    undeclared from COMPUTESTORAGE;
+
+    fn HcsAttachOverlayFilter(volumepath: PCWSTR, layerdata: PCWSTR) -> HRESULT;
+    fn HcsDetachOverlayFilter(volumepath: PCWSTR, layerdata: PCWSTR) -> HRESULT;
+}
+
 /// Imports the layer in `source_folder`, as written by [`export_layer`], into
 /// `layer_path`. `layer_data` describes its parent layers.
 pub fn import_layer(layer_path: &Path, source_folder: &Path, layer_data: &str) -> Result<()> {
@@ -212,6 +220,24 @@ pub fn detach_layer_storage_filter(layer_path: &Path) -> Result<()> {
     let layer_path = WideArg::path(layer_path);
     // SAFETY: the string is NUL-terminated and lives across the call.
     check(unsafe { HcsDetachLayerStorageFilter(layer_path.as_ptr()) }?)
+}
+
+/// Attaches a file system filter to the writable layer on the volume at
+/// `volume_path`, so that it shows the files of the parent layers in
+/// `layer_data` too. The document's `FilterType` says which filter: `UnionFS`
+/// or `WCIFS`. Older versions of Windows don't have this function.
+pub fn attach_overlay_filter(volume_path: &Path, layer_data: &str) -> Result<()> {
+    let (volume_path, layer_data) = (WideArg::path(volume_path), WideArg::new(layer_data));
+    // SAFETY: the strings are NUL-terminated and live across the call.
+    check(unsafe { HcsAttachOverlayFilter(volume_path.as_ptr(), layer_data.as_ptr()) }?)
+}
+
+/// Undoes [`attach_overlay_filter`]. `layer_data` only needs the same
+/// `FilterType`.
+pub fn detach_overlay_filter(volume_path: &Path, layer_data: &str) -> Result<()> {
+    let (volume_path, layer_data) = (WideArg::path(volume_path), WideArg::new(layer_data));
+    // SAFETY: the strings are NUL-terminated and live across the call.
+    check(unsafe { HcsDetachOverlayFilter(volume_path.as_ptr(), layer_data.as_ptr()) }?)
 }
 
 /// Formats the VHD `vhd`, which must not be attached, as a writable layer:
