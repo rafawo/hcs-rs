@@ -13,11 +13,15 @@ use std::net::TcpListener;
 
 use hcs_rs::computenetwork::{Endpoint, Namespace, Network};
 use hcs_rs::container::Container;
-use hcs_rs::netschema::{HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork};
+use hcs_rs::netschema::{
+    HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork, HostComputeQuery,
+};
 use winutils_rs::guid::Guid;
 
-const SUBNET: &str = "172.29.77.0/24";
-const HOST: &str = "172.29.77.1";
+/// In the range reserved for testing. Windows picks random parts of the
+/// private ranges for networks of its own.
+const SUBNET: &str = "198.18.77.0/24";
+const HOST: &str = "198.18.77.1";
 
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).trim().to_owned()
@@ -35,14 +39,18 @@ pub struct Nat {
 impl Nat {
     pub fn new() -> Self {
         let name = format!("hcs-rs-nat-{}", std::process::id());
-        let network = Network::create_from(&HostComputeNetwork::nat(&name, SUBNET, HOST)).unwrap();
+        let network = Network::create_from(&HostComputeNetwork::nat(&name, SUBNET, HOST))
+            .unwrap_or_else(|error| {
+                let others = Network::list(&HostComputeQuery::default());
+                panic!("{error:?}\nnetworks: {others:#?}")
+            });
         let endpoint = network
             .add_endpoint(&HostComputeEndpoint::new(&name))
             .unwrap();
         let document = endpoint.document().unwrap();
         println!("{document:#?}");
         let address = document.ip_configurations[0].ip_address.clone();
-        assert!(address.starts_with("172.29.77."), "{address}");
+        assert!(address.starts_with("198.18.77."), "{address}");
         let namespace = Namespace::create_from(&HostComputeNamespace::default()).unwrap();
         let endpoint = document.id.unwrap();
         namespace.add_endpoint(&endpoint).unwrap();
