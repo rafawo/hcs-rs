@@ -30,8 +30,9 @@ use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
 use hcs_rs::storage;
-use hcs_rs::utility_vm::{CpuGroup, UtilityVm};
+use hcs_rs::utility_vm::{CpuGroup, DiskSlot, UtilityVm};
 use nat::Nat;
+use winutils_rs::guid::Guid;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -195,22 +196,36 @@ fn runs_a_hyper_v_isolated_container() {
     let made = std::fs::read(layer.path().join(r"Files\made.txt")).unwrap();
     assert_eq!(text(&made), "made in a VM");
     let third_sandbox = layer.create_sandbox(&dir.join("third.vhdx")).unwrap();
+    // Its disk and a share are where the test wants them.
+    let disk = vm.disk(third_sandbox.vhd()).lun(9).guest_path(r"C:\chosen");
+    let disk = disk.attach().unwrap();
+    println!("{:?} {:?}", disk.disk_slot(), disk.guest_path());
+    let share = vm.share(&shared).read_only().name("Chosen");
+    let share = share.attach().unwrap();
+    assert!(share.guest_path().unwrap().ends_with(r"\Chosen"));
     let third = Container::builder(&format!("{id}-third"))
+        .map_directory(&shared, r"C:\shared", true)
         .create_in(&vm, &third_sandbox, &layer.layer_data().unwrap())
         .unwrap();
     third.start().unwrap();
     let output = third
         .command("cmd")
-        .raw_arg(r"/c type C:\made.txt & if exist C:\Windows\System32\cmd.exe echo base")
+        .raw_arg(r"/c type C:\made.txt & type C:\shared\new.txt & if exist C:\Windows\System32\cmd.exe echo base")
         .output()
         .unwrap();
     println!("on the new layer: {output:?}");
     let output = text(&output.stdout);
     assert!(output.starts_with("made in a VM"), "{output}");
+    assert!(output.contains("from the container"), "{output}");
     assert!(output.ends_with("base"), "{output}");
+    let output = vm.command("cmd").args(["/c", r"type C:\chosen\made.txt"]);
+    let output = output.output().unwrap();
+    assert_eq!(text(&output.stdout), "made in a VM", "{output:?}");
     // It isn't in the network namespace of the others.
     nat.check_unreachable(&third);
     third.close().unwrap();
+    disk.detach().unwrap();
+    share.detach().unwrap();
 
     // It keeps the VM running.
     drop(vm);
@@ -409,6 +424,112 @@ fn runs_linux_containers() {
     three.terminate().unwrap();
     three.wait(Some(TIMEOUT)).unwrap();
     three.close().unwrap();
+    vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A container on disks, a share and an adapter that are where the test chose.
+#[test]
+fn uses_what_was_attached() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-attached");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let scratch = dir.join("scratch.vhdx");
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("from-host.txt"), "from the host").unwrap();
+
+    let id = format!("hcs-rs-test-attached-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"))
+        .scsi_controllers(2)
+        .create()
+        .unwrap();
+    vm.start().unwrap();
+    let in_vm = |line: &str| {
+        let output = vm.command("sh").args(["-c", line]).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+
+    let attached_layer = vm
+        .disk(&layer)
+        .read_only()
+        .controller(1)
+        .lun(5)
+        .guest_path("/layers/alpine")
+        .attach()
+        .unwrap();
+    let slot = DiskSlot {
+        controller: 1,
+        lun: 5,
+    };
+    assert_eq!(attached_layer.disk_slot(), Some(slot));
+    assert_eq!(attached_layer.guest_path(), Some("/layers/alpine"));
+    // Its place and the file are taken.
+    let taken = vm.disk(&scratch).controller(1).lun(5).attach();
+    println!("{:?}", taken.unwrap_err());
+    println!("{:?}", vm.disk(&layer).attach().unwrap_err());
+    let attached_scratch = vm
+        .disk(&scratch)
+        .format()
+        .lun(9)
+        .guest_path("/scratch")
+        .attach()
+        .unwrap();
+    let share = vm
+        .share(&shared)
+        .name("Chosen")
+        .guest_path("/from-host")
+        .attach()
+        .unwrap();
+    let nat = Nat::new();
+    let adapter = Guid::new().unwrap();
+    let network = vm.network(nat.namespace);
+    let network = network.adapter(nat.endpoint, adapter).attach().unwrap();
+    let name = format!("{id}-container");
+    let container = LinuxContainer::builder(&name)
+        .command(["sleep", "600"])
+        .map_path(&shared, "/shared", true)
+        .network_namespace(nat.namespace)
+        .root_path("/scratch/root-of-one")
+        .bundle_path("/run/bundle-of-one")
+        .create_in(&vm, &scratch, &[&layer])
+        .unwrap();
+    container.start().unwrap();
+
+    let mounts = in_vm("cat /proc/mounts");
+    for mount in ["/layers/alpine", "/scratch", "/from-host"] {
+        assert!(mounts.contains(&format!(" {mount} ")), "{mount}");
+    }
+    assert!(!mounts.contains("/run/hcs-rs"), "something was picked");
+    let bundle = in_vm("test -e /run/bundle-of-one/config.json && echo yes");
+    assert_eq!(bundle, "yes");
+    let found = in_vm(&format!(
+        "test -d /sys/bus/vmbus/devices/{adapter} && echo yes"
+    ));
+    assert_eq!(found, "yes");
+    let run = |line: &str| {
+        let output = container.command("sh").args(["-c", line]).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    assert_eq!(run("cat /shared/from-host.txt"), "from the host");
+    nat.check_with(|url| run(&format!("ip address; wget -T 20 -qO- {url}")));
+
+    // The container keeps what it uses.
+    attached_layer.detach().unwrap();
+    assert_eq!(run("ls /etc/alpine-release"), "/etc/alpine-release");
+    container.close().unwrap();
+    let mounts = in_vm("cat /proc/mounts");
+    assert!(!mounts.contains(" /layers/alpine "));
+    assert!(mounts.contains(" /scratch "));
+    for device in [network, share, attached_scratch] {
+        device.detach().unwrap();
+    }
+    assert!(!in_vm("cat /proc/mounts").contains(" /scratch "));
+    nat.delete();
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

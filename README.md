@@ -140,6 +140,7 @@ Other changes:
 - New `confidential` feature (Windows): `UtilityVm::confidential_linux` and `confidential_windows` describe confidential VMs, whose memory the host can't read, and `SecurityPolicy` says what their agent allows. Not tested on a host with the hardware.
 - New `cimfs::BlockImage`, for CimFS images in a single file or on a disk: merging images that were written on their own, and verifying what is read from one with its root hash. `layers::cim::import_block_layer` and `import_verified_block_layer` import Windows layers into them. Needs a newer Windows than Windows Server 2025, and isn't tested on one.
 - `UtilityVmBuilder::virtual_pmem` attaches the layers of Linux containers as virtual persistent memory instead of SCSI disks. The schema's `VirtualPMemDevice::read_only` was misspelled `rean_only`.
+- Whatever the crate picks can be chosen instead. `UtilityVm::disk`, `pmem`, `share` and `network` attach disks, layers, folders and network adapters to a VM with the controller, number, name, ID and path in the guest that you give them, and containers use what is already attached. `UtilityVmBuilder::scsi_controllers` makes room for more disks. `MountedImage::mount_with_id`, `CpuGroup::create_with_id` and `UtilityVm::assign_device_with_id` take IDs, and `LinuxContainerBuilder::root_path` and `bundle_path` take folders.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

@@ -55,6 +55,8 @@ pub struct LinuxContainerBuilder {
     stdout: Stdio,
     stderr: Stdio,
     shares: Vec<Share>,
+    root_path: Option<String>,
+    bundle_path: Option<String>,
     /// The OCI runtime specification of the container.
     spec: Value,
 }
@@ -271,6 +273,21 @@ impl LinuxContainerBuilder {
         self
     }
 
+    /// Where the VM puts the container's root file system together. It is on
+    /// the scratch disk otherwise.
+    pub fn root_path(mut self, path: &str) -> Self {
+        self.root_path = Some(path.to_owned());
+        self
+    }
+
+    /// The folder in the VM for the container's OCI bundle, `/run/gcs/c/<id>`
+    /// otherwise. The VM's agent deletes it with the container, so don't put
+    /// anything else there, such as the [root](Self::root_path).
+    pub fn bundle_path(mut self, path: &str) -> Self {
+        self.bundle_path = Some(path.to_owned());
+        self
+    }
+
     /// Changes the container's [OCI runtime specification] directly, for
     /// what the other methods don't cover.
     /// [`create_in`](Self::create_in) sets its root.
@@ -282,6 +299,11 @@ impl LinuxContainerBuilder {
     }
 
     /// Creates the container in `vm`, a running Linux VM.
+    ///
+    /// What the container needs is attached to the VM, unless
+    /// [`UtilityVm::disk`], [`pmem`](UtilityVm::pmem),
+    /// [`share`](UtilityVm::share) or [`network`](UtilityVm::network) already
+    /// did, with the same path or ID.
     ///
     /// `layers` are the image's layers as ext4 disks, the base first, which
     /// [`import_layer`] makes. Containers can share them. `scratch` is the
@@ -320,10 +342,12 @@ impl LinuxContainerBuilder {
         let layers: Vec<_> = layers.iter().map(|path| path.as_ref().to_owned()).collect();
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
-        let root = resources.linux_storage(&self.id, scratch, &layers).await?;
+        let root = resources
+            .linux_storage(&self.id, scratch, &layers, self.root_path)
+            .await?;
         self.spec["root"]["path"] = root.into();
         for share in &self.shares {
-            let source = resources.linux_share(&share.host, share.read_only).await?;
+            let source = resources.linux_folder(&share.host, share.read_only).await?;
             let access = if share.read_only { "ro" } else { "rw" };
             let mount = json!({
                 "destination": share.container,
@@ -350,12 +374,15 @@ impl LinuxContainerBuilder {
         self.spec["process"]["env"] = environment(&self.env).into();
         let console = self.spec["process"]["terminal"] == true;
 
+        let bundle_path = self
+            .bundle_path
+            .unwrap_or_else(|| format!("/run/gcs/c/{}", self.id));
         let system = schema::ComputeSystem {
             owner: self.owner,
             hosting_system_id: resources.machine().id.clone(),
             hosted_system: json!({
                 "SchemaVersion": schema::Version::default(),
-                "OciBundlePath": format!("/run/gcs/c/{}", self.id),
+                "OciBundlePath": bundle_path,
                 "OciSpecification": self.spec,
             }),
             should_terminate_on_last_handle_closed: true,
@@ -438,6 +465,8 @@ impl LinuxContainer {
             stdout: Stdio::Null,
             stderr: Stdio::Null,
             shares: Vec::new(),
+            root_path: None,
+            bundle_path: None,
             spec: default_spec(),
         }
     }
