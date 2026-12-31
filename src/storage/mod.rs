@@ -61,9 +61,11 @@ use std::fs;
 use std::io;
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use virtdisk_rs::{AttachFlags, OpenFlags, VirtualDisk};
-use winerror_rs::{Error, Result};
+use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
+use winerror_rs::{Error, HResult, Result};
 
 use crate::computestorage;
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
@@ -96,9 +98,17 @@ fn io_error(error: io::Error, what: &str, path: &Path) -> Error {
     let code = error
         .raw_os_error()
         .map_or(winerror_rs::codes::E_FAIL, |code| {
-            winerror_rs::HResult::from_win32(code as u32)
+            HResult::from_win32(code as u32)
         });
     Error::with_detail(code, format!("{what} {}: {error}", path.display()))
+}
+
+/// Adds what failed to an error that has no detail.
+fn during<T>(what: &str, result: Result<T>) -> Result<T> {
+    result.map_err(|error| match error.detail() {
+        None => error.set_detail(format!("could not {what}")),
+        Some(_) => error,
+    })
 }
 
 /// Removes `path`, a file or a folder, if it exists.
@@ -166,17 +176,18 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
             let disk = VirtualDisk::create(&base)
                 .size(size)
                 .block_size(BLOCK_SIZE)
-                .create()?;
+                .create();
+            let disk = during("create the container image's VHD", disk)?;
             // The VHD is formatted while it isn't attached.
-            computestorage::format_writable_layer_vhd(disk.as_handle())?;
+            let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
+            during("format the container image's VHD", formatted)?;
         }
         // A container layer is set up without a VHD handle.
-        computestorage::setup_base_os_layer(
-            layer,
-            None,
-            Some(&os_layer_options(OsLayerType::Container)),
-        )?;
-        create_scratch(&scratch, &base)
+        let options = os_layer_options(OsLayerType::Container);
+        let setup = computestorage::setup_base_os_layer(layer, None, Some(&options));
+        during("set up the container image", setup)?;
+        let scratch = create_scratch(&scratch, &base);
+        during("create the container image's empty VHD", scratch)
     })();
     clean_up_on_error(result, &[&scratch, &base])
 }
@@ -189,7 +200,24 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
 /// system volume to it, and creates the empty differencing VHD
 /// ([`UTILITY_VM_SCRATCH_VHD`]) each utility VM boots from. Leftovers of an
 /// earlier setup are removed first, and the new VHDs again on failure.
+///
+/// Windows can fail with `ERROR_INVALID_FUNCTION` while another image is set
+/// up, also by another program. This then tries again, for a few seconds.
 pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
+    let busy = HResult::from_win32(ERROR_INVALID_FUNCTION);
+    let mut delay = Duration::from_millis(500);
+    loop {
+        match set_up_utility_vm_image(utility_vm, size) {
+            Err(error) if error.code() == busy && delay < Duration::from_secs(10) => {
+                std::thread::sleep(delay);
+                delay *= 2;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn set_up_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
     let base = utility_vm.join(UTILITY_VM_BASE_VHD);
     let scratch = utility_vm.join(UTILITY_VM_SCRATCH_VHD);
     for stale in [
@@ -205,25 +233,29 @@ pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
             let disk = VirtualDisk::create(&base)
                 .size(size)
                 .block_size(BLOCK_SIZE)
-                .create()?;
-            disk.attach()
+                .create();
+            let disk = during("create the utility VM's VHD", disk)?;
+            let attached = disk
+                .attach()
                 .flags(AttachFlags::NO_DRIVE_LETTER | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY)
-                .attach()?;
-            let setup = disk
-                .disk()
-                .and_then(|device| device.set_online())
-                .and_then(|()| {
-                    computestorage::setup_base_os_layer(
-                        utility_vm,
-                        Some(disk.as_handle()),
-                        Some(&os_layer_options(OsLayerType::Vm)),
-                    )
-                });
+                .attach();
+            during("attach the utility VM's VHD", attached)?;
+            let online = disk.disk().and_then(|device| device.set_online());
+            let online = during("bring the utility VM's disk online", online);
+            let setup = online.and_then(|()| {
+                let setup = computestorage::setup_base_os_layer(
+                    utility_vm,
+                    Some(disk.as_handle()),
+                    Some(&os_layer_options(OsLayerType::Vm)),
+                );
+                during("set up the utility VM's image", setup)
+            });
             let detached = disk.detach();
             setup?;
-            detached?;
+            during("detach the utility VM's VHD", detached)?;
         }
-        create_scratch(&scratch, &base)
+        let scratch = create_scratch(&scratch, &base);
+        during("create the utility VM's empty VHD", scratch)
     })();
     clean_up_on_error(result, &[&scratch, &base])
 }
