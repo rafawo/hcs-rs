@@ -17,10 +17,13 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use common::{nanoserver, temp_dir};
-use hcs_rs::cimfs::{FileMetadata, ImageWriter, MountedImage, remove_image};
+use hcs_rs::cimfs::{
+    BlockImage, FileMetadata, ImageWriter, MountOptions, MountedImage, remove_image,
+};
 use hcs_rs::container::Container;
 use hcs_rs::layers::{self, LayerStore, cim};
 use hcs_rs::storage::Sandbox;
+use winutils_rs::guid::Guid;
 
 fn add(image: &mut ImageWriter, path: &str, contents: &str, metadata: &FileMetadata) {
     image
@@ -73,7 +76,9 @@ fn writes_forks_and_mounts_images() {
     image.add_hard_link("docs/old.txt", "link.txt").unwrap();
     image.commit().unwrap();
 
-    let base = MountedImage::mount(&folder, "base.cim").unwrap();
+    let volume = Guid::new().unwrap();
+    let base = MountedImage::mount_with_id(&folder, "base.cim", volume).unwrap();
+    assert_eq!(base.volume_id(), volume);
     let top = MountedImage::mount(&folder, "top.cim").unwrap();
     let read = |image: &MountedImage, path: &str| {
         std::fs::read_to_string(image.path().join(path)).map_err(|error| error.kind())
@@ -103,6 +108,79 @@ fn writes_forks_and_mounts_images() {
     remove_image(&folder, "base.cim").unwrap();
     let left: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
     println!("left: {left:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Two images in files, the topmost first, and what they are merged into.
+/// Newer versions of Windows than Windows Server 2025 have them.
+#[test]
+fn merges_and_verifies_block_images() {
+    let folder = temp_dir("block-cims");
+    let plain = FileMetadata::default();
+    let image = |name: &str| BlockImage::file(folder.join(format!("{name}.bcim")), name);
+    let base = image("base.cim");
+    if let Err(error) = base.create() {
+        println!("skipped, Windows can't write block images: {error:?}");
+        let sources = [image("top.cim"), base.clone()];
+        let merged = MountOptions {
+            sources: &sources,
+            ..MountOptions::default()
+        };
+        assert!(base.mount_with(&merged).is_err());
+        assert!(base.merge(&sources[..1]).is_err());
+        std::fs::remove_dir_all(&folder).unwrap();
+        return;
+    }
+    for verified in [false, true] {
+        let image = |name: &str| image(&format!("{name}-{verified}.cim"));
+        let create = |image: &BlockImage| match verified {
+            false => image.create().unwrap(),
+            true => image.create_verified().unwrap(),
+        };
+        let sources = [image("top"), image("base")];
+        let mut base = create(&sources[1]);
+        add(&mut base, "kept.txt", "kept", &plain);
+        add(&mut base, "gone.txt", "gone", &plain);
+        add(&mut base, "changed.txt", "before", &plain);
+        base.commit().unwrap();
+        let mut top = create(&sources[0]);
+        add(&mut top, "changed.txt", "after", &plain);
+        top.add_tombstone("gone.txt").unwrap();
+        top.add_merge_link("kept.txt", "link.txt").unwrap();
+        top.commit().unwrap();
+
+        let merged = image("merged");
+        let hash = if verified {
+            merged.merge_verified(&sources).unwrap();
+            let hash = sources[1].root_hash().unwrap();
+            assert_ne!(hash, merged.root_hash().unwrap());
+            let base = MountOptions {
+                hash: Some(&hash),
+                ..MountOptions::default()
+            };
+            let base = sources[1].mount_with(&base).unwrap();
+            let kept = std::fs::read(base.path().join("kept.txt")).unwrap();
+            assert_eq!(kept, b"kept");
+            Some(merged.root_hash().unwrap())
+        } else {
+            merged.merge(&sources).unwrap();
+            None
+        };
+        let volume = Guid::new().unwrap();
+        let options = MountOptions {
+            sources: &sources,
+            hash: hash.as_ref(),
+            volume: Some(volume),
+        };
+        let mounted = merged.mount_with(&options).unwrap();
+        assert_eq!(mounted.volume_id(), volume);
+        let read = |path: &str| std::fs::read_to_string(mounted.path().join(path));
+        assert_eq!(read("kept.txt").unwrap(), "kept");
+        assert_eq!(read("changed.txt").unwrap(), "after");
+        assert_eq!(read("link.txt").unwrap(), "kept");
+        assert!(read("gone.txt").is_err());
+        mounted.dismount().unwrap();
+    }
     std::fs::remove_dir_all(&folder).unwrap();
 }
 

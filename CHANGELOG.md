@@ -55,6 +55,7 @@ Other changes:
 - New `utility_vm::cpu_group`: `CpuGroup` creates, lists, changes and deletes the hypervisor's CPU groups, and `UtilityVmBuilder::cpu_group` and `UtilityVm::set_cpu_group` put VMs in them. `UtilityVm::set_processor_limits` changes the limits of a running VM. Not tested on a host that allows them.
 - New `utility_vm::pci`: `UtilityVmBuilder::pci_devices` and `UtilityVm::assign_device` give a VM devices of the host, `UtilityVm::install_drivers` installs their drivers, and `LinuxContainerBuilder::device` passes one on to a container. Not tested with a device.
 - New `confidential` feature (Windows): `UtilityVm::confidential_linux` and `confidential_windows` describe confidential VMs, whose memory the host can't read, and `SecurityPolicy` says what their agent allows. Not tested on a host with the hardware.
+- New `cimfs::BlockImage`, for CimFS images in a single file or on a disk: merging images that were written on their own, and verifying what is read from one with its root hash. `layers::cim::import_block_layer` and `import_verified_block_layer` import Windows layers into them. Needs a newer Windows than Windows Server 2025, and isn't tested on one.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 
