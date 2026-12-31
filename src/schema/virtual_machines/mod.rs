@@ -194,6 +194,15 @@ pub struct GuestState {
     )]
     pub guest_state_file_path: String,
 
+    /// What holds the guest state.
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "GuestStateFileType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub guest_state_file_type: Option<GuestStateFileType>,
+
     /// The path to an existing file for persistent runtime state storage.
     /// An empty string indicates the system should initialize new transient, in-memory runtime state.
     #[serde(
@@ -211,6 +220,83 @@ pub struct GuestState {
         skip_serializing_if = "is_default"
     )]
     pub force_transient_state: bool,
+}
+
+/// What holds a VM's guest state.
+/// Not in Microsoft's reference.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum GuestStateFileType {
+    FileMode,
+    BlockStorage,
+
+    /// A value this crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// How a VM is protected from its host.
+/// Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct SecuritySettings {
+    /// Gives the VM a virtual TPM.
+    #[serde(default, rename = "EnableTpm", skip_serializing_if = "Option::is_none")]
+    pub enable_tpm: Option<bool>,
+
+    #[serde(default, rename = "Isolation", skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<IsolationSettings>,
+}
+
+/// The isolation of a confidential VM.
+/// Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct IsolationSettings {
+    #[serde(
+        default,
+        rename = "IsolationType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub isolation_type: Option<IsolationType>,
+
+    /// The host that debugs the host compatibility layer.
+    #[serde(default, rename = "DebugHost", skip_serializing_if = "Option::is_none")]
+    pub debug_host: Option<String>,
+
+    #[serde(default, rename = "DebugPort", skip_serializing_if = "Option::is_none")]
+    pub debug_port: Option<i64>,
+
+    /// Data that the hardware includes in the VM's attestation report, in
+    /// base64. hcsshim puts the SHA-256 digest of the security policy here.
+    #[serde(
+        default,
+        rename = "LaunchData",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub launch_data: Option<String>,
+
+    /// Whether the VM runs the host compatibility layer.
+    #[serde(
+        default,
+        rename = "HclEnabled",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hcl_enabled: Option<bool>,
+}
+
+/// What isolates a confidential VM.
+/// Not in Microsoft's reference.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum IsolationType {
+    /// Only the guest state is protected, for tests without the hardware.
+    GuestStateOnly,
+
+    /// AMD SEV-SNP.
+    SecureNestedPaging,
+
+    VirtualizationBasedSecurity,
+
+    /// A value this crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -255,4 +341,46 @@ pub struct GuestConnection {
         skip_serializing_if = "Option::is_none"
     )]
     pub use_host_time_zone: Option<bool>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The document hcsshim makes for a confidential Linux VM.
+    #[test]
+    fn confidential_vm() {
+        let document = serde_json::json!({
+            "Chipset": {},
+            "ComputeTopology": {
+                "Memory": { "SizeInMB": 1024 },
+                "Processor": { "Count": 2 },
+            },
+            "GuestState": {
+                "GuestStateFilePath": r"C:\boot\kernel.vmgs",
+                "GuestStateFileType": "FileMode",
+                "ForceTransientState": true,
+            },
+            "SecuritySettings": {
+                "EnableTpm": false,
+                "Isolation": {
+                    "IsolationType": "SecureNestedPaging",
+                    "LaunchData": "kBifgKNijdHjxdSUshmavrNofo2B01LiIi1cr8R4ytI=",
+                    "HclEnabled": false,
+                },
+            },
+        });
+        let machine: crate::schema::VirtualMachine =
+            serde_json::from_value(document.clone()).unwrap();
+        let isolation = machine.security_settings.as_ref().unwrap();
+        let isolation = isolation.isolation.as_ref().unwrap();
+        assert_eq!(
+            isolation.isolation_type,
+            Some(IsolationType::SecureNestedPaging)
+        );
+        let written = serde_json::to_value(&machine).unwrap();
+        for part in ["GuestState", "SecuritySettings"] {
+            assert_eq!(written[part], document[part]);
+        }
+    }
 }

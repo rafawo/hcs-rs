@@ -196,6 +196,15 @@ pub struct VirtualMachine {
     )]
     pub migration_options: Option<migration::MigrationInitializeOptions>,
 
+    /// How the VM is isolated from the host, if it is a confidential VM.
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "SecuritySettings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub security_settings: Option<virtual_machines::SecuritySettings>,
+
     /// Not in Microsoft's reference.
     #[serde(
         default,
