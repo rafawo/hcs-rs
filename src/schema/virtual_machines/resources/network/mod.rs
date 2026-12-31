@@ -1,4 +1,4 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,18 +6,24 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! The network adapters of virtual machines.
+
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// A network adapter.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct NetworkAdapter {
+    /// The HCN endpoint it is connected to.
     #[serde(rename = "EndpointId")]
     pub endpoint_id: schema::utils::Guid,
 
+    /// Its MAC address, which must be the endpoint's.
     #[serde(default, rename = "MacAddress", skip_serializing_if = "is_default")]
     pub mac_address: Option<String>,
 
+    /// Its ID in the guest.
     #[serde(rename = "InstanceId")]
     pub instance_id: schema::utils::Guid,
 
@@ -85,11 +91,17 @@ pub struct IovSettings {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum InterruptModerationMode {
+    /// The host's default.
     #[default]
     Default,
+    /// It depends on the traffic.
     Adaptive,
+    /// One interrupt for each packet.
     Off,
+    /// A little.
     Low,
+    /// Some.
     Medium,
+    /// The most.
     High,
 }

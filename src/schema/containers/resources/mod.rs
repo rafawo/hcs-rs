@@ -1,10 +1,12 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! What a container has, and may use.
 
 use crate::schema;
 use crate::schema::utils::is_default;
@@ -36,17 +38,22 @@ pub struct Processor {
     pub maximum: Option<u64>,
 }
 
+/// The memory of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Memory {
+    /// The most it can use, in MiB.
     #[serde(rename = "SizeInMB")]
     pub size_in_mb: u64,
 }
 
+/// Who can use Hyper-V sockets to and from a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocket {
+    /// The services and their access. A container in a VM inherits the VM's.
     #[serde(default, rename = "Config", skip_serializing_if = "is_default")]
     pub config: Option<schema::hvsocket::HvSocketSystemConfig>,
 
+    /// Whether PowerShell Direct works with the container.
     #[serde(
         default,
         rename = "EnablePowerShellDirect",
@@ -55,8 +62,10 @@ pub struct HvSocket {
     pub enable_powershell_direct: bool,
 }
 
+/// The network of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Networking {
+    /// Whether names without a dot are looked up as they are.
     #[serde(
         default,
         rename = "AllowUnqualifiedDnsQuery",
@@ -64,6 +73,7 @@ pub struct Networking {
     )]
     pub allow_unqualified_dns_query: bool,
 
+    /// The suffixes to try for short names, separated by commas.
     #[serde(
         default,
         rename = "DnsSearchList",
@@ -71,6 +81,7 @@ pub struct Networking {
     )]
     pub dns_search_list: String,
 
+    /// The ID of a container whose network this one shares.
     #[serde(
         default,
         rename = "NetworkSharedContainerName",
@@ -86,6 +97,7 @@ pub struct Networking {
     )]
     pub namespace: String,
 
+    /// The IDs of HNS endpoints. New programs use `namespace`.
     #[serde(
         default,
         rename = "NetworkAdapters",
@@ -103,9 +115,11 @@ pub struct Networking {
 /// the resulting union filesystem at ContainerRootPath.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CombinedLayers {
+    /// The layers to put together.
     #[serde(default, rename = "Layers", skip_serializing_if = "Vec::is_empty")]
     pub layers: Vec<schema::common::resources::Layer>,
 
+    /// The folder for what the container changes.
     #[serde(
         default,
         rename = "ScratchPath",
@@ -113,10 +127,12 @@ pub struct CombinedLayers {
     )]
     pub scratch_path: String,
 
+    /// Where the result shows up.
     #[serde(rename = "ContainerRootPath")]
     pub container_root_path: String,
 }
 
+/// The file system of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Storage {
     /// List of layers that describe the parent hierarchy for a container's
@@ -132,21 +148,27 @@ pub struct Storage {
     #[serde(rename = "Path")]
     pub path: String,
 
+    /// Limits on how fast the container reads and writes.
     #[serde(default, rename = "QoS", skip_serializing_if = "is_default")]
     pub qos: Option<schema::common::resources::StorageQoS>,
 }
 
+/// A folder of the host in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct MappedDirectory {
+    /// The host's folder.
     #[serde(rename = "HostPath")]
     pub host_path: String,
 
+    /// What `host_path` names.
     #[serde(rename = "HostPathType")]
     pub host_path_type: schema::common::resources::PathType,
 
+    /// Where the container sees the folder.
     #[serde(rename = "ContainerPath")]
     pub container_path: String,
 
+    /// Whether the container can only read the folder.
     #[serde(default, rename = "ReadOnly", skip_serializing_if = "is_default")]
     pub read_only: bool,
 
@@ -161,21 +183,29 @@ pub struct MappedDirectory {
     pub support_cloud_files: Option<bool>,
 }
 
+/// What the path of a pipe names.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum MappedPipePathType {
+    /// A pipe on the machine that reads the path, which goes to Windows
+    /// unchanged.
     #[default]
     AbsolutePath,
+    /// A pipe of a VM's host, which the VM reaches over virtual SMB.
     VirtualSmbPipeName,
 }
 
+/// A named pipe of the host in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct MappedPipe {
+    /// The name of the pipe in the container, without `\\.\pipe\`.
     #[serde(rename = "ContainerPipeName")]
     pub container_pipe_name: String,
 
+    /// The host's pipe, such as `\\.\pipe\service`.
     #[serde(rename = "HostPath")]
     pub host_path: String,
 
+    /// What `host_path` names.
     #[serde(rename = "HostPathType")]
     pub host_path_type: MappedPipePathType,
 }

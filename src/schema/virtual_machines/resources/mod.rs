@@ -1,10 +1,12 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! The devices and settings of virtual machines.
 
 pub mod compute;
 pub mod gpu;
@@ -16,47 +18,66 @@ use crate::schema::utils::is_default;
 use crate::schema::utils::*;
 use serde::{Deserialize, Serialize};
 
+/// What a VM boots from.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum UefiBootDevice {
+    /// A disk of a SCSI controller.
     #[default]
     ScsiDrive,
+    /// A virtual SMB share.
     VmbFs,
+    /// The network.
     Network,
+    /// A file on a disk.
     File,
 }
 
+/// A way to boot.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct UefiBootEntry {
+    /// What to boot from.
     #[serde(rename = "DeviceType")]
     pub device_type: UefiBootDevice,
 
+    /// The path of the boot loader, or of the device.
     #[serde(default, rename = "DevicePath", skip_serializing_if = "is_default")]
     pub device_path: String,
 
+    /// The number of the disk on its controller.
     #[serde(default, rename = "DiskNumber", skip_serializing_if = "is_default")]
     pub disk_number: u16,
 
+    /// Text for the boot loader.
     #[serde(default, rename = "OptionalData", skip_serializing_if = "is_default")]
     pub optional_data: String,
 
+    /// The path of the share, for `VmbFs`.
     #[serde(default, rename = "VmbFsRootPath", skip_serializing_if = "is_default")]
     pub vmbfs_root_path: String,
 }
 
+/// Where the firmware's text goes.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum SerialConsole {
+    /// The firmware decides.
     #[default]
     Default,
+    /// Nowhere.
     Disabled,
+    /// The first serial port.
     ComPort1,
+    /// The second serial port.
     ComPort2,
 }
 
+/// The UEFI firmware, which boots from a disk, a share or the network.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Uefi {
+    /// Whether the firmware can be debugged.
     #[serde(default, rename = "EnableDebugger", skip_serializing_if = "is_default")]
     pub enable_debugger: bool,
 
+    /// The ID of the secure boot template, which has the keys to trust.
     #[serde(
         default,
         rename = "SecureBootTemplateId",
@@ -64,9 +85,11 @@ pub struct Uefi {
     )]
     pub secure_boot_template_id: Option<Guid>,
 
+    /// What to boot.
     #[serde(default, rename = "BootThis", skip_serializing_if = "is_default")]
     pub boot_this: Option<UefiBootEntry>,
 
+    /// Where the firmware's text goes.
     #[serde(default, rename = "Console", skip_serializing_if = "is_default")]
     pub console: SerialConsole,
 
@@ -90,21 +113,27 @@ pub struct Uefi {
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct LinuxKernelDirect {
+    /// The host's file with the kernel.
     #[serde(default, rename = "KernelFilePath", skip_serializing_if = "is_default")]
     pub kernel_file_path: String,
 
+    /// The host's file with the initial RAM disk.
     #[serde(default, rename = "InitRdPath", skip_serializing_if = "is_default")]
     pub init_rd_path: String,
 
+    /// The kernel's command line.
     #[serde(default, rename = "KernelCmdLine", skip_serializing_if = "is_default")]
     pub kernel_cmd_line: String,
 }
 
+/// How a VM boots: one of `uefi` and `linux_kernel_direct`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Chipset {
+    /// With UEFI firmware.
     #[serde(default, rename = "Uefi", skip_serializing_if = "is_default")]
     pub uefi: Option<Uefi>,
 
+    /// Whether Num Lock is off at first.
     #[serde(
         default,
         rename = "IsNumLockDisabled",
@@ -112,6 +141,7 @@ pub struct Chipset {
     )]
     pub is_num_lock_disabled: bool,
 
+    /// The serial number of the main board that the guest sees.
     #[serde(
         default,
         rename = "BaseBoardSerialNumber",
@@ -119,6 +149,7 @@ pub struct Chipset {
     )]
     pub base_board_serial_number: String,
 
+    /// The serial number of the case that the guest sees.
     #[serde(
         default,
         rename = "ChassisSerialNumber",
@@ -126,6 +157,7 @@ pub struct Chipset {
     )]
     pub chassis_serial_number: String,
 
+    /// The asset tag of the case that the guest sees.
     #[serde(
         default,
         rename = "ChassisAssetTag",
@@ -133,6 +165,7 @@ pub struct Chipset {
     )]
     pub chassis_asset_tag: String,
 
+    /// Whether the VM's clock is in UTC, not in local time.
     #[serde(default, rename = "UseUtc", skip_serializing_if = "is_default")]
     pub use_utc: bool,
 
@@ -157,9 +190,11 @@ pub struct Chipset {
 /// with empty string indicating a disconnected port.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct ComPort {
+    /// The host's named pipe that the port is connected to.
     #[serde(default, rename = "NamedPipe", skip_serializing_if = "is_default")]
     pub named_pipe: String,
 
+    /// Whether the port is set up for a kernel debugger.
     #[serde(
         default,
         rename = "OptimizeForDebugger",
@@ -171,9 +206,11 @@ pub struct ComPort {
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtioSerialPort {
+    /// The host's named pipe that the port is connected to.
     #[serde(default, rename = "NamedPipe", skip_serializing_if = "is_default")]
     pub named_pipe: String,
 
+    /// The name that the guest sees.
     #[serde(default, rename = "Name", skip_serializing_if = "is_default")]
     pub name: String,
 }
@@ -181,21 +218,27 @@ pub struct VirtioSerialPort {
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtioSerial {
+    /// The ports, by their numbers.
     #[serde(default, rename = "Ports", skip_serializing_if = "is_default")]
     pub ports: std::collections::HashMap<u32, VirtioSerialPort>,
 }
 
+/// Who can connect to a VM's screen, and where.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct RdpConnectionOptions {
+    /// The security IDs of the users who can.
     #[serde(default, rename = "AccessSids", skip_serializing_if = "is_default")]
     pub access_sids: Vec<String>,
 
+    /// The host's named pipe for the connection.
     #[serde(default, rename = "NamedPipe", skip_serializing_if = "is_default")]
     pub named_pipe: String,
 }
 
+/// A monitor.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VideoMonitor {
+    /// Its width in pixels.
     #[serde(
         default,
         rename = "HorizontalResolution",
@@ -203,6 +246,7 @@ pub struct VideoMonitor {
     )]
     pub horizontal_resolution: u16,
 
+    /// Its height in pixels.
     #[serde(
         default,
         rename = "VerticalResolution",
@@ -210,6 +254,7 @@ pub struct VideoMonitor {
     )]
     pub vertical_resolution: u16,
 
+    /// Who can see it, and where.
     #[serde(
         default,
         rename = "ConnectionOptions",
@@ -218,14 +263,18 @@ pub struct VideoMonitor {
     pub connection_options: Option<RdpConnectionOptions>,
 }
 
+/// A mouse.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Mouse {}
 
+/// A keyboard.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Keyboard {}
 
+/// An enhanced session, over RDP to the guest.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct EnhancedModeVideo {
+    /// Who can connect to it, and where.
     #[serde(
         default,
         rename = "ConnectionOptions",
@@ -234,11 +283,14 @@ pub struct EnhancedModeVideo {
     pub connection_options: Option<RdpConnectionOptions>,
 }
 
+/// The memory dumps of a Windows guest.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct WindowsCrashReporting {
+    /// The host's file for the dump.
     #[serde(rename = "DumpFileName")]
     pub dump_filename: String,
 
+    /// The largest dump to write, in bytes.
     #[serde(default, rename = "MaxDumpSize", skip_serializing_if = "is_default")]
     pub max_dump_size: i64,
 
@@ -247,8 +299,10 @@ pub struct WindowsCrashReporting {
     pub dump_type: Option<String>,
 }
 
+/// What to do when the guest crashes.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct GuestCrashReporting {
+    /// Where to write a Windows guest's memory.
     #[serde(
         default,
         rename = "WindowsCrashSettings",
@@ -260,56 +314,77 @@ pub struct GuestCrashReporting {
 /// The settings used to configure guest activation.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Licensing {
+    /// The ID of the container that the license is for.
     #[serde(rename = "ContainerID")]
     pub container_id: Guid,
 
+    /// The packages that are licensed.
     #[serde(rename = "PackageFamilyNames")]
     pub package_family_names: Vec<String>,
 }
 
+/// A battery that shows the host's.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Battery {}
 
+/// A date and time, as in Win32's `SYSTEMTIME`. In a [`TimeZoneInformation`]
+/// with the year 0, `day` counts the weeks: 5 is the month's last.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SystemTime {
+    /// The year.
     #[serde(rename = "Year")]
     pub year: u16,
+    /// The month, from 1.
     #[serde(rename = "Month")]
     pub month: u16,
+    /// The day of the week, from 0 for Sunday.
     #[serde(rename = "DayOfWeek")]
     pub day_of_week: u16,
+    /// The day of the month.
     #[serde(rename = "Day")]
     pub day: u16,
+    /// The hour.
     #[serde(rename = "Hour")]
     pub hour: u16,
+    /// The minute.
     #[serde(rename = "Minute")]
     pub minute: u16,
+    /// The second.
     #[serde(rename = "Second")]
     pub second: u16,
+    /// The milliseconds.
     #[serde(rename = "Milliseconds")]
     pub milliseconds: u16,
 }
 
+/// A time zone, as in Win32's `TIME_ZONE_INFORMATION`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct TimeZoneInformation {
+    /// The minutes to add to local time for UTC.
     #[serde(rename = "Bias")]
     pub bias: i32,
 
+    /// The name of standard time.
     #[serde(rename = "StandardName")]
     pub standard_name: String,
 
+    /// When standard time starts.
     #[serde(rename = "StandardDate")]
     pub standard_date: SystemTime,
 
+    /// The minutes to add to `bias` in standard time.
     #[serde(rename = "StandardBias")]
     pub standard_bias: i32,
 
+    /// The name of daylight saving time.
     #[serde(rename = "DaylightName")]
     pub daylight_name: String,
 
+    /// When daylight saving time starts.
     #[serde(rename = "DaylightDate")]
     pub daylight_date: SystemTime,
 
+    /// The minutes to add to `bias` in daylight saving time.
     #[serde(rename = "DaylightBias")]
     pub daylight_bias: i32,
 }
@@ -318,9 +393,11 @@ pub struct TimeZoneInformation {
 /// by the GCS every time a VM starts or restores.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocketAddress {
+    /// The VM's own address.
     #[serde(rename = "LocalAddress")]
     pub local_address: Guid,
 
+    /// The address of its host.
     #[serde(rename = "ParentAddress")]
     pub parent_address: Guid,
 }
@@ -328,18 +405,23 @@ pub struct HvSocketAddress {
 /// HvSocket configuration for a VM
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocket {
+    /// The services and their access.
     #[serde(default, rename = "HvSocketConfig", skip_serializing_if = "is_default")]
     pub hvsocket_config: crate::schema::hvsocket::HvSocketSystemConfig,
 }
 
+/// Mounts a CimFS image.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CimMount {
+    /// The folder of the image.
     #[serde(default, rename = "ImagePath", skip_serializing_if = "is_default")]
     pub image_path: String,
 
+    /// The name of the file system in it.
     #[serde(default, rename = "FileSystemName", skip_serializing_if = "is_default")]
     pub file_system_name: String,
 
+    /// An ID for the volume that shows the files.
     #[serde(default, rename = "VolumeGuid", skip_serializing_if = "is_default")]
     pub volume_guid: Guid,
 
@@ -355,17 +437,22 @@ pub struct CimMount {
     pub mount_flags: Option<u32>,
 }
 
+/// A part of a section that a VM shares with its host.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SharedMemoryRegion {
+    /// The name of the host's section.
     #[serde(rename = "SectionName")]
     pub section_name: String,
 
+    /// Where the part starts in the section, in bytes.
     #[serde(default, rename = "StartOffset", skip_serializing_if = "is_default")]
     pub start_offset: u64,
 
+    /// Its length in bytes.
     #[serde(rename = "Length")]
     pub length: u64,
 
+    /// Whether the guest can write to it.
     #[serde(
         default,
         rename = "AllowGuestWrite",
@@ -373,6 +460,7 @@ pub struct SharedMemoryRegion {
     )]
     pub allow_guest_write: bool,
 
+    /// Whether the guest isn't told about it.
     #[serde(
         default,
         rename = "HiddenFromGuest",
@@ -381,12 +469,15 @@ pub struct SharedMemoryRegion {
     pub hidden_from_guest: bool,
 }
 
+/// The memory that a VM shares with its host.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SharedMemoryConfiguration {
+    /// Each region.
     #[serde(default, rename = "Regions", skip_serializing_if = "is_default")]
     pub regions: Vec<SharedMemoryRegion>,
 }
 
+/// The kernel integration device.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct KernelIntegration {}
 
@@ -397,14 +488,18 @@ pub enum StateOverride {
     /// Use the default mode specified by the system.
     #[default]
     Default,
+    /// Off.
     Disabled,
+    /// On.
     Enabled,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum ApplySecureBootTemplateType {
+    /// Leaves the keys as they are.
     #[default]
     Skip,
+    /// Sets the template's keys.
     Apply,
 }

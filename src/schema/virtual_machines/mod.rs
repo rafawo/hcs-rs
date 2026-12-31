@@ -1,10 +1,12 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Virtual machines.
 
 pub mod resources;
 pub mod services;
@@ -13,8 +15,10 @@ use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// The devices of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Devices {
+    /// The serial ports, by their numbers from 0.
     #[serde(default, rename = "ComPorts", skip_serializing_if = "is_default")]
     pub com_ports: std::collections::HashMap<u32, schema::virtual_machines::resources::ComPort>,
 
@@ -22,12 +26,17 @@ pub struct Devices {
     #[serde(default, rename = "VirtioSerial", skip_serializing_if = "is_default")]
     pub virtio_serial: Option<schema::virtual_machines::resources::VirtioSerial>,
 
+    /// The SCSI controllers, by name. A name that is a GUID is the
+    /// controller's ID in the guest; the ID comes from the name otherwise.
     #[serde(default, rename = "Scsi", skip_serializing_if = "is_default")]
     pub scsi: std::collections::HashMap<String, schema::virtual_machines::resources::storage::Scsi>,
 
+    /// Virtual persistent memory.
     #[serde(default, rename = "VirtualPMem", skip_serializing_if = "is_default")]
     pub virtual_pmem: Option<schema::virtual_machines::resources::storage::VirtualPMemController>,
 
+    /// The network adapters, by name. The name gives the adapter's ID in the
+    /// guest, as for `scsi`.
     #[serde(
         default,
         rename = "NetworkAdapters",
@@ -38,18 +47,23 @@ pub struct Devices {
         schema::virtual_machines::resources::network::NetworkAdapter,
     >,
 
+    /// The monitor.
     #[serde(default, rename = "VideoMonitor", skip_serializing_if = "is_default")]
     pub video_monitor: Option<schema::virtual_machines::resources::VideoMonitor>,
 
+    /// The keyboard.
     #[serde(default, rename = "Keyboard", skip_serializing_if = "is_default")]
     pub keyboard: Option<schema::virtual_machines::resources::Keyboard>,
 
+    /// The mouse.
     #[serde(default, rename = "Mouse", skip_serializing_if = "is_default")]
     pub mouse: Option<schema::virtual_machines::resources::Mouse>,
 
+    /// Who can use the VM's Hyper-V sockets.
     #[serde(default, rename = "HvSocket", skip_serializing_if = "is_default")]
     pub hvsocket: Option<schema::virtual_machines::resources::HvSocket>,
 
+    /// The enhanced session, over RDP.
     #[serde(
         default,
         rename = "EnhancedModeVideo",
@@ -57,6 +71,7 @@ pub struct Devices {
     )]
     pub enhanced_mode_video: Option<schema::virtual_machines::resources::EnhancedModeVideo>,
 
+    /// What to do when the guest crashes.
     #[serde(
         default,
         rename = "GuestCrashReporting",
@@ -64,24 +79,31 @@ pub struct Devices {
     )]
     pub guest_crash_reporting: Option<schema::virtual_machines::resources::GuestCrashReporting>,
 
+    /// The host's folders that a Windows guest sees.
     #[serde(default, rename = "VirtualSmb", skip_serializing_if = "is_default")]
     pub virtual_smb: Option<schema::virtual_machines::resources::storage::VirtualSmb>,
 
+    /// The host's folders that a Linux guest sees.
     #[serde(default, rename = "Plan9", skip_serializing_if = "is_default")]
     pub plan9: Option<schema::virtual_machines::resources::storage::Plan9>,
 
+    /// A battery that shows the host's.
     #[serde(default, rename = "Battery", skip_serializing_if = "is_default")]
     pub battery: Option<schema::virtual_machines::resources::Battery>,
 
+    /// Devices that a program on the host emulates, by name. The name gives
+    /// the device's ID in the guest, as for `scsi`.
     #[serde(default, rename = "FlexibleIov", skip_serializing_if = "is_default")]
     pub flexible_iov: std::collections::HashMap<
         String,
         schema::virtual_machines::resources::vpci::FlexibleIoDevice,
     >,
 
+    /// Memory that the VM shares with the host.
     #[serde(default, rename = "SharedMemory", skip_serializing_if = "is_default")]
     pub shared_memory: Option<schema::virtual_machines::resources::SharedMemoryConfiguration>,
 
+    /// The kernel integration device, which newer schema versions don't have.
     #[serde(
         default,
         rename = "KernelIntegration",
@@ -101,6 +123,7 @@ pub struct Devices {
     >,
 }
 
+/// Whether the VM's worker process runs in an app container.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum AppContainerLaunchType {
     /// Use None or global setting.
@@ -114,24 +137,32 @@ pub enum AppContainerLaunchType {
     AppContainer,
 }
 
+/// How the VM's worker process starts.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct LaunchOptions {
+    /// Whether it runs in an app container.
     #[serde(default, rename = "Type", skip_serializing_if = "is_default")]
     pub launch_type: AppContainerLaunchType,
 }
 
+/// What goes into the dump of a process.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum ProcessDumpType {
+    /// Nothing: no dump is made.
     #[default]
     None,
+    /// The process's memory.
     Heap,
+    /// A minimal dump.
     Mini,
+    /// What the custom flags say.
     Custom,
 }
 
 /// Configuration for a process dump
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct ProcessDump {
+    /// What goes into the dump.
     #[serde(default, rename = "Type", skip_serializing_if = "is_default")]
     pub dump_type: ProcessDumpType,
 
@@ -148,6 +179,7 @@ pub struct ProcessDump {
     pub dump_filename: String,
 }
 
+/// How to find problems of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct DebugOptions {
     /// Capture a save state to the given file if the guest crashes.
@@ -183,6 +215,7 @@ pub struct DebugOptions {
     pub firmware_dump_file_name: Option<String>,
 }
 
+/// The files with the state of a VM and its firmware.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct GuestState {
     /// The path to an existing file uses for persistent guest state storage.
@@ -226,7 +259,9 @@ pub struct GuestState {
 /// Not in Microsoft's reference.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum GuestStateFileType {
+    /// A file of its own.
     FileMode,
+    /// A disk with the state on it.
     BlockStorage,
 
     /// A value this crate doesn't know.
@@ -242,6 +277,7 @@ pub struct SecuritySettings {
     #[serde(default, rename = "EnableTpm", skip_serializing_if = "Option::is_none")]
     pub enable_tpm: Option<bool>,
 
+    /// What isolates the VM from the host.
     #[serde(default, rename = "Isolation", skip_serializing_if = "Option::is_none")]
     pub isolation: Option<IsolationSettings>,
 }
@@ -250,6 +286,7 @@ pub struct SecuritySettings {
 /// Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct IsolationSettings {
+    /// The kind of isolation.
     #[serde(
         default,
         rename = "IsolationType",
@@ -261,6 +298,7 @@ pub struct IsolationSettings {
     #[serde(default, rename = "DebugHost", skip_serializing_if = "Option::is_none")]
     pub debug_host: Option<String>,
 
+    /// The port for debugging the isolated firmware.
     #[serde(default, rename = "DebugPort", skip_serializing_if = "Option::is_none")]
     pub debug_port: Option<i64>,
 
@@ -292,6 +330,7 @@ pub enum IsolationType {
     /// AMD SEV-SNP.
     SecureNestedPaging,
 
+    /// The host's hypervisor.
     VirtualizationBasedSecurity,
 
     /// A value this crate doesn't know.
@@ -299,6 +338,7 @@ pub enum IsolationType {
     Other(String),
 }
 
+/// The saved state that a VM starts from.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct RestoreState {
     /// The path to the save state file to restore the system from.
@@ -319,6 +359,7 @@ pub struct RestoreState {
     pub template_system_id: String,
 }
 
+/// The connection of HCS to the agent in a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct GuestConnection {
     /// Use Vsock rather than Hyper-V sockets to communicate with the guest service.

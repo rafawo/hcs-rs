@@ -1,0 +1,72 @@
+# Architecture
+
+How hcs-rs is put together, for people who change it. The [README](../README.md) says what it does, and [adr](adr/README.md) has the decisions behind the bindings and errors.
+
+## Layers
+
+Each layer uses the ones below it, and never the ones above.
+
+```text
+container    utility_vm    guest           run things
+layers       storage       wim             images and disks
+computecore  computenetwork  computestorage  hypervdevicevirtualization  cimfs  sockets
+schema       netschema                     the documents, on any OS
+dll  ffi  handle  error  json  sync        shared by all, private except handle
+```
+
+- **The bottom** has what every module needs, once. `dll` looks functions up at run time, `ffi` converts strings, GUIDs and results, `error` words errors, `json` reads and writes documents, and `sync` has the promise and the callback registry that asynchronous code is built on. Look here before you write a helper.
+- **The documents** are plain serde types. They know nothing of Windows.
+- **The wrappers** have one Rust function for each C function, take documents as strings, and hold no opinion. The exception is `computenetwork`, which also takes the `netschema` types with the `schema` feature.
+- **Images and disks** and **running things** do what [hcsshim](https://github.com/microsoft/hcsshim) does in Go: the sequences of calls, and the documents, that make a container.
+
+`container`, `utility_vm` and `guest` refer to each other: a container can be in a VM, and a command can run in either, or through the guest's agent. What containers and VMs do in the same way is in `container::system`.
+
+## Conventions
+
+- **windows-sys never shows.** No public signature has one of its types. CI checks the documentation for them.
+- **`unsafe` stays at the call.** Each `unsafe` block has a `SAFETY` comment, which clippy checks, and safe code around it. The few unsafe public functions take raw handles or pointers.
+- **Blocking and async are one implementation.** Above `computecore`, the `*_async` form has the code, and the blocking one is `block_on` of it. In `computecore`, both wait for the same `Operation`. No runtime is needed: a callback of HCS or of the Windows thread pool wakes the task.
+- **Things that stop or undo on drop** also have a method that does it and returns errors, such as `close`.
+- **What the crate picks, the caller can pick.** Every automatic choice, such as the place of a disk in a VM, has a method or parameter to make it.
+- **Schema fields** are named after Microsoft's reference, with `#[serde(rename)]`. Their documentation says which version added them. New ones are `Option`, because HCS tells a zero from nothing. There is no cargo feature for a version of Windows: the host's build is only known at run time.
+- **Untested code says so**, in the item's documentation and in the README's "What is tested".
+
+## Hard-won facts
+
+The code has comments where Windows is surprising. These concern more than one place:
+
+- Closing the last handle of a compute system stops it in the background, with its files still in use. Everything here terminates, waits, and then closes.
+- HCS replays a system's exit to a callback that is registered after it. The exit futures rely on that.
+- A Linux guest wants a disk unplugged by its agent before HCS detaches it.
+- The agent of a Linux guest reports a process's exit only after the host has closed its end of the output pipes. `PipeReader` closes when it reads the end.
+- The agent of a Windows guest only finds disks on the first SCSI controller.
+- A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it.
+
+## Tests
+
+| Where | What | Runs on |
+| --- | --- | --- |
+| `src/**` | Unit tests: the documents that builders write, parsers, ext4, callbacks | any OS, if the code does |
+| `tests/schema_reference.rs` | Every type, field and name of the schema, against `tests/schema_reference.json`, which comes from Microsoft's reference | any OS |
+| `tests/*.rs` | The rest, against the real Windows: containers, VMs, networks, layers, images from registries | Windows, as an administrator |
+
+GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on `windows-latest`. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
+
+The Linux VMs need a kernel and an initrd. `scripts/linux-guest.sh <folder>` builds them with Docker, on Linux: WSL 2's kernel, and Alpine with the guest agent from hcsshim. Set `HCS_RS_LINUX_GUEST` to the folder. Without it those tests do nothing, as in the job for the minimum Rust version.
+
+```sh
+# On any OS:
+cargo test --all-features
+rustup target add x86_64-pc-windows-msvc
+cargo clippy --target x86_64-pc-windows-msvc --all-features --all-targets
+cargo doc --target x86_64-pc-windows-msvc --all-features --no-deps
+
+# On Windows, as an administrator:
+cargo test --all-features -- --nocapture
+```
+
+## Not there
+
+- A fake HCS, to test programs that use this crate without Windows. The documents can be tested anywhere, and CI has the real HCS.
+- Checking a document against the schema version of the host. HCS refuses what it doesn't know, and says what it was.
+- hcsshim's containerd shims, `runhcs`, `ncproxy` and the policy engine for confidential containers.

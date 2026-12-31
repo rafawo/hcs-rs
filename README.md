@@ -4,47 +4,38 @@
 [![docs.rs](https://docs.rs/hcs-rs/badge.svg)](https://docs.rs/hcs-rs)
 [![CI](https://github.com/rafawo/hcs-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/rafawo/hcs-rs/actions/workflows/ci.yml)
 
-Rust wrappers of the Windows [Host Compute Service](https://learn.microsoft.com/virtualization/api/hcs/overview) (HCS) API, which Windows containers and Hyper-V utility VMs are built on, together with typed [serde](https://serde.rs) models of its JSON schema.
+Windows containers and Hyper-V utility VMs from Rust: idiomatic wrappers of the Windows [Host Compute Service](https://learn.microsoft.com/virtualization/api/hcs/overview) (HCS) and [Host Compute Network](https://learn.microsoft.com/windows-server/networking/technologies/hcn/hcn-top) (HCN) APIs, typed models of their JSON documents, and, behind features, all it takes to run a container from an image in a registry.
 
-## What it wraps
+## Examples
 
-| Module | Windows API | DLL |
-| --- | --- | --- |
-| `computecore` | [Compute systems and processes](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview) (computecore.h) | computecore.dll |
-| `computenetwork` | [Host Compute Network](https://learn.microsoft.com/windows-server/networking/technologies/hcn/hcn-top) (computenetwork.h) | computenetwork.dll |
-| `computestorage` | Container layers and storage (computestorage.h) | computestorage.dll |
-| `cimfs` | [Composite image file system](https://learn.microsoft.com/windows/win32/api/_cimfs/) (cimfs.h) | cimfs.dll |
-| `wim` | [Windows imaging](https://learn.microsoft.com/previous-versions/msdn10/dd851933%28v=msdn.10%29) (wimgapi.h) | wimgapi.dll |
-| `hypervdevicevirtualization` | [Hyper-V device emulation](https://learn.microsoft.com/virtualization/api/hcs/reference/hdv/devicevirtualization) (vmdevicehost.h) | vmdevicehost.dll |
-| `schema`, `netschema` | The [HCS schema](https://learn.microsoft.com/virtualization/api/hcs/schemareference) and HCN documents | |
-
-All of them are served by the Host Compute Service (vmcompute.exe). The C declarations are private to the crate: the public API takes and returns Rust types.
-
-## Features
-
-| Feature | Default | What it adds |
-| --- | --- | --- |
-| `schema` | yes | The HCS schema types, version 2.0 to 2.6, and the HCN documents. Builds on every target. |
-| `storage` | no | Container storage workflows: base image and utility VM image setup, container sandboxes, VM group access. Windows only; adds virtdisk-rs. |
-| `layers` | no | Native import of Windows image layers from their tar or tar.gz archives, export back to tar, and a store of unpacked layers (Windows only). Linux image layers to and from ext4 disks, on any OS. Adds tar and flate2, and turns on `storage`. |
-| `cimfs` | no | CimFS images (cimfs.dll), and Windows image layers in them. Windows only; turns on `layers`. |
-| `containers` | no | Windows containers, process isolated or in utility VMs (Hyper-V isolation), Linux containers in Linux VMs, and the commands run in them. Windows only; turns on `storage`. |
-| `guest` | no | The protocol of the agent in a utility VM, to run commands and containers in it without HCS in between, as hcsshim does. Windows only; turns on `containers` and `sockets`. |
-| `confidential` | no | Confidential VMs, Linux and Windows, and the security policy of their agent. Not tested on real hardware. Windows only; turns on `guest`. |
-| `images` | no | WIM images: reading, applying and capturing them, and installing one as a utility VM image. Windows only; turns on `storage`. |
-| `pull` | no | Pulling Windows and Linux images from registries and unpacking them. Adds dkreg, and turns on `layers`. |
-| `sockets` | no | Named pipes and Hyper-V sockets, to talk with programs in containers and VMs. Windows only; adds no dependency. |
-| `async` | no | futures-io's `AsyncRead` and `AsyncWrite` for process pipes and sockets. Awaiting HCS calls needs no feature. Windows only. |
-| `tokio` | no | tokio's `AsyncRead` and `AsyncWrite` for process pipes and sockets. Windows only. |
-
-## Example
+Pull an image and run a command in a container, with the features `containers` and `pull`:
 
 ```rust,no_run
-use hcs_rs::computecore::{self, ComputeSystem, EventKind, EventOptions};
+use std::path::Path;
 
-println!("{}", computecore::service_properties(None)?);
+use hcs_rs::container::Container;
+use hcs_rs::layers::LayerStore;
 
-// Open a running container and watch for it to stop.
+let store = LayerStore::open(Path::new(r"C:\layers"))?;
+let image = store.pull("mcr.microsoft.com/windows/nanoserver:ltsc2025")?;
+
+let sandbox = image.create_sandbox(Path::new(r"C:\containers\one.vhdx"))?;
+let container = Container::builder("one")
+    .memory_mb(512)
+    .create(sandbox.mount(&image.layer_data()?)?)?;
+container.start()?;
+
+let output = container.command("cmd").args(["/c", "ver"]).output()?;
+println!("{}", String::from_utf8_lossy(&output.stdout));
+container.close()?;
+# Ok::<(), winerror_rs::Error>(())
+```
+
+Or call HCS directly, which needs no feature. This watches for a container to stop:
+
+```rust,no_run
+use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
+
 let mut system = ComputeSystem::open("my-container")?;
 system.set_callback(EventOptions::empty(), |event| {
     if event.kind() == EventKind::SystemExited {
@@ -55,29 +46,90 @@ system.shutdown(None)?;
 # Ok::<(), winerror_rs::Error>(())
 ```
 
-Handles close on drop. Each handle type can also give up its handle (`into_raw`), take over one (`from_raw`), lend it (`as_raw`), or be a `Borrowed` view of a handle someone else owns (`borrow_raw`).
+The [documentation](https://docs.rs/hcs-rs) of each module has more.
 
-The HCS DLLs are loaded at run time, so a program using hcs-rs starts on any Windows build. A function the running Windows lacks returns `ERROR_PROC_NOT_FOUND`.
+## Modules
+
+These wrap a Windows API. The first four have a Rust counterpart for every function of their DLL. The C declarations are private to the crate.
+
+| Module | Windows API | DLL |
+| --- | --- | --- |
+| `computecore` | [Compute systems and processes](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview) | computecore.dll |
+| `computenetwork` | [Host Compute Network](https://learn.microsoft.com/windows-server/networking/technologies/hcn/hcn-top) | computenetwork.dll |
+| `computestorage` | [Container layers and storage](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview#layer-storage-apis) | computestorage.dll |
+| `hypervdevicevirtualization` | [Hyper-V device emulation](https://learn.microsoft.com/virtualization/api/hcs/reference/hdv/devicevirtualization) | vmdevicehost.dll |
+| `cimfs` | [Composite image file system](https://learn.microsoft.com/windows/win32/api/_cimfs/) | cimfs.dll |
+| `wim` | [Windows imaging](https://learn.microsoft.com/previous-versions/msdn10/dd851933%28v=msdn.10%29) | wimgapi.dll |
+| `sockets` | Named pipes and [Hyper-V sockets](https://learn.microsoft.com/virtualization/hyper-v-on-windows/user-guide/make-integration-service) | |
+
+These have the documents that the calls take and return, and work on any OS.
+
+| Module | Documents |
+| --- | --- |
+| `schema` | The [HCS schema](https://learn.microsoft.com/virtualization/api/hcs/schemareference), versions 2.0 to 2.6 |
+| `netschema` | The [HCN schema](https://learn.microsoft.com/virtualization/api/hcn/hns_schema), version 2 |
+
+These are built on the others.
+
+| Module | What it does |
+| --- | --- |
+| `container` | Runs Windows containers, process isolated or in a VM, Linux containers in a VM, and host-process containers, and commands in them |
+| `utility_vm` | Runs Windows and Linux VMs for containers: devices, saving, cloning, live migration, CPU groups, confidential VMs |
+| `layers` | Imports and exports image layers, keeps them in a store, and pulls images |
+| `storage` | Sets up base images, and the disks that containers write to |
+| `guest` | Talks with the agent in a VM without HCS in between |
+
+## Features
+
+Only `schema` is on by default. All but `schema`, and the Linux part of `layers` and `pull`, are for Windows only.
+
+| Feature | What it adds | Turns on | New dependencies |
+| --- | --- | --- | --- |
+| `schema` | `schema` and `netschema`, and typed calls in `computenetwork` | | serde, serde_json, chrono, base64, hex |
+| `storage` | `storage` | `schema` | virtdisk-rs |
+| `layers` | `layers`, and `layers::linux` on any OS | `storage` | tar, flate2 |
+| `cimfs` | `cimfs`, and `layers::cim`. Needs Windows Server 2025. | `layers` | |
+| `pull` | `LayerStore::pull`, and `layers::pull_linux` on any OS | `layers` | dkreg |
+| `containers` | `container` and `utility_vm` | `storage` | |
+| `images` | `wim` | `storage` | |
+| `sockets` | `sockets` | | |
+| `guest` | `guest` | `containers`, `sockets` | |
+| `confidential` | `utility_vm::confidential` | `guest` | |
+| `async` | futures-io's `AsyncRead` and `AsyncWrite` for pipes and sockets | | futures-io |
+| `tokio` | tokio's `AsyncRead` and `AsyncWrite` for pipes and sockets | | tokio |
+
+Awaiting HCS calls needs neither `async` nor `tokio`: every call that takes time has an `*_async` form, which works with any runtime.
+
+## Good to know
+
+- **Handles** close on drop. Each handle type can also give up its handle (`into_raw`), take over one (`from_raw`), lend it (`as_raw`), or be a `Borrowed` view of a handle that someone else owns (`borrow_raw`).
+- **Errors** are [`winerror_rs::Error`](https://docs.rs/winerror-rs), with the `HRESULT`, its message, and the document in which HCS or HCN says what was wrong.
+- **The DLLs** are loaded at run time, so a program that uses hcs-rs starts on any Windows. A function that the running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`.
+- **What the crate picks** for you, such as the place of a disk in a VM or the ID of a volume, you can choose instead.
+- **Rights:** nearly every call needs an administrator, or a member of the Hyper-V Administrators group for what only concerns VMs.
 
 ## Requirements
 
-- Windows Server 2019 or Windows 10 1809 (build 17763) or later, x86_64, for the API modules.
-- Rust 1.85 or later.
-
-The `schema` module builds anywhere, so code that writes HCS documents can be tested on Linux.
+- Windows Server 2019 or Windows 10 1809 (build 17763) or newer, x86_64. What needs a newer one says so in its documentation.
+- The Containers feature of Windows, and the Hyper-V feature for VMs.
+- Rust 1.85 or newer.
 
 ## What is tested
 
-CI runs the crate on Windows Server 2025, with real containers, Windows and Linux VMs, networks and images from registries. A few features need hardware or a Windows version that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and are checked only as far as the documents they write:
+CI runs the crate on Windows Server 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested.
 
-- CPU groups (`utility_vm::cpu_group`), and changing the processor limits of a running VM.
-- PCI devices in VMs (`utility_vm::pci`).
+A few features need hardware or a Windows version that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and only the documents they write are checked:
+
+- CPU groups (`CpuGroup`), and changing the processor limits of a running VM.
+- PCI devices in VMs (`UtilityVm::assign_device`).
 - Confidential VMs (`utility_vm::confidential`).
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 
+[docs/ARCHITECTURE.md](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md) says how the crate is built and tested.
+
 ## Status
 
-Version 0.10.0 is in development. It moves the crate to edition 2024, windows-sys and the shared `winerror-rs` error type, and brings the schema up to version 2.6. The changelog below lists what has landed so far.
+Version 0.10.0 is in development, and isn't on crates.io yet. The changelog has what is new in it.
 
 ## License
 
@@ -87,62 +139,70 @@ Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT l
 
 ### 0.10.0 - Unreleased
 
+The crate is rewritten: safe types instead of thin wrappers, current dependencies, and containers, VMs and image layers on top.
+
 Breaking changes:
 
-- Edition 2024; the minimum Rust version is 1.85.
-- Errors are [`winerror_rs::Error`](https://docs.rs/winerror-rs), which carries the `HRESULT`, its system message and, for HCS and HCN calls, the error document the service returned. `HcsResult<T>` and `HcnResult<T>` are aliases of `winerror_rs::Result<T>`. `ResultCode` and `computenetwork::ErrorResult` are gone, and the `compute` module is gone: the HCS, HCN, Hyper-V and VM codes are in `winerror_rs::codes`.
-- The schema uses `winutils_rs::guid::Guid`, re-exported as `schema::utils::Guid`. `GuidSerde` is a deprecated alias. The JSON format is unchanged.
-- The `19h1` feature is gone. Schema 2.2 types are always available, and the 2.2 fields that were required are now `Option`: `Device::device_type`, `Device::location_path`, `Memory::pin_backing_pages` and `Memory::forbid_small_backing_pages`.
-- The `bindings` feature is gone; the C declarations are private.
-- `computecore` is rewritten around owned types. `ComputeSystem`, `Process` and `Operation` close their handles on drop, take and return `&str` and `Path`, and return the HCS result document as a `String`, or as the error's detail on failure. Every call has a blocking form, such as `system.start(None)`, and a `*_with` form that takes an `Operation` to wait on later, cancel, or be called back on. A new process's pipes are `PipeWriter` and `PipeReader`; `into_handle` returns the handle. The free functions taking raw handles, `HcsSafeHandle`, `HcsWrappedHandleDropPolicy` and `computecore::utilities` are gone. In 0.9 terms: `HcsSystem`, `HcsProcess` and `HcsOperation` become `ComputeSystem`, `Process` and `Operation`; `set_handle_policy(Ignore)` becomes `into_raw`; `wrap_handle` becomes the unsafe `from_raw`, or `borrow_raw` for a handle someone else owns; `get_result` becomes `result`, and `wait_for_result(ms)` becomes `wait(Some(duration))`.
-- Callbacks are closures. `Operation::with_completion` runs once when the call completes; `ComputeSystem::set_callback` and `Process::set_callback` receive an `Event` with its `EventKind` and JSON data. A panic in a callback is caught.
-- `hypervdevicevirtualization` is rewritten, and the `utilities` feature is gone. A `DeviceHost` is initialized for a `ComputeSystem` and tears itself down on drop. Devices implement the `PciDevice` trait, whose methods take `&self` and Rust types (`PciBar`, `PciDetails`, `&[u8]`, `&[String]`), and are added with `host.create_pci_device`. A device reaches its VM through the `DeviceInstance` it gets in `initialize`: guest memory is read and written as bytes (the 0.9 `read_guest_memory<T>`, which could fill any type with arbitrary bytes, is gone), guest memory apertures unmap on drop, and calls after the host is torn down fail with `E_HANDLE` instead of using a stale handle. `HdvRegisterDoorbellPage` and `HdvUnregisterDoorbellPage`, which Windows doesn't export, are replaced by `register_doorbell` and `unregister_doorbell` with a `DoorbellMatch`. `HdvHost`, `HdvPciDeviceBase`, `HdvPciDeviceBaseWrapper` and the `defs` module are gone.
-- `computenetwork` is rewritten around owned types: `Network`, `Endpoint`, `Namespace`, `LoadBalancer` and `GuestNetworkService` close on drop and have `create`, `open`, `enumerate`, `modify`, `properties` and `delete`. An endpoint is created with `network.create_endpoint`. IDs are `Guid`, a `None` query means the default `HostComputeQuery`, and the HCN error record is the error's detail. Notification callbacks are closures that unregister when their `NotificationCallback` is dropped. The free functions, `computenetwork::defs` and the `*Handle` aliases are gone.
-- `computestorage` takes `&Path` for every path and `BorrowedHandle` for VHD handles, takes optional options documents as `Option<&str>`, and returns `layer_vhd_mount_path` (was `get_layer_vhd_mount_path`) as a `PathBuf`. `setup_base_os_layer` takes the VHD as `Option<BorrowedHandle>`: `None` for a container layer, the attached VHD for a utility VM layer.
+- Edition 2024. The minimum Rust version is 1.85.
+- Errors are `winerror_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `winerror_rs::codes`.
+- The features `19h1`, `bindings` and `utilities` are gone. Schema 2.2 is always there, and its fields that were required are `Option`. The C declarations are private.
+- `computecore` has owned types, closures for callbacks, and `&str`, `Path` and `String` for parameters and results.
 
-Other changes:
+  | 0.9 | 0.10 |
+  | --- | --- |
+  | `HcsSystem`, `HcsProcess`, `HcsOperation` | `ComputeSystem`, `Process`, `Operation` |
+  | a function with an operation | `system.start(None)`, or `system.start_with(&operation, None)` |
+  | `get_result`, `wait_for_result(ms)` | `result`, `wait(Some(duration))` |
+  | `set_handle_policy(Ignore)` | `into_raw` |
+  | `wrap_handle` | `from_raw`, or `borrow_raw` for a handle that someone else owns |
 
-- The `schema` feature (on by default) builds and tests on every target, not only Windows. The API modules are Windows only.
-- Dependencies updated: base64 0.22, hex 0.4, chrono 0.4 without default features.
-- GitHub Actions CI: tests on Linux and Windows, clippy, rustdoc and the minimum Rust version.
-- Licensed MIT OR Apache-2.0 in the manifest, matching the license files.
-- computecore.dll is loaded, and its functions looked up, at run time. A program using hcs-rs starts on any Windows build; a function that build lacks fails with `ERROR_PROC_NOT_FOUND`, and a host without the DLL fails with `ERROR_MOD_NOT_FOUND`, each with a detail naming what is missing.
-- New in `computenetwork`: `Endpoint::addresses` and `Endpoint::stats`, guest network services with port reservations, and `guest_network_port_reservations`.
-- computenetwork.dll and computestorage.dll are loaded at run time too, and `computestorage::setup_base_os_volume` is new.
-- vmdevicehost.dll is loaded at run time, and `hypervdevicevirtualization` wraps every function in it: new are `DeviceHost::initialize_with` (`HdvInitializeDeviceHostEx`), section-backed MMIO ranges, and the out-of-process host functions `DeviceHost::initialize_for_proxy` and `proxy_device_host`. A panic in a device callback is caught and returned to HDV as `E_FAIL`.
-- The winapi, widestring and winutils-rs 0.2 dependencies are gone.
-- New `storage` feature (Windows): `prepare_container_base_image` and `prepare_utility_vm_image` set up an imported base layer's VHDs, `Sandbox` creates a container's writable layer and mounts it over its parent layers until the `MountedSandbox` is dropped, `remove_image` deletes a layer, and `grant_vm_group_access` / `revoke_vm_group_access` edit a file's or folder's ACL for the Virtual Machines group on every supported Windows. It uses virtdisk-rs.
-- New `layers` feature (Windows): Windows image layers are imported from their tar or tar.gz archives, and exported to tar, natively, with no expandlayer.exe or other tool. `layers::import_base_layer` imports a base layer and sets up its VHDs, and `BaseLayerImport` sets the VHD sizes or skips that setup. `import_layer` adds a layer on top of others, with its deleted files, its hard links into the layers below and its utility VM changes. `export_layer` writes a layer back to a tar, and `export_sandbox` does so for what a container changed, so it can become a new layer. `layer_data` describes layers for `Sandbox::mount`, with the same `layer_id` HCS gives them. `LayerStore` keeps unpacked layers in one folder by their OCI chain ID, so images share them: it checks each layer's digest, never shows a half-imported layer, can be used by several processes at once, and `commit` stores a container's changes as a new layer. Security descriptors, attributes, times, extended attributes, alternate data streams, hard links and symbolic links are kept. Every path is opened relative to the layer folder without following links, so an archive can't write outside it. It uses tar and flate2.
-- New `layers::linux` module, on every OS: `import_layer` turns a Linux image layer's tar or tar.gz into a fixed VHD with an ext4 file system, ready to attach to a Linux utility VM, and `export_layer` writes a folder of an ext4 disk back to a tar, such as what a container changed. Deleted files are translated between the tar's whiteouts and the ones overlayfs uses. Owners, modes, times, extended attributes, hard links and device files are kept. It writes and reads ext4 itself, without mkfs.ext4 or mounting anything.
-- New `container::LinuxContainer` (Windows, `containers` feature): Linux containers in a Linux utility VM, from ext4 layer disks that containers in the VM share. The first process has its own streams or terminal, and `command` runs more. Folders and files of the host are shared over Plan 9, HCN endpoints work as for Windows containers, and memory and processors can be limited. `storage::create_linux_scratch` makes the disk a container writes to, and `layers::linux::export_scratch` turns what it changed into a layer.
-- New `cimfs` feature (Windows): `cimfs::ImageWriter` writes composite file system images, from nothing or on top of another image, and `MountedImage` mounts one as a read-only volume. `layers::cim::import_layer` imports Windows image layers into them, and `Sandbox::mount` runs containers from one through the union file system filter.
-- New `guest` feature (Windows): talks with the agent in a utility VM over Hyper-V sockets, as hcsshim does, instead of through HCS. `UtilityVmBuilder::external_guest_connection` and `guest::GuestListener` make a `GuestConnection`, which runs commands in the VM, changes it, and creates containers from documents.
-- Pausing, saving and cloning utility VMs: `UtilityVm::pause`, `resume`, `save` and `save_as_template`. `UtilityVmBuilder::restored_from` starts a VM from a saved state instead of booting it, and `cloned_from` starts any number of VMs that share a template's memory.
-- New `container::HostProcessContainer`: runs programs from an image on the host itself, in a job object with memory, processor and storage limits, mapped folders, other users, and pipes or a console. Needs Windows Server 2022.
-- Live migration of utility VMs: `UtilityVm::prepare_migration`, `send`, `receive` and `finish_migration` move a running VM to another host over TCP, and its programs keep running. Tested with Linux VMs on Windows Server 2025.
-- New `images` feature (Windows): `wim::WimFile` reads, applies and captures the images of a WIM file through wimgapi.dll, without Dism.exe, reports progress and can be stopped. `WimFile::install` makes an image of a Windows installation bootable as a utility VM.
-- New `pull` feature: `LayerStore::pull("mcr.microsoft.com/windows/nanoserver:ltsc2025")` downloads an image from a registry and unpacks the layers that the store doesn't have, and `layers::pull_linux` does so for Linux images, on any OS. `pull_with` and `pull_linux_with` take credentials, a platform and a progress report. It uses dkreg.
-- New functions that windows-sys and Microsoft's reference don't have yet, with the types hcsshim gives them: live migration (`ComputeSystem::initialize_live_migration_on_source`, `start_live_migration_on_source`, `start_live_migration_transfer`, `finalize_live_migration` and `cancel_live_migration`, `Operation::add_socket`, `EventOptions::LIVE_MIGRATION`, and the documents in `schema::migration`), `Operation::properties`, and `computestorage::attach_overlay_filter` and `detach_overlay_filter`. They return an error on Windows versions without them.
-- New in the `containers` feature: `statistics` of containers and VMs, changing the memory of running ones, and the processor limits of running containers. `ContainerBuilder::storage_limits` limits disk operations and bandwidth, `Container::set_processor_affinity` keeps a container on some processors, and `UtilityVmBuilder::nested_virtualization` lets a VM run VMs.
-- New in `computecore`: `ComputeSystem::wait_for_exit`, `Process::wait_for_exit`, `crash`, `grant_vm_group_access`, `revoke_vm_group_access`, `processor_compatibility_from_saved_state`, the `*_in_namespace` calls, `Operation::add_resource` and `Operation::with_notifications`.
-- Async: every `computecore` call that takes time has an `*_async` form, such as `system.start_async(None).await`, and `wait_for_exit_async` resolves when a compute system or process exits, also on Windows Server 2019. `OperationFuture` awaits any other call that takes an `Operation`. HCS wakes the task itself, so any async runtime works. Several tasks can wait for the same exit, alongside a callback.
-- New `PipeReader` and `PipeWriter`, for a process's standard pipes: `std::io::Read` and `Write` by default, the futures-io traits with the `async` feature, and tokio's with the `tokio` feature. I/O goes through the Windows thread pool, and dropping a reader, writer or future at any point is safe.
-- New `containers` feature (Windows): `Container::builder` sets a process-isolated container's memory, processors, network namespace, and mapped folders and pipes, and creates it on a mounted `Sandbox`. `container.command("cmd").args(["/c", "ver"]).output()` runs a process in it, with an API like `std::process::Command`: exit codes, piped input and output, environment, user, and consoles that can be resized. Every call that waits also has an `*_async` form. Dropping a container stops it and unmounts its sandbox.
-- New in the `containers` feature: Hyper-V isolation. `UtilityVm::windows` boots a small VM from an image's utility VM files, on a disk from `storage::create_utility_vm_scratch`, and `ContainerBuilder::create_in` creates a container in it. Mapped folders, files and pipes, network namespaces and commands work as in process-isolated containers, and `UtilityVm::command` runs one in the VM itself. The VM stops once it and its containers are dropped. `StoredLayer::utility_vm` finds the image's files in a `LayerStore`. The schema's `ModifyResourceType` gained `Network`.
-- New in the `containers` feature: Linux VMs. `UtilityVm::linux` boots a Linux kernel and an initrd with Microsoft's guest agent, and `UtilityVm::command` runs commands in it. `UtilityVmBuilder::console_pipe` connects a named pipe to a VM's serial port, for its boot messages.
-- New `sockets` feature (Windows): `NamedPipeListener` and `NamedPipeStream` for named pipes, which can be mapped into a container, and `HvSocketListener` and `HvSocketStream` for Hyper-V sockets between a host and its VMs, including `AF_VSOCK` ports of Linux guests. They work like `std::net`'s types, block or are awaited with any async runtime, and split into two halves. Accepting can time out and never loses a client. `NamedPipeOptions` sets who may connect and message mode, which lets one end stop writing and still read.
-- The schema covers versions 2.3 to 2.6, the newest that Microsoft documents: the container definition's namespaces (`schema::container_definition`), processor features, topology and CPU groups (`schema::processors`), integration services (`virtual_machines::services`), why a system stopped or a call failed (`responses::attribution`), crash and shutdown options, and the new fields of the types that were there. New fields are `Option`, so a zero or `false` that you set is written. A few fields that Microsoft's reference lacks but hcsshim uses are there too, such as NUMA settings, Plan 9 flags and the security settings of confidential VMs, and say so. A test compares every type, field and name with the reference.
-- Fixed names that HCS doesn't know: `ChassisAssetTag` (was `ChassisAsetTag`), `PauseOptions`' `SuspensionLevel` (was `PauseSuspensionLevel`), `SignalProcessOptions`' `Signal` (was `ProcessSignal`), and `RegistryChanges`' `DeleteKeys`, a list of keys (`delete_keys`, was `delete_values`, a list of values).
-- Reading HCS's answers no longer fails when it leaves a field out. `OsType` and `State` have `Unknown`, which is `OsType`'s default, and `CacheMode` has `Unspecified`, its default. `TimeZoneInformation`'s fields are public.
-- `netschema` has the HCN documents: networks, endpoints, namespaces, load balancers, their policies, queries and changes. With the `schema` feature, `computenetwork`'s types take and return them: `create_from`, `list`, `find`, `document`, `Network::add_endpoint`, `Namespace::add_endpoint` and `change_policies`. `HostComputeNetwork::nat` describes a NAT network in one call, and a container joins one with `ContainerBuilder::network_namespace`. Policies and values this crate doesn't know are kept as they are.
-- New `utility_vm::cpu_group`: `CpuGroup` creates, lists, changes and deletes the hypervisor's CPU groups, and `UtilityVmBuilder::cpu_group` and `UtilityVm::set_cpu_group` put VMs in them. `UtilityVm::set_processor_limits` changes the limits of a running VM. Not tested on a host that allows them.
-- New `utility_vm::pci`: `UtilityVmBuilder::pci_devices` and `UtilityVm::assign_device` give a VM devices of the host, `UtilityVm::install_drivers` installs their drivers, and `LinuxContainerBuilder::device` passes one on to a container. Not tested with a device.
-- New `confidential` feature (Windows): `UtilityVm::confidential_linux` and `confidential_windows` describe confidential VMs, whose memory the host can't read, and `SecurityPolicy` says what their agent allows. Not tested on a host with the hardware.
-- New `cimfs::BlockImage`, for CimFS images in a single file or on a disk: merging images that were written on their own, and verifying what is read from one with its root hash. `layers::cim::import_block_layer` and `import_verified_block_layer` import Windows layers into them. Needs a newer Windows than Windows Server 2025, and isn't tested on one.
-- `UtilityVmBuilder::virtual_pmem` attaches the layers of Linux containers as virtual persistent memory instead of SCSI disks. The schema's `VirtualPMemDevice::read_only` was misspelled `rean_only`.
-- Whatever the crate picks can be chosen instead. `UtilityVm::disk`, `pmem`, `share` and `network` attach disks, layers, folders and network adapters to a VM with the controller, number, name, ID and path in the guest that you give them, and containers use what is already attached. `UtilityVmBuilder::scsi_controllers` makes room for more disks. `MountedImage::mount_with_id`, `CpuGroup::create_with_id` and `UtilityVm::assign_device_with_id` take IDs, and `LinuxContainerBuilder::root_path` and `bundle_path` take folders.
-- Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
-- Tests of the read-only HCS calls run on GitHub's Windows runners.
+- `computenetwork` has the owned types `Network`, `Endpoint`, `Namespace`, `LoadBalancer` and `GuestNetworkService`. IDs are `Guid`.
+- `computestorage` takes `&Path` and `BorrowedHandle`. `get_layer_vhd_mount_path` is `layer_vhd_mount_path`.
+- `hypervdevicevirtualization` has a safe `PciDevice` trait to implement, a `DeviceHost` that tears itself down, and a `DeviceInstance` that reads and writes guest memory as bytes. `register_doorbell` and `unregister_doorbell` replace two functions that Windows doesn't export.
+- Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `VirtualPMemDevice`'s `ReadOnly`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
+- `schema::utils::Guid` is winutils-rs's. `GuidSerde` is a deprecated alias.
+
+The wrappers:
+
+- Every function of computecore.dll, computenetwork.dll, computestorage.dll and vmdevicehost.dll is wrapped, also those for live migration that Microsoft's reference doesn't have yet.
+- The DLLs are loaded at run time, so a program starts on any Windows. Calling a function that isn't there is an error.
+- Every call that takes time can be awaited (`*_async`), with any runtime. So can the exit of a compute system or process.
+- `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits.
+- New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s.
+
+The documents:
+
+- The schema covers versions 2.0 to 2.6 and builds on every OS. A test compares every type and field with Microsoft's reference. New fields are `Option`, so that a zero or `false` that you set is written.
+- Reading HCS's answers no longer fails when it leaves out a field.
+- `netschema` has HCN's documents: networks, endpoints, namespaces, load balancers and policies.
+
+Containers and VMs (feature `containers`):
+
+- `Container` runs Windows containers, process isolated or in a VM. Its commands work like `std::process::Command`, with pipes or a console.
+- `UtilityVm` runs Windows VMs from an image's files, and Linux VMs from a kernel and an initrd. Commands run in the VM itself too.
+- `LinuxContainer` runs Linux containers in a Linux VM.
+- `HostProcessContainer` runs programs of an image on the host, in a job object with limits. Needs Windows Server 2022.
+- Limits on memory, processors and storage, some of which can change while the container or VM runs, and statistics.
+- VMs can be paused, saved to a file and restored, cloned from a template, and moved to another host while they run.
+- Disks, persistent memory, shares and network adapters can be attached to a running VM by hand, with `UtilityVm::disk`, `pmem`, `share` and `network`. Containers use what is there, and attach the rest.
+- CPU groups, and PCI devices of the host in VMs. Not tested, see [What is tested](#what-is-tested).
+- New feature `guest`: runs commands and containers through the agent in a VM, without HCS in between.
+- New feature `confidential`: confidential VMs (AMD SEV-SNP) and their security policies. Not tested either.
+
+Images and layers:
+
+- New feature `layers`: imports and exports Windows image layers as tar archives, without other tools. Metadata, links and streams are kept, and an archive can't write outside the layer's folder. `LayerStore` shares unpacked layers between images.
+- `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS.
+- New feature `pull`: pulls Windows and Linux images from registries.
+- New feature `storage`: sets up base images, and the disks that containers and VMs write to.
+- New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
+- New feature `images`: reads, applies and captures WIM files, and installs one as a utility VM's image.
+
+Project:
+
+- Tests run on Linux, and on Windows with real containers and VMs. CI also checks formatting, clippy, the documentation and the minimum Rust version.
+- Dependencies are current. winapi and widestring are gone.
+- MIT OR Apache-2.0 in the manifest, as the license files say.
 
 ### 0.9.1 - Jan 6, 2020
 

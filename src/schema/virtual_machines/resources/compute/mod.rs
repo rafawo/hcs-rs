@@ -1,10 +1,12 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
 // All files in the project carrying such notice may not be copied, modified, or distributed
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! The memory and processors of virtual machines.
 
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
@@ -19,8 +21,10 @@ pub enum MemoryBackingPageSize {
     Large,
 }
 
+/// The memory of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Memory {
+    /// Its size in MiB.
     #[serde(rename = "SizeInMB")]
     pub size_in_mb: u64,
 
@@ -145,17 +149,24 @@ pub struct Memory {
     pub slit_type: Option<VirtualSlitType>,
 }
 
+/// The processors of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Processor {
+    /// How many virtual processors it has.
     #[serde(rename = "Count")]
     pub count: u32,
 
+    /// The most processor time it gets, from 1 to 100,000: thousandths of a
+    /// percent.
     #[serde(default, rename = "Limit", skip_serializing_if = "is_default")]
     pub limit: Option<u64>,
 
+    /// Its processor time relative to other VMs when they compete, up to
+    /// 10,000.
     #[serde(default, rename = "Weight", skip_serializing_if = "is_default")]
     pub weight: Option<u64>,
 
+    /// Whether the guest can run VMs of its own.
     #[serde(
         default,
         rename = "ExposeVirtualizationExtensions",
@@ -272,11 +283,14 @@ pub struct Processor {
     pub numa_processors_settings: Option<NumaProcessors>,
 }
 
+/// The memory and processors of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Topology {
+    /// The memory.
     #[serde(rename = "Memory")]
     pub memory: Memory,
 
+    /// The processors.
     #[serde(rename = "Processor")]
     pub processor: Processor,
 
@@ -288,15 +302,19 @@ pub struct Topology {
 /// How host memory backs a VM's. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum MemoryBackingType {
+    /// Physical memory that the host reserves.
     #[default]
     Physical,
+    /// Virtual memory, which the host backs when it is used.
     Virtual,
+    /// Some of each.
     Hybrid,
 }
 
 /// Where a VM's virtual SLIT (the table of distances between NUMA nodes) comes
 /// from. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "Microsoft documents only the names")]
 pub enum VirtualSlitType {
     #[default]
     None,
@@ -308,6 +326,7 @@ pub enum VirtualSlitType {
 /// A VM's virtual NUMA nodes. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct Numa {
+    /// How many virtual nodes there are.
     #[serde(
         default,
         rename = "VirtualNodeCount",
@@ -315,6 +334,7 @@ pub struct Numa {
     )]
     pub virtual_node_count: Option<u8>,
 
+    /// The numbers of the host's nodes to use if possible.
     #[serde(
         default,
         rename = "PreferredPhysicalNodes",
@@ -322,9 +342,11 @@ pub struct Numa {
     )]
     pub preferred_physical_nodes: Vec<i64>,
 
+    /// Each virtual node.
     #[serde(default, rename = "Settings", skip_serializing_if = "Vec::is_empty")]
     pub settings: Vec<NumaSetting>,
 
+    /// The most memory that a node can have.
     #[serde(
         default,
         rename = "MaxSizePerNode",
@@ -336,6 +358,7 @@ pub struct Numa {
 /// One virtual NUMA node. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct NumaSetting {
+    /// The number of the virtual node.
     #[serde(
         default,
         rename = "VirtualNodeNumber",
@@ -343,6 +366,7 @@ pub struct NumaSetting {
     )]
     pub virtual_node_number: Option<u32>,
 
+    /// The number of the host's node that it is on.
     #[serde(
         default,
         rename = "PhysicalNodeNumber",
@@ -350,6 +374,7 @@ pub struct NumaSetting {
     )]
     pub physical_node_number: Option<u32>,
 
+    /// The number of its virtual socket.
     #[serde(
         default,
         rename = "VirtualSocketNumber",
@@ -357,6 +382,7 @@ pub struct NumaSetting {
     )]
     pub virtual_socket_number: Option<u32>,
 
+    /// How many virtual processors it has.
     #[serde(
         default,
         rename = "CountOfProcessors",
@@ -364,6 +390,7 @@ pub struct NumaSetting {
     )]
     pub count_of_processors: Option<u32>,
 
+    /// How much memory it has, in blocks.
     #[serde(
         default,
         rename = "CountOfMemoryBlocks",
@@ -371,6 +398,7 @@ pub struct NumaSetting {
     )]
     pub count_of_memory_blocks: Option<u64>,
 
+    /// What its memory is backed by.
     #[serde(
         default,
         rename = "MemoryBackingType",
@@ -382,6 +410,7 @@ pub struct NumaSetting {
 /// How processors spread over NUMA nodes. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct NumaProcessors {
+    /// How many processors a node has.
     #[serde(
         default,
         rename = "count_per_node",
@@ -389,6 +418,7 @@ pub struct NumaProcessors {
     )]
     pub count_per_node: Option<ProcessorRange>,
 
+    /// How many nodes a socket has.
     #[serde(
         default,
         rename = "node_per_socket",
@@ -400,6 +430,7 @@ pub struct NumaProcessors {
 /// A range of processor counts. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct ProcessorRange {
+    /// The most.
     #[serde(default, rename = "max", skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
 }

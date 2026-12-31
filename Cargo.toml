@@ -106,6 +106,7 @@ virtdisk-rs = "3"
 windows-sys = { version = "0.101", features = ["Win32_System_LibraryLoader", "Win32_System_Pipes"] }
 
 [lints.rust]
+missing_docs = "warn"
 unsafe_op_in_unsafe_fn = "deny"
 
 [lints.clippy]

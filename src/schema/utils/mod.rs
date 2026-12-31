@@ -1,4 +1,4 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,11 +6,15 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! Helpers of the schema's types.
+
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
 use hex::FromHex;
 use serde::Deserialize;
 
+/// Whether `obj` has its type's default value, and can be left out of the
+/// JSON.
 pub fn is_default<T>(obj: &T) -> bool
 where
     T: std::default::Default + std::cmp::PartialEq,
@@ -26,7 +30,7 @@ where
     serializer.serialize_str(&hex::encode(buffer))
 }
 
-/// Deserializes a lowercase hex string to a `Vec<u8>`.
+/// Deserializes a hex string to a `Vec<u8>`.
 pub fn hex_to_buffer<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::de::Deserializer<'de>,
@@ -36,7 +40,7 @@ where
         .and_then(|string| Vec::from_hex(&string).map_err(|err| Error::custom(err.to_string())))
 }
 
-/// Serializes `buffer` to a base64
+/// Serializes `buffer` to base64.
 pub fn as_base64<S>(buffer: &[u8], serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -44,7 +48,7 @@ where
     serializer.serialize_str(&BASE64.encode(buffer))
 }
 
-/// Deserializer a base64 to a `Vec<u8>`
+/// Deserializes base64 to a `Vec<u8>`.
 pub fn from_base64<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: serde::de::Deserializer<'de>,

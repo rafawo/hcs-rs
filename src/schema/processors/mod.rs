@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Arm64.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "the names of processor features")]
 pub enum ProcessorFeature {
     #[default]
     Sse3,
@@ -151,6 +152,7 @@ pub enum ProcessorFeature {
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "the names of processor features")]
 pub enum XsaveProcessorFeature {
     #[default]
     Xsave,
@@ -204,9 +206,12 @@ pub enum XsaveProcessorFeature {
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum NonArchitecturalCoreSharing {
+    /// The guest isn't told.
     #[default]
     Unreported,
+    /// They never do.
     Off,
+    /// They can.
     On,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -375,6 +380,7 @@ pub struct ProcessorLimits {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct ProcessorTopology {
+    /// How many logical processors the host has.
     #[serde(
         default,
         rename = "LogicalProcessorCount",
@@ -382,6 +388,7 @@ pub struct ProcessorTopology {
     )]
     pub logical_processor_count: Option<u32>,
 
+    /// Each of them.
     #[serde(
         default,
         rename = "LogicalProcessors",
@@ -393,9 +400,11 @@ pub struct ProcessorTopology {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct LogicalProcessor {
+    /// Its number.
     #[serde(default, rename = "LpIndex", skip_serializing_if = "Option::is_none")]
     pub lp_index: Option<u32>,
 
+    /// The number of its NUMA node.
     #[serde(
         default,
         rename = "NodeNumber",
@@ -403,12 +412,15 @@ pub struct LogicalProcessor {
     )]
     pub node_number: Option<u8>,
 
+    /// The processor package it is in.
     #[serde(default, rename = "PackageId", skip_serializing_if = "Option::is_none")]
     pub package_id: Option<u32>,
 
+    /// The core it is on.
     #[serde(default, rename = "CoreId", skip_serializing_if = "Option::is_none")]
     pub core_id: Option<u32>,
 
+    /// The number of the host's virtual processor that runs on it.
     #[serde(
         default,
         rename = "RootVpIndex",
@@ -424,9 +436,11 @@ pub struct LogicalProcessor {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct Subnode {
+    /// What it is.
     #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<SubnodeType>,
 
+    /// Its ID.
     #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
 }
@@ -434,10 +448,14 @@ pub struct Subnode {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum SubnodeType {
+    /// Any of them.
     #[default]
     Any,
+    /// A socket.
     Socket,
+    /// A cluster of cores.
     Cluster,
+    /// The cores that share a level 3 cache.
     L3,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -447,6 +465,7 @@ pub enum SubnodeType {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CpuGroup {
+    /// The group's ID.
     #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
     pub id: Option<crate::schema::utils::Guid>,
 }
@@ -454,6 +473,7 @@ pub struct CpuGroup {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CpuGroupConfigurations {
+    /// Each of the groups.
     #[serde(default, rename = "CpuGroups", skip_serializing_if = "Vec::is_empty")]
     pub cpu_groups: Vec<CpuGroupConfig>,
 }
@@ -461,12 +481,15 @@ pub struct CpuGroupConfigurations {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CpuGroupConfig {
+    /// The group's ID.
     #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<crate::schema::utils::Guid>,
 
+    /// The processors in it.
     #[serde(default, rename = "Affinity", skip_serializing_if = "Option::is_none")]
     pub affinity: Option<CpuGroupAffinity>,
 
+    /// Its properties.
     #[serde(
         default,
         rename = "GroupProperties",
@@ -487,6 +510,7 @@ pub struct CpuGroupConfig {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CpuGroupAffinity {
+    /// How many processors there are.
     #[serde(
         default,
         rename = "LogicalProcessorCount",
@@ -494,6 +518,7 @@ pub struct CpuGroupAffinity {
     )]
     pub logical_processor_count: Option<u32>,
 
+    /// Their numbers.
     #[serde(
         default,
         rename = "LogicalProcessors",
@@ -505,6 +530,7 @@ pub struct CpuGroupAffinity {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CpuGroupProperty {
+    /// Which property it is. 65536 is the cap of the group's processor time.
     #[serde(
         default,
         rename = "PropertyCode",
@@ -512,6 +538,7 @@ pub struct CpuGroupProperty {
     )]
     pub property_code: Option<u32>,
 
+    /// Its value.
     #[serde(
         default,
         rename = "PropertyValue",
@@ -523,9 +550,12 @@ pub struct CpuGroupProperty {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HostProcessorModificationRequest {
+    /// What to do.
     #[serde(default, rename = "Operation", skip_serializing_if = "Option::is_none")]
     pub operation: Option<ModifyServiceOperation>,
 
+    /// The matching details: a [`CreateGroupOperation`], a
+    /// [`DeleteGroupOperation`] or a [`SetPropertyOperation`].
     #[serde(
         default,
         rename = "OperationDetails",
@@ -537,18 +567,23 @@ pub struct HostProcessorModificationRequest {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum ModifyServiceOperation {
+    /// Creates a group.
     #[default]
     CreateGroup,
+    /// Deletes a group.
     DeleteGroup,
+    /// Sets a property of a group.
     SetProperty,
 }
 
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CreateGroupOperation {
+    /// An ID for the group.
     #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<crate::schema::utils::Guid>,
 
+    /// How many processors it gets.
     #[serde(
         default,
         rename = "LogicalProcessorCount",
@@ -556,6 +591,7 @@ pub struct CreateGroupOperation {
     )]
     pub logical_processor_count: Option<u32>,
 
+    /// Their numbers.
     #[serde(
         default,
         rename = "LogicalProcessors",
@@ -567,6 +603,7 @@ pub struct CreateGroupOperation {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct DeleteGroupOperation {
+    /// The group, which must have no VMs.
     #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<crate::schema::utils::Guid>,
 }
@@ -574,9 +611,11 @@ pub struct DeleteGroupOperation {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SetPropertyOperation {
+    /// The group.
     #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<crate::schema::utils::Guid>,
 
+    /// Which property to set. 65536 is the cap of the group's processor time.
     #[serde(
         default,
         rename = "PropertyCode",
@@ -584,6 +623,7 @@ pub struct SetPropertyOperation {
     )]
     pub property_code: Option<u32>,
 
+    /// Its new value.
     #[serde(
         default,
         rename = "PropertyValue",
@@ -595,6 +635,7 @@ pub struct SetPropertyOperation {
 /// Added in schema 2.1.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SystemProcessorModificationRequest {
+    /// The group to move the system to.
     #[serde(default, rename = "GroupId", skip_serializing_if = "Option::is_none")]
     pub group_id: Option<crate::schema::utils::Guid>,
 }
@@ -602,6 +643,7 @@ pub struct SystemProcessorModificationRequest {
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct IdleProcessorsRequest {
+    /// How many processors to leave idle.
     #[serde(
         default,
         rename = "IdleProcessorCount",
@@ -612,6 +654,7 @@ pub struct IdleProcessorsRequest {
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "Microsoft documents only the names")]
 pub enum EnlightenmentModifications {
     #[default]
     Unreported,
