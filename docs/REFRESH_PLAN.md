@@ -21,6 +21,7 @@ Done so far:
 - `UtilityVm` also boots Linux VMs, tested on CI with WSL 2's kernel and an Alpine initrd that `scripts/linux-guest.sh` builds. `LinuxContainer` runs containers in them, and `layers::linux::export_scratch` exports what they changed.
 - The `cimfs` feature writes and mounts CimFS images, and keeps Windows layers in them.
 - The `guest` feature: the guest agent's protocol, without HCS in between.
+- Utility VMs can be paused, saved, restored and cloned (`utility_vm::saved`).
 - The `images` feature applies, captures and installs WIM images.
 - The schema covers 2.0 to 2.6. `tests/schema_reference.rs` compares every type, field and name with Microsoft's reference, and `tests/schema_live.rs` uses the types with the real HCS.
 

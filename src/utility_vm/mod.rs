@@ -49,6 +49,7 @@
 //! the Hyper-V feature, and everything here needs administrator rights.
 
 mod resources;
+mod saved;
 
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -101,6 +102,7 @@ pub struct UtilityVmBuilder {
     guest: Guest,
     /// The files the VM opens.
     files: Vec<PathBuf>,
+    template: Option<Arc<Machine>>,
     machine: schema::VirtualMachine,
 }
 
@@ -195,6 +197,7 @@ impl UtilityVmBuilder {
             machine: Arc::new(Machine {
                 id: self.id,
                 system,
+                _template: self.template,
                 shares: AtomicU32::new(0),
                 guest: self.guest,
                 disks: Mutex::new(disks),
@@ -217,6 +220,8 @@ pub(crate) struct Machine {
     pub(crate) id: String,
     pub(crate) guest: Guest,
     pub(crate) system: ComputeSystem,
+    /// The VM that this one was cloned from, which must outlive it.
+    _template: Option<Arc<Machine>>,
     /// How many shares were added, to name the next one.
     shares: AtomicU32,
     /// The numbers (LUNs) in use on the SCSI controller. 0 is a Windows
@@ -361,6 +366,7 @@ impl UtilityVm {
             owner: "hcs-rs".to_owned(),
             guest: Guest::Windows,
             files: vec![scratch.to_owned()],
+            template: None,
             machine,
         }
     }
@@ -407,6 +413,7 @@ impl UtilityVm {
             owner: "hcs-rs".to_owned(),
             guest: Guest::Linux,
             files: vec![kernel.to_owned(), initrd.to_owned()],
+            template: None,
             machine,
         }
     }

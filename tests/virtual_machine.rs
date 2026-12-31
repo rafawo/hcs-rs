@@ -493,3 +493,211 @@ fn talks_to_a_windows_agent_without_hcs() {
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// A program that counts in the VM, to see whether it kept running.
+#[cfg(feature = "guest")]
+const COUNTER: &str =
+    "echo was here > /marker; i=0; while true; do i=$((i+1)); echo $i > /count; sleep 0.1; done";
+
+#[cfg(feature = "guest")]
+fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
+    // The file is empty for a moment.
+    let script = "while ! grep . /count; do :; done";
+    let output = guest.command("sh").args(["-c", script]).output().unwrap();
+    text(&output.stdout).parse().unwrap()
+}
+
+/// Pauses a Linux VM, saves it to a file, and starts it again from there.
+#[cfg(feature = "guest")]
+#[test]
+fn saves_and_restores_a_linux_vm() {
+    use hcs_rs::guest::GuestListener;
+
+    let Some(folder) = linux_guest() else { return };
+    let dir = temp_dir("saved-vm");
+    let state = dir.join("state.vmrs");
+    let describe = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+            .memory_mb(512)
+            .external_guest_connection()
+            .savable()
+    };
+    let booting = std::time::Instant::now();
+    let vm = describe("saved").create().unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    println!("booted in {:?}", booting.elapsed());
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    let before = count(&guest);
+    vm.pause().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    vm.resume().unwrap();
+    // The connection doesn't outlast the pause.
+    drop((counter, guest));
+    let guest = listener.accept_again(TIMEOUT).unwrap();
+    let after = count(&guest);
+    println!("paused: {before} to {after}");
+    // It would have counted to 30 more.
+    assert!((before..before + 20).contains(&after));
+
+    let before = count(&guest);
+    let saving = std::time::Instant::now();
+    vm.save(&state).unwrap();
+    println!(
+        "saved {} bytes in {:?}",
+        std::fs::metadata(&state).unwrap().len(),
+        saving.elapsed()
+    );
+    drop(guest);
+    vm.close().unwrap();
+
+    // Twice from the same file.
+    for name in ["restored-1", "restored-2"] {
+        let restoring = std::time::Instant::now();
+        let vm = describe(name).restored_from(&state).create().unwrap();
+        let mut listener = GuestListener::bind(&vm).unwrap();
+        vm.start().unwrap();
+        println!("{name} runs after {:?}", restoring.elapsed());
+        let guest = listener.accept_again(TIMEOUT).unwrap();
+        println!("{name} answers after {:?}", restoring.elapsed());
+        let marker = guest.command("cat").arg("/marker").output().unwrap();
+        assert_eq!(text(&marker.stdout), "was here");
+        let now = count(&guest);
+        println!("{name}: {before} to {now}");
+        assert!((before..before + 200).contains(&now));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(count(&guest) > now);
+        vm.close().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Clones of one Linux VM, which run at the same time.
+#[cfg(feature = "guest")]
+#[test]
+fn clones_a_linux_vm() {
+    use hcs_rs::guest::GuestListener;
+
+    let Some(folder) = linux_guest() else { return };
+    let describe = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+            .memory_mb(512)
+            .external_guest_connection()
+            .savable()
+    };
+    let template = describe("template").create().unwrap();
+    let mut listener = GuestListener::bind(&template).unwrap();
+    template.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let before = count(&guest);
+    let saving = std::time::Instant::now();
+    template.save_as_template().unwrap();
+    println!("a template after {:?}", saving.elapsed());
+    drop((counter, guest));
+
+    let clones: Vec<_> = ["clone-1", "clone-2", "clone-3"]
+        .into_iter()
+        .map(|name| {
+            let cloning = std::time::Instant::now();
+            let vm = describe(name).cloned_from(&template).create().unwrap();
+            let mut listener = GuestListener::bind(&vm).unwrap();
+            vm.start().unwrap();
+            println!("{name} runs after {:?}", cloning.elapsed());
+            let guest = listener.accept_again(TIMEOUT).unwrap();
+            println!("{name} answers after {:?}", cloning.elapsed());
+            (name, vm, guest)
+        })
+        .collect();
+    // The clones keep it.
+    drop(template);
+    let run = |guest: &hcs_rs::guest::GuestConnection, script: &str| {
+        let output = guest.command("sh").args(["-c", script]).output().unwrap();
+        text(&output.stdout)
+    };
+    for (name, _, guest) in &clones {
+        assert!(count(guest) >= before);
+        assert_eq!(run(guest, "cat /marker"), "was here");
+        run(guest, &format!("echo {name} > /marker"));
+    }
+    // What one changes, the others don't see.
+    for (name, vm, guest) in clones {
+        assert_eq!(run(&guest, "cat /marker"), name);
+        println!("{name}: {:?}", vm.statistics().unwrap().memory);
+        vm.close().unwrap();
+    }
+}
+
+/// The same with a Windows VM, whose agent HCS talks to.
+#[test]
+fn saves_and_restores_a_windows_vm() {
+    let dir = temp_dir("saved-windows-vm");
+    let store = LayerStore::open(&dir.join("layers")).unwrap();
+    let mut top = None;
+    for layer in nanoserver().layers() {
+        let diff_id = layer.diff_id().to_string();
+        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
+        top = Some(imported.unwrap());
+    }
+    let top = top.unwrap();
+    let files = top.utility_vm().unwrap();
+    let scratch = dir.join("vm.vhdx");
+    storage::create_utility_vm_scratch(&scratch, &files).unwrap();
+    let describe = |name: &str, scratch: &Path| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::windows(&id, &files, scratch).savable()
+    };
+    let booting = std::time::Instant::now();
+    let vm = describe("wsaved", &scratch).create().unwrap();
+    vm.start().unwrap();
+    println!("booted in {:?}", booting.elapsed());
+    let run = |vm: &UtilityVm, script: &str| {
+        let output = vm.command("cmd").args(["/c", script]).output().unwrap();
+        text(&output.stdout)
+    };
+    run(&vm, r"echo was here> C:\marker.txt");
+    vm.pause().unwrap();
+    vm.resume().unwrap();
+    assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
+
+    let state = dir.join("state.vmrs");
+    vm.save(&state).unwrap();
+    println!("saved {} bytes", std::fs::metadata(&state).unwrap().len());
+    vm.close().unwrap();
+    let copy = dir.join("copy.vhdx");
+    std::fs::copy(&scratch, &copy).unwrap();
+    let restoring = std::time::Instant::now();
+    let vm = describe("wrestored", &copy)
+        .restored_from(&state)
+        .create()
+        .unwrap();
+    vm.start().unwrap();
+    println!("runs after {:?}", restoring.elapsed());
+    assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
+    println!("answered after {:?}", restoring.elapsed());
+
+    // And as a template.
+    vm.save_as_template().unwrap();
+    let second = dir.join("clone.vhdx");
+    std::fs::copy(&copy, &second).unwrap();
+    let cloning = std::time::Instant::now();
+    let clone = describe("wclone", &second)
+        .cloned_from(&vm)
+        .create()
+        .unwrap();
+    clone.start().unwrap();
+    println!("a clone runs after {:?}", cloning.elapsed());
+    assert_eq!(run(&clone, r"type C:\marker.txt"), "was here");
+    println!("a clone answered after {:?}", cloning.elapsed());
+    clone.close().unwrap();
+    drop(vm);
+
+    store.remove(&top).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
