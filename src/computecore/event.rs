@@ -41,6 +41,9 @@ pub enum EventKind {
     SystemSiloJobCreated,
     /// The connection to the guest agent closed.
     SystemGuestConnectionClosed,
+    /// A live migration made progress. The data is an
+    /// `OperationSystemMigrationNotificationInfo` document.
+    LiveMigration,
     /// The process exited. The data is a `ProcessStatus` document.
     ProcessExited,
     /// An operation completed or reported progress.
@@ -51,6 +54,9 @@ pub enum EventKind {
     Other(i32),
 }
 
+/// hcsshim's `HcsEventTypeGroupLiveMigration`.
+const LIVE_MIGRATION: HCS_EVENT_TYPE = 0x8000_0003_u32 as HCS_EVENT_TYPE;
+
 impl EventKind {
     fn from_raw(value: HCS_EVENT_TYPE) -> Self {
         match value {
@@ -60,6 +66,7 @@ impl EventKind {
             HcsEventSystemRdpEnhancedModeStateChanged => Self::SystemRdpEnhancedModeStateChanged,
             HcsEventSystemSiloJobCreated => Self::SystemSiloJobCreated,
             HcsEventSystemGuestConnectionClosed => Self::SystemGuestConnectionClosed,
+            LIVE_MIGRATION => Self::LiveMigration,
             HcsEventProcessExited => Self::ProcessExited,
             HcsEventOperationCallback => Self::OperationCallback,
             HcsEventServiceDisconnect => Self::ServiceDisconnect,
@@ -77,6 +84,9 @@ bitflags::bitflags! {
         const OPERATION_CALLBACKS = HcsEventOptionEnableOperationCallbacks;
         /// Also report VM lifecycle events such as crashes.
         const VM_LIFECYCLE = HcsEventOptionEnableVmLifecycle;
+        /// Also report the progress of a live migration. Not in Microsoft's
+        /// reference; only newer Windows versions take it.
+        const LIVE_MIGRATION = 4;
     }
 }
 

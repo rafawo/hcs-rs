@@ -12,7 +12,9 @@
 
 use core::ffi::c_void;
 use core::fmt;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
+use std::os::windows::io::{
+    AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle,
+};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -300,6 +302,20 @@ impl Operation {
         }?))
     }
 
+    /// The properties of the operation, as a JSON document, such as its
+    /// progress. `options` says which ones. Not in Microsoft's reference;
+    /// only newer Windows versions have it.
+    pub fn properties(&self, options: Option<&str>) -> Result<String> {
+        let options = WideArg::optional(options);
+        let mut document = LocalString::new();
+        // SAFETY: the handle is open, `options` is null or NUL-terminated,
+        // and `document` receives a string HCS allocates.
+        let hresult = unsafe {
+            ffi::HcsGetOperationProperties(self.handle, options.as_ptr(), &mut document.0)
+        }?;
+        check_with_document(hresult, &document)
+    }
+
     /// The result document of a completed call. An error has the call's
     /// HRESULT, with the HCS error document as its detail. While the call
     /// runs, this fails with `HCS_E_OPERATION_PENDING`.
@@ -401,6 +417,19 @@ impl Operation {
         check(unsafe {
             ffi::HcsAddResourceToOperation(self.handle, kind, uri.as_ptr(), handle.as_raw_handle())
         }?)
+    }
+
+    /// Hands a socket to the call the operation starts next, under `uri`,
+    /// such as [`LIVE_MIGRATION_SOCKET`](super::LIVE_MIGRATION_SOCKET). Not
+    /// in Microsoft's reference; only newer Windows versions take one.
+    pub fn add_socket(&self, uri: &str, socket: BorrowedSocket<'_>) -> Result<()> {
+        /// hcsshim's `HcsResourceTypeSocket`.
+        const SOCKET: HCS_RESOURCE_TYPE = 4;
+        let uri = WideArg::new(uri);
+        let socket = socket.as_raw_socket() as HANDLE;
+        // SAFETY: the handle is open, `uri` is NUL-terminated, and the
+        // borrowed socket is open for the call.
+        check(unsafe { ffi::HcsAddResourceToOperation(self.handle, SOCKET, uri.as_ptr(), socket) }?)
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later

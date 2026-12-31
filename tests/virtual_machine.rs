@@ -90,6 +90,15 @@ fn runs_a_hyper_v_isolated_container() {
     println!("in the VM: {output:?}");
     assert!(text(&output.stdout).contains("Microsoft Windows"));
 
+    let statistics = vm.statistics().unwrap();
+    println!("{statistics:#?}");
+    assert!(statistics.processor.total_runtime100ns > 0);
+    vm.set_memory_mb(1280).unwrap();
+    let properties = vm
+        .system()
+        .properties(Some(r#"{"PropertyTypes":["Memory"]}"#));
+    println!("{}", properties.unwrap());
+
     let shared = dir.join("shared");
     std::fs::create_dir(&shared).unwrap();
     std::fs::write(shared.join("from-host.txt"), "from the host").unwrap();
@@ -323,6 +332,8 @@ fn runs_linux_containers() {
         .unwrap();
     println!("{output:?}");
     assert_eq!(text(&output.stdout), "30 100");
+    one.set_memory_mb(128).unwrap();
+    assert_eq!(run(&one, "cat /sys/fs/cgroup/memory.max"), "134217728");
     nat.check_with(|url| run(&one, &format!("ip address; wget -T 20 -qO- {url}")));
 
     // What it changes becomes a layer.

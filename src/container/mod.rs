@@ -52,6 +52,8 @@
 //! work with any runtime.
 
 mod command;
+mod job;
+pub(crate) mod limits;
 mod linux;
 
 use std::path::Path;
@@ -62,11 +64,12 @@ use winerror_rs::{Error, Result, codes};
 
 use crate::computecore::{ComputeSystem, block_on, block_on_until};
 use crate::schema;
+use crate::schema::common::resources::StorageQoS;
 use crate::schema::containers::resources::{
     MappedDirectory, MappedPipe, Memory, Processor, Storage,
 };
 use crate::schema::layer_management::LayerData;
-use crate::schema::responses::system::SystemExitStatus;
+use crate::schema::responses::system::{Statistics, SystemExitStatus};
 use crate::schema::utils::Guid;
 use crate::storage::{MountedSandbox, Sandbox};
 use crate::utility_vm::{Guest, Resources, UtilityVm};
@@ -134,6 +137,16 @@ impl ContainerBuilder {
         self.container.processor = Some(Processor {
             weight: Some(weight),
             ..Processor::default()
+        });
+        self
+    }
+
+    /// Limits how fast the container reads and writes its own disk, in
+    /// operations and bytes per second. 0 is no limit.
+    pub fn storage_limits(mut self, operations: u64, bytes: u64) -> Self {
+        self.container.storage.qos = Some(StorageQoS {
+            iops_maximum: operations,
+            bandwidth_maximum: bytes,
         });
         self
     }
@@ -327,6 +340,44 @@ impl Container {
     /// Prepares to run `program` in the container.
     pub fn command(&self, program: &str) -> Command<'_> {
         Command::new(self.system(), program)
+    }
+
+    /// The processor time, memory and storage the container used so far.
+    pub fn statistics(&self) -> Result<Statistics> {
+        block_on(self.statistics_async())
+    }
+
+    /// What the container used, as [`statistics`](Self::statistics) returns.
+    pub async fn statistics_async(&self) -> Result<Statistics> {
+        limits::statistics(self.system()).await
+    }
+
+    /// Changes the most memory the running container can use, in MiB.
+    pub fn set_memory_mb(&self, size: u64) -> Result<()> {
+        let update = limits::update(self.system(), "Container/Memory/SizeInMB", &size);
+        block_on(update)
+    }
+
+    /// Changes the processor limits of the running container. Set one of
+    /// the fields: HCS takes only one.
+    pub fn set_processor_limits(&self, limits: &Processor) -> Result<()> {
+        block_on(limits::update(self.system(), "Container/Processor", limits))
+    }
+
+    /// Keeps the container's processes on some of the host's processors: a
+    /// processor group and a mask of the processors in it, for each group.
+    /// Call it before or after [`start`](Self::start).
+    ///
+    /// HCS has no call for this, so it changes the container's job object,
+    /// which only a program that runs as the system account can.
+    pub fn set_processor_affinity(&self, processors: &[(u16, u64)]) -> Result<()> {
+        if !matches!(self.root, Some(Root::Host(_))) {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "only a process-isolated container has processor affinity",
+            ));
+        }
+        job::ContainerJob::open(&self.id)?.set_affinity(processors)
     }
 
     /// Asks the container to shut down, so that its processes and services

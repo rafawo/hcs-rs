@@ -17,4 +17,27 @@ pub struct LayerData {
 
     #[serde(default, rename = "Layers", skip_serializing_if = "is_default")]
     pub layers: Vec<schema::common::resources::Layer>,
+
+    /// The file system filter that joins the layers, for
+    /// `attach_overlay_filter`. Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "FilterType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filter_type: Option<FileSystemFilterType>,
+}
+
+/// A filter that joins a container's layers. Not in Microsoft's reference.
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
+pub enum FileSystemFilterType {
+    /// Union file system.
+    #[default]
+    UnionFS,
+    /// Windows container isolation file system, the usual one.
+    #[serde(rename = "WCIFS")]
+    Wcifs,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }

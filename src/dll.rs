@@ -109,7 +109,23 @@ impl Dll {
 /// function is missing. Its pointer type is checked at compile time against
 /// the windows-sys declaration of the same name, so a wrong signature fails to
 /// build.
+///
+/// Functions that windows-sys doesn't declare come after `undeclared from
+/// $dll;`, and nothing checks those.
 macro_rules! dll_functions {
+    (undeclared from $dll:ident; $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
+        $(
+            #[allow(non_snake_case, clippy::too_many_arguments)]
+            pub(crate) unsafe fn $name($($arg: $ty),*) -> winerror_rs::Result<dll_functions!(@ret $($ret)?)> {
+                type F = unsafe extern "system" fn($($ty),*) $(-> $ret)?;
+                static CACHE: std::sync::OnceLock<winerror_rs::Result<F>> = std::sync::OnceLock::new();
+                // SAFETY: `F` is the export's type, as far as is known.
+                let function = unsafe { $dll.function::<F>(&CACHE, stringify!($name)) }?;
+                // SAFETY: the caller upholds the contract of the export.
+                Ok(unsafe { function($($arg),*) })
+            }
+        )*
+    };
     (
         $dll:ident from $sys:path;
         $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*

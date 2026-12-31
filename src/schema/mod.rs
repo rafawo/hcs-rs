@@ -14,6 +14,7 @@ pub mod containers;
 pub mod device_assignment;
 pub mod hvsocket;
 pub mod layer_management;
+pub mod migration;
 pub mod options;
 pub mod process;
 pub mod processors;
@@ -185,6 +186,15 @@ pub struct VirtualMachine {
     /// Added in schema 2.5.
     #[serde(default, rename = "Services", skip_serializing_if = "Option::is_none")]
     pub services: Option<crate::schema::virtual_machines::services::Services>,
+
+    /// How the VM receives a live migration, if it is a destination.
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "MigrationOptions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub migration_options: Option<migration::MigrationInitializeOptions>,
 
     /// Not in Microsoft's reference.
     #[serde(
