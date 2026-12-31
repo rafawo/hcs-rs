@@ -56,6 +56,7 @@ pub struct Timesync {}
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct KvpExchange {
+    /// Whether the guest is told about its host's operating system.
     #[serde(
         default,
         rename = "EnableHostOSInfoKvpItems",
@@ -64,6 +65,7 @@ pub struct KvpExchange {
     pub enable_host_os_info_kvp_items:
         Option<crate::schema::virtual_machines::resources::StateOverride>,
 
+    /// Pairs to set.
     #[serde(
         default,
         rename = "EntriesToBeAdded",
@@ -71,6 +73,7 @@ pub struct KvpExchange {
     )]
     pub entries_to_be_added: std::collections::HashMap<String, String>,
 
+    /// The keys of pairs to remove.
     #[serde(
         default,
         rename = "EntriesToBeRemoved",
@@ -127,14 +130,22 @@ pub struct IntegrationComponentStatus {
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum IntegrationComponentOperationalState {
+    /// Not known.
     #[default]
     Unknown,
+    /// It works, but not well.
     Degraded,
+    /// It isn't in use.
     Dormant,
+    /// It failed.
     Error,
+    /// The guest stopped answering.
     LostCommunication,
+    /// It failed, and won't work again.
     NonRecoverableError,
+    /// The guest never answered.
     NoContact,
+    /// It works.
     Ok,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -144,12 +155,18 @@ pub enum IntegrationComponentOperationalState {
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum IntegrationComponentOperatingStateReason {
+    /// Not known.
     #[default]
     Unknown,
+    /// Programs in the guest have problems.
     AppsInCriticalState,
+    /// The guest didn't answer in time.
     CommunicationTimedOut,
+    /// The guest couldn't be reached.
     FailedCommunication,
+    /// Programs in the guest are fine.
     HealthyApps,
+    /// Host and guest speak different versions of the protocol.
     ProtocolMismatch,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]

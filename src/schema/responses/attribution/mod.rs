@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct AttributionRecord {
+    /// The VM's worker process ended.
     #[serde(
         default,
         rename = "WorkerExit",
@@ -21,6 +22,7 @@ pub struct AttributionRecord {
     )]
     pub worker_exit: Option<WorkerExit>,
 
+    /// The guest crashed.
     #[serde(
         default,
         rename = "GuestCrash",
@@ -28,6 +30,7 @@ pub struct AttributionRecord {
     )]
     pub guest_crash: Option<GuestCrash>,
 
+    /// The guest had a triple fault.
     #[serde(
         default,
         rename = "TripleFault",
@@ -35,6 +38,7 @@ pub struct AttributionRecord {
     )]
     pub triple_fault: Option<TripleFault>,
 
+    /// The host sent the VM a non-maskable interrupt.
     #[serde(
         default,
         rename = "InjectNonMaskableInterrupt",
@@ -42,6 +46,7 @@ pub struct AttributionRecord {
     )]
     pub inject_non_maskable_interrupt: Option<InjectNonMaskableInterrupt>,
 
+    /// An operation failed.
     #[serde(
         default,
         rename = "OperationFailure",
@@ -49,6 +54,7 @@ pub struct AttributionRecord {
     )]
     pub operation_failure: Option<OperationFailure>,
 
+    /// The system stopped.
     #[serde(
         default,
         rename = "SystemExit",
@@ -56,6 +62,7 @@ pub struct AttributionRecord {
     )]
     pub system_exit: Option<SystemExit>,
 
+    /// A virtual device failed.
     #[serde(
         default,
         rename = "VirtualDeviceFailure",
@@ -71,12 +78,15 @@ pub struct WorkerExit {
     #[serde(default, rename = "ExitCode", skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<u32>,
 
+    /// How it ended.
     #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<WorkerExitType>,
 
+    /// What made it end.
     #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
     pub detail: Option<WorkerExitDetail>,
 
+    /// Who made it end.
     #[serde(default, rename = "Initiator", skip_serializing_if = "Option::is_none")]
     pub initiator: Option<ExitInitiator>,
 }
@@ -84,6 +94,7 @@ pub struct WorkerExit {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum WorkerExitType {
+    /// Not known.
     #[default]
     None,
     /// VM Failed to initialize.
@@ -107,6 +118,7 @@ pub enum WorkerExitType {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "Microsoft documents only the names")]
 pub enum WorkerExitDetail {
     #[default]
     Invalid,
@@ -162,6 +174,7 @@ pub enum WorkerExitDetail {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum ExitInitiator {
+    /// Not known.
     #[default]
     None,
     /// Initiated by the guest OS (e.g. guest OS shutdown).
@@ -193,6 +206,7 @@ pub struct GuestCrash {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct TripleFault {
+    /// The hypervisor's code for the fault.
     #[serde(default, rename = "ErrorType", skip_serializing_if = "Option::is_none")]
     pub error_type: Option<u64>,
 }
@@ -206,12 +220,14 @@ pub struct InjectNonMaskableInterrupt {}
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct OperationFailure {
+    /// What failed.
     #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
     pub detail: Option<OperationFailureDetail>,
 }
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "Microsoft documents only the names")]
 pub enum OperationFailureDetail {
     #[default]
     Invalid,
@@ -263,9 +279,11 @@ pub enum OperationFailureDetail {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SystemExit {
+    /// Why it stopped.
     #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
     pub detail: Option<SystemExitDetail>,
 
+    /// Who stopped it.
     #[serde(default, rename = "Initiator", skip_serializing_if = "Option::is_none")]
     pub initiator: Option<ExitInitiator>,
 }
@@ -273,6 +291,7 @@ pub struct SystemExit {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum SystemExitDetail {
+    /// Not known.
     #[default]
     Invalid,
     /// A non-recoverable error occurred during an HCS API call.
@@ -296,6 +315,7 @@ pub enum SystemExitDetail {
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct VirtualDeviceFailure {
+    /// What the device was doing.
     #[serde(default, rename = "Detail", skip_serializing_if = "Option::is_none")]
     pub detail: Option<VirtualDeviceFailureDetail>,
 
@@ -318,6 +338,7 @@ pub struct VirtualDeviceFailure {
 
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[allow(missing_docs, reason = "Microsoft documents only the names")]
 pub enum VirtualDeviceFailureDetail {
     #[default]
     None,

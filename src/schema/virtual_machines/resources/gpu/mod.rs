@@ -1,4 +1,4 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,9 +6,12 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! The host's GPUs in virtual machines.
+
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// Which of the host's GPUs a VM uses.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum GpuAssignmentMode {
     /// Do not assign GPU to the guest.
@@ -23,6 +26,7 @@ pub enum GpuAssignmentMode {
     Mirror,
 }
 
+/// The GPUs of a VM, which it shares with the host.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct GpuConfiguration {
     /// The mode used to assign GPUs to the guest.

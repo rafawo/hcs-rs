@@ -79,6 +79,11 @@ jobs:
       - run: cargo clippy $PATCH --all-features --all-targets -- -D warnings
       - run: cargo clippy $PATCH --all-features --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - run: cargo clippy $PATCH --no-default-features --target x86_64-pc-windows-msvc -- -D warnings
+      - name: Each feature on its own
+        run: |
+          for feature in schema storage layers cimfs pull containers images sockets guest confidential async tokio; do
+            cargo clippy $PATCH --no-default-features --features $feature --target x86_64-pc-windows-msvc -- -D warnings
+          done
       - run: cargo doc $PATCH --no-deps --all-features --target x86_64-pc-windows-msvc
         env:
           RUSTDOCFLAGS: -D warnings

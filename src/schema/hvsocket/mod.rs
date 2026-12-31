@@ -1,4 +1,4 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,10 +6,13 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! Who can use Hyper-V sockets.
+
 use crate::schema::utils::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// Who can use one service of a compute system.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocketServiceConfig {
     /// SDDL string that HvSocket will check before allowing a host process to bind
@@ -33,6 +36,7 @@ pub struct HvSocketServiceConfig {
     // If true, HvSocket will process wildcard binds for this service/system combination.
     // Wildcard binds are secured in the registry at
     // **SOFTWARE/Microsoft/Windows NT/CurrentVersion/Virtualization/HvSocket/WildcardDescriptors**
+    /// Whether programs can listen for every VM at once on this service.
     #[serde(
         default,
         rename = "AllowWildcardBinds",
@@ -45,6 +49,7 @@ pub struct HvSocketServiceConfig {
     pub disabled: Option<bool>,
 }
 
+/// Who can use the Hyper-V sockets of a compute system.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct HvSocketSystemConfig {
     /// SDDL string that HvSocket will check before allowing a host process to bind
@@ -65,6 +70,7 @@ pub struct HvSocketSystemConfig {
     )]
     pub default_connect_security_descriptor: Option<String>,
 
+    /// The services with settings of their own, by their IDs.
     #[serde(
         default,
         rename = "ServiceTable",

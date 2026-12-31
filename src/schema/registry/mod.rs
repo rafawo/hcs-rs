@@ -1,4 +1,4 @@
-// Copyright  rafawo (rafawo1@hotmail.com). All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,29 +6,45 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+//! Changes to a Windows guest's registry.
+
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// A registry hive.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum RegistryHive {
+    /// `HKEY_LOCAL_MACHINE\SYSTEM`.
     #[default]
     System,
+    /// `HKEY_LOCAL_MACHINE\SOFTWARE`.
     Software,
+    /// `HKEY_LOCAL_MACHINE\SECURITY`.
     Security,
+    /// `HKEY_LOCAL_MACHINE\SAM`.
     Sam,
 }
 
+/// The type of a registry value.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum RegistryValueType {
+    /// No type (`REG_NONE`).
     #[default]
     None,
+    /// Text (`REG_SZ`).
     String,
+    /// Text with environment variables in it (`REG_EXPAND_SZ`).
     ExpandedString,
+    /// Several texts (`REG_MULTI_SZ`).
     MultiString,
+    /// Bytes (`REG_BINARY`).
     Binary,
+    /// A 32-bit number (`REG_DWORD`).
     DWord,
+    /// A 64-bit number (`REG_QWORD`).
     QWord,
+    /// The type in [`RegistryValue::custom_type`].
     CustomType,
 }
 
@@ -38,41 +54,55 @@ impl std::default::Default for RegistryValueData {
     }
 }
 
+/// The data of a registry value. Its type says which one to use.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub enum RegistryValueData {
+    /// Text, for the three text types.
     StringValue(String),
+    /// Bytes.
     #[serde(
         serialize_with = "schema::utils::as_base64",
         deserialize_with = "schema::utils::from_base64"
     )]
     BinaryValue(Vec<u8>),
+    /// A 32-bit number.
     DWordValue(u32),
+    /// A 64-bit number.
     QWordValue(u64),
 }
 
+/// A registry key.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct RegistryKey {
+    /// The hive it is in.
     #[serde(rename = "Hive")]
     pub hive: RegistryHive,
 
+    /// Its path in the hive.
     #[serde(rename = "Name")]
     pub name: String,
 
+    /// Whether it goes away when the guest stops.
     #[serde(default, rename = "Volatile", skip_serializing_if = "is_default")]
     pub volatile: bool,
 }
 
+/// A registry value.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct RegistryValue {
+    /// The key it is in.
     #[serde(rename = "Key")]
     pub key: RegistryKey,
 
+    /// Its name.
     #[serde(rename = "Name")]
     pub name: String,
 
+    /// Its type.
     #[serde(rename = "Type")]
     pub value_type: RegistryValueType,
 
+    /// Its data.
     #[serde(default, flatten, skip_serializing_if = "is_default")]
     pub value_data: Option<RegistryValueData>,
 
@@ -82,11 +112,14 @@ pub struct RegistryValue {
     pub custom_type: Option<u32>,
 }
 
+/// Changes to the registry.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct RegistryChanges {
+    /// Values to set. Their keys are created.
     #[serde(default, rename = "AddValues", skip_serializing_if = "Vec::is_empty")]
     pub add_values: Vec<RegistryValue>,
 
+    /// Keys to delete.
     #[serde(default, rename = "DeleteKeys", skip_serializing_if = "Vec::is_empty")]
     pub delete_keys: Vec<RegistryKey>,
 }

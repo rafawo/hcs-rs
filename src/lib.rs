@@ -10,9 +10,34 @@
 //! Network (HCN) APIs, and the typed JSON schema documents they take and
 //! return.
 //!
-//! The API modules are Windows only. The `schema` and `netschema` modules,
-//! behind the default `schema` feature, are portable, so documents can be
-//! built and tested on any OS. Every error is a [`winerror_rs::Error`].
+//! # Where to start
+//!
+//! - To run containers: `container`, with `utility_vm` for Hyper-V isolation
+//!   and Linux containers (feature `containers`).
+//! - To get images: `layers::LayerStore` (features `layers` and `pull`).
+//! - To call HCS, HCN and the storage functions directly: `computecore`,
+//!   `computenetwork` and `computestorage`, which need no feature.
+//! - To write or read their documents: `schema` and `netschema`. They work on
+//!   any OS (feature `schema`, on by default).
+//! - To emulate a PCI device for a VM: `hypervdevicevirtualization`.
+//!
+//! The [README] has a table of the features. All of them are on in this
+//! documentation.
+//!
+//! # What the modules have in common
+//!
+//! Every error is a [`winerror_rs::Error`]. Its detail is what HCS or HCN said
+//! about it, if they said anything.
+//!
+//! Handles close on drop; `handle` has the ways to pass them to and from other
+//! code. A call that takes time blocks, and has an `*_async` form that can be
+//! awaited with any runtime.
+//!
+//! The Windows DLLs are loaded when they are first needed. A call that the
+//! running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`, or
+//! `ERROR_MOD_NOT_FOUND` if the whole DLL is missing.
+//!
+//! [README]: https://github.com/rafawo/hcs-rs#features
 
 #[cfg(all(windows, feature = "cimfs"))]
 pub mod cimfs;
@@ -68,3 +93,8 @@ pub mod wim;
 /// carries the `HRESULT` and, where HCS returns one, the result document as
 /// its detail.
 pub type HcsResult<T> = winerror_rs::Result<T>;
+
+/// Compiles the README's examples.
+#[cfg(all(doctest, windows, feature = "containers", feature = "pull"))]
+#[doc = include_str!("../README.md")]
+struct Readme;

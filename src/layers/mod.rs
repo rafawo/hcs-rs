@@ -27,15 +27,16 @@
 //! changed, which is how a container becomes a new layer. A [`LayerStore`]
 //! keeps imported layers so that images share them.
 //!
-//! With the `cimfs` feature, `layers::cim` keeps layers in CimFS images.
-//! With the `pull` feature, `LayerStore::pull` and `pull_linux` download
-//! images from a registry.
-//! Linux image layers are in [`linux`], which works on any OS. The rest of
-//! this module is for Windows only.
+//! With the `cimfs` feature, `layers::cim` keeps layers in CimFS images. With
+//! the `pull` feature, `LayerStore::pull` and `pull_linux` download images
+//! from a registry.
 //!
-//! Importing and exporting Windows layers need administrator rights: the backup, restore,
-//! security and symbolic link privileges are enabled on the calling thread
-//! for the duration.
+//! Linux image layers are in [`linux`], which works on any OS, as
+//! `pull_linux` does. The rest of this module is for Windows only.
+//!
+//! Importing and exporting Windows layers needs administrator rights. The
+//! backup, restore, security and symbolic link privileges are enabled on the
+//! calling thread for the duration.
 //!
 //! ```no_run
 //! # #[cfg(not(windows))]

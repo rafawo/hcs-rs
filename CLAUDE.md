@@ -1,8 +1,11 @@
 # hcs-rs
 
-Rust wrapper of the Windows Host Compute Service (HCS) APIs.
+Rust crate for the Windows Host Compute Service (HCS): wrappers of its APIs, their documents, and containers, VMs and image layers on top.
 
-- Current work: follow `docs/REFRESH_PLAN.md` (schema 2.3 to 2.6, portable schema, fake HCS, CI). Keep it up to date as items land.
-- Type-check from any OS: `cargo check --target x86_64-pc-windows-msvc --all-features`. Schema tests run anywhere: `cargo test`.
-- Schema JSON field names follow Microsoft's schema reference exactly (PascalCase via `#[serde(rename = ...)]`). Cite the schema version a field was added in a doc comment.
-- Don't add new cargo features per Windows release; new schema fields are `Option` and gated at runtime by schema version (see the plan).
+- Read `docs/ARCHITECTURE.md` first: the layers, the conventions, and how to test. Keep it true when you change them.
+- From any OS: `cargo test --all-features`, and `cargo clippy --target x86_64-pc-windows-msvc --all-features --all-targets -- -D warnings`. The tests with containers and VMs only run in CI's `windows-latest` job.
+- Shared helpers are in `src/{ffi,error,json,sync,dll}.rs`. Use them instead of writing another one.
+- Schema field names follow Microsoft's schema reference exactly (`#[serde(rename = ...)]`). Say in the field's documentation which schema version added it. New fields are `Option`.
+- Don't add cargo features for versions of Windows.
+- Every public item has documentation (`missing_docs` is on). Code that was never run for real says "**Not tested**", and the README's "What is tested" lists it.
+- Changes that users see go into the changelog, in both `README.md` and `CHANGELOG.md`.
