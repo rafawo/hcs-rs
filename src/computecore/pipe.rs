@@ -335,7 +335,8 @@ pub(crate) fn os_error(code: u32) -> io::Error {
 /// It implements [`std::io::Read`], which blocks. With the `async` feature it
 /// implements `futures_io::AsyncRead`, and with the `tokio` feature
 /// `tokio::io::AsyncRead`; neither needs a particular runtime. Reads return 0
-/// bytes once every write end is closed and all data was read.
+/// bytes once every write end is closed and all data was read. This end is
+/// closed then too.
 ///
 /// Data that arrived but wasn't read yet is lost on drop.
 pub struct PipeReader {
@@ -378,11 +379,13 @@ impl PipeReader {
                     self.start = 0;
                     self.filled = transferred;
                 }
-                (ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF, _) => {
-                    self.ended = true;
-                    return Poll::Ready(Ok(0));
-                }
+                (ERROR_BROKEN_PIPE | ERROR_HANDLE_EOF, _) => self.ended = true,
                 (error, _) => return Poll::Ready(Err(os_error(error))),
+            }
+            if self.ended {
+                // Some writers wait for this end to close.
+                self.end = End::Closed;
+                return Poll::Ready(Ok(0));
             }
         }
         // SAFETY: the request is idle: a new one only starts above, once

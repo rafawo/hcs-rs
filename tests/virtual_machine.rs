@@ -438,6 +438,70 @@ fn talks_to_the_agent_without_hcs() {
     assert!(killed.success());
     assert!(!again.wait_timeout(TIMEOUT).unwrap().unwrap().success());
 
+    // A container whose files are a copy of the VM's programs. Programs and
+    // devices don't work on /run itself.
+    let copy = "mkdir /run/root && mount -t tmpfs tmpfs /run/root \
+                && mkdir /run/root/proc && cp -a /bin /lib /usr /etc /run/root";
+    let copied = guest.command("sh").args(["-c", copy]).output().unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    let name = format!("{id}-container");
+    let script = "read line; echo \"init got $line\"; exec sleep 600";
+    let namespaces = ["pid", "ipc", "uts", "mount", "network"];
+    let container = guest
+        .create_container(
+            &name,
+            &serde_json::json!({
+                "SchemaVersion": { "Major": 2, "Minor": 1 },
+                "OciBundlePath": format!("/run/gcs/c/{name}"),
+                "OciSpecification": {
+                    "ociVersion": "1.0.2",
+                    "hostname": "inside",
+                    "process": {
+                        "args": ["sh", "-c", script],
+                        "cwd": "/",
+                        "env": ["PATH=/bin:/usr/bin"],
+                        "user": { "uid": 0, "gid": 0 },
+                    },
+                    "root": { "path": "/run/root" },
+                    "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc" }],
+                    "linux": {
+                        "resources": {},
+                        "namespaces": namespaces.map(|kind| serde_json::json!({ "type": kind })),
+                    },
+                    "windows": {
+                        "network": { "networkNamespace": "5c3e1f0a-7d2b-4b8e-9a61-0f4d2c7b8e35" },
+                    },
+                },
+            }),
+        )
+        .unwrap();
+    container.start().unwrap();
+    let mut init = container
+        .init()
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    let mut line = [0; 14];
+    init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"init got this\n");
+    let hostname = container.command("/bin/hostname").output().unwrap();
+    assert_eq!(text(&hostname.stdout), "inside");
+    println!("{}", container.properties(&["Statistics"]).unwrap());
+    container.terminate().unwrap();
+    // The agent waits until this is read to the end.
+    let mut rest = Vec::new();
+    init.stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut rest)
+        .unwrap();
+    assert!(rest.is_empty());
+    container.wait(TIMEOUT).unwrap();
+    assert!(!init.wait_timeout(TIMEOUT).unwrap().unwrap().success());
+    guest.delete_container_state(&name).unwrap();
+
     let error = guest.command("no-such-program").spawn().unwrap_err();
     println!("{error:?}");
     let missing = guest.open_container("missing").unwrap();
