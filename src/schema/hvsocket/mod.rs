@@ -39,6 +39,10 @@ pub struct HvSocketServiceConfig {
         skip_serializing_if = "is_default"
     )]
     pub allow_wildcard_binds: bool,
+
+    /// Refuses new connections and ends the existing ones. Not in Microsoft's reference.
+    #[serde(default, rename = "Disabled", skip_serializing_if = "Option::is_none")]
+    pub disabled: Option<bool>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -81,6 +85,7 @@ mod tests {
                 bind_security_descriptor: None,
                 connect_security_descriptor: None,
                 allow_wildcard_binds: true,
+                ..HvSocketServiceConfig::default()
             })
             .unwrap(),
             r#"{"AllowWildcardBinds":true}"#
@@ -94,6 +99,7 @@ mod tests {
                 bind_security_descriptor: Some(String::from("SomeBindSecurityDescriptor")),
                 connect_security_descriptor: Some(String::from("SomeConnectSecurityDescriptor")),
                 allow_wildcard_binds: true,
+                ..HvSocketServiceConfig::default()
             })
             .unwrap(),
             r#"{"BindSecurityDescriptor":"SomeBindSecurityDescriptor","ConnectSecurityDescriptor":"SomeConnectSecurityDescriptor","AllowWildcardBinds":true}"#
@@ -123,6 +129,7 @@ mod tests {
                 bind_security_descriptor: None,
                 connect_security_descriptor: None,
                 allow_wildcard_binds: true,
+                ..HvSocketServiceConfig::default()
             },
         );
         service_table.insert(
@@ -131,6 +138,7 @@ mod tests {
                 bind_security_descriptor: Some(String::from("SomeBindSecurityDescriptor")),
                 connect_security_descriptor: Some(String::from("SomeConnectSecurityDescriptor")),
                 allow_wildcard_binds: true,
+                ..HvSocketServiceConfig::default()
             },
         );
 

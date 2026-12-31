@@ -41,6 +41,78 @@ pub struct Attachment {
 
     #[serde(rename = "ReadOnly")]
     pub read_only: bool,
+
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "SupportCompressedVolumes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub support_compressed_volumes: Option<bool>,
+
+    /// Added in schema 2.6.
+    #[serde(
+        default,
+        rename = "AlwaysAllowSparseFiles",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub always_allow_sparse_files: Option<bool>,
+
+    /// Added in schema 2.6.
+    #[serde(
+        default,
+        rename = "SupportEncryptedFiles",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub support_encrypted_files: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "IgnoreFlushes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_flushes: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "NoWriteHardening",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub no_write_hardening: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "DisableExpansionOptimization",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disable_expansion_optimization: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "IgnoreRelativeLocator",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub ignore_relative_locator: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "CaptureIoAttributionContext",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub capture_io_attribution_context: Option<bool>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "ExtensibleVirtualDiskType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub extensible_virtual_disk_type: Option<String>,
 }
 
 /// Object describing a SCSI controller.
@@ -49,6 +121,16 @@ pub struct Scsi {
     /// Map of attachments, where the key is the integer LUN number on the controller.
     #[serde(rename = "Attachments")]
     pub attachments: std::collections::HashMap<u32, Attachment>,
+
+    /// Disable interrupt batching (MNF) for storage to decrease latency and
+    /// increase throughput, at per-interrupt processing cost.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "DisableInterruptBatching",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disable_interrupt_batching: Option<bool>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -147,6 +229,24 @@ pub struct VirtualSmbShareOptions {
         skip_serializing_if = "is_default"
     )]
     pub single_file_mapping: bool,
+
+    /// Support Cloud Files functionality.
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "SupportCloudFiles",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub support_cloud_files: Option<bool>,
+
+    /// Filter EFS attributes from the guest.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "FilterEncryptionAttributes",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub filter_encryption_attributes: Option<bool>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -196,6 +296,26 @@ pub struct Plan9Share {
     /// Added in schema 2.2.
     #[serde(default, rename = "AllowedFiles", skip_serializing_if = "is_default")]
     pub allowed_files: Vec<String>,
+
+    /// [`Plan9Share::READ_ONLY`] and the other flags. Not in Microsoft's reference.
+    #[serde(default, rename = "Flags", skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
+}
+
+/// The bits of [`Plan9Share::flags`].
+impl Plan9Share {
+    /// The guest can't write to the share.
+    pub const READ_ONLY: u32 = 0x1;
+    /// Keeps the Linux owner, group and mode of files.
+    pub const LINUX_METADATA: u32 = 0x4;
+    /// Creates directories in case-sensitive mode.
+    pub const CASE_SENSITIVE: u32 = 0x8;
+    /// Opens files as the share's root, not as the VM.
+    pub const USE_SHARE_ROOT_IDENTITY: u32 = 0x10;
+    /// Shares only [`Plan9Share::allowed_files`].
+    pub const RESTRICT_FILE_ACCESS: u32 = 0x80;
+    /// The share accepts any number of connections.
+    pub const UNLIMITED_CONNECTIONS: u32 = 0x100;
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

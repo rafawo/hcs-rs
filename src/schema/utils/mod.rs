@@ -57,6 +57,31 @@ where
     })
 }
 
+/// Serializes an optional buffer as base64, for `#[serde(with)]`.
+pub mod optional_base64 {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// Serializes `buffer` to base64, or to `null`.
+    pub fn serialize<S: Serializer>(
+        buffer: &Option<Vec<u8>>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match buffer {
+            Some(buffer) => super::as_base64(buffer, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    /// Deserializes base64 or `null`.
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<Vec<u8>>, D::Error> {
+        #[derive(Deserialize)]
+        struct Buffer(#[serde(deserialize_with = "super::from_base64")] Vec<u8>);
+        Ok(Option::<Buffer>::deserialize(deserializer)?.map(|buffer| buffer.0))
+    }
+}
+
 /// The GUID type the schema uses. It serializes as a lowercase string such as
 /// `db20fa3e-c476-447f-94a5-51b8322c4c4f`.
 pub use winutils_rs::guid::Guid;

@@ -18,6 +18,8 @@ pub enum ModifyResourceType {
     MappedVirtualDisk,
     CombinedLayers,
     NetworkNamespace,
+    /// Added in schema 2.3.
+    CimMount,
     Network,
 }
 

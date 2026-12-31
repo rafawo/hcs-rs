@@ -11,12 +11,24 @@ use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ServiceProperties {
     #[serde(default, rename = "Properties", skip_serializing_if = "Vec::is_empty")]
     pub properties: Vec<serde_json::Value>,
+
+    /// This is a response object, introduced in version 2.5, which takes the
+    /// name of the property and its associated query object if needed.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "PropertyResponses",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub property_responses: std::collections::HashMap<String, PropertyResponse>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct BasicInformation {
     #[serde(
         default,
@@ -27,6 +39,7 @@ pub struct BasicInformation {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct QoSCapabilities {
     #[serde(
         default,
@@ -60,6 +73,7 @@ pub enum EventDataType {
 
 // Event data element
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct EventData {
     #[serde(rename = "Type")]
     pub data_type: EventDataType,
@@ -70,6 +84,7 @@ pub struct EventData {
 
 // Error descriptor that provides the info of an error object
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ErrorEvent {
     #[serde(rename = "Message")]
     pub message: String,
@@ -95,6 +110,7 @@ pub struct ErrorEvent {
 
 // Extended error information returned by the HCS
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ResultError {
     #[serde(rename = "Error")]
     pub error: i32,
@@ -104,4 +120,20 @@ pub struct ResultError {
 
     #[serde(default, rename = "ErrorEvents", skip_serializing_if = "Vec::is_empty")]
     pub error_events: Vec<ErrorEvent>,
+
+    /// Attribution record.
+    /// Added in schema 2.4.
+    #[serde(default, rename = "Attribution", skip_serializing_if = "Vec::is_empty")]
+    pub attribution: Vec<crate::schema::responses::attribution::AttributionRecord>,
+}
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct PropertyResponse {
+    #[serde(default, rename = "Error", skip_serializing_if = "Option::is_none")]
+    pub error: Option<ResultError>,
+
+    #[serde(default, rename = "Response", skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
 }

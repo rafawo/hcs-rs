@@ -48,6 +48,14 @@ pub struct PropertyQuery {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub filtered_queries: Vec<FilteredPropertyQuery>,
+
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "PropertyQueries",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub property_queries: std::collections::HashMap<String, serde_json::Value>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

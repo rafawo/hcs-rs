@@ -222,6 +222,7 @@ fn default_topology() -> Topology {
             count: processors.min(2) as u32,
             ..Processor::default()
         },
+        ..Topology::default()
     }
 }
 
@@ -305,6 +306,7 @@ impl UtilityVm {
                                 ..Attachment::default()
                             },
                         )]),
+                        ..Scsi::default()
                     },
                 )]),
                 hvsocket: Some(default_sockets()),
@@ -376,6 +378,7 @@ impl UtilityVm {
             guest_connection: Some(GuestConnection {
                 use_vsock: true,
                 use_connected_suspend: true,
+                ..GuestConnection::default()
             }),
             ..schema::VirtualMachine::default()
         };

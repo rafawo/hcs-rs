@@ -20,4 +20,76 @@ pub struct NetworkAdapter {
 
     #[serde(rename = "InstanceId")]
     pub instance_id: schema::utils::Guid,
+
+    /// Disable interrupt batching (MNF) for network to decrease latency and
+    /// increase throughput, at per-interrupt processing cost.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "DisableInterruptBatching",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disable_interrupt_batching: Option<bool>,
+
+    /// The I/O virtualization (IOV) offloading configuration.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "IovSettings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub iov_settings: Option<IovSettings>,
+
+    /// When updating a network adapter, indicates whether the adapter should
+    /// be connected, disconnected, or updated in place.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "ConnectionState",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub connection_state: Option<crate::schema::virtual_machines::resources::StateOverride>,
+}
+
+/// I/O virtualization (SR-IOV) settings of a network adapter.
+/// Added in schema 2.4.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct IovSettings {
+    /// The weight assigned to this port for I/O virtualization (IOV)
+    /// offloading. Setting this to 0 disables IOV offloading.
+    #[serde(
+        default,
+        rename = "OffloadWeight",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub offload_weight: Option<u32>,
+
+    /// The number of queue pairs requested for this port for I/O
+    /// virtualization (IOV) offloading.
+    #[serde(
+        default,
+        rename = "QueuePairsRequested",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub queue_pairs_requested: Option<u32>,
+
+    /// The interrupt moderation mode for I/O virtualization (IOV) offloading.
+    #[serde(
+        default,
+        rename = "InterruptModeration",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub interrupt_moderation: Option<InterruptModerationMode>,
+}
+
+/// Added in schema 2.4.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum InterruptModerationMode {
+    #[default]
+    Default,
+    Adaptive,
+    Off,
+    Low,
+    Medium,
+    High,
 }
