@@ -66,7 +66,7 @@ use virtdisk_rs::{AttachFlags, OpenFlags, VirtualDisk};
 use winerror_rs::{Error, Result};
 
 use crate::computestorage;
-use crate::schema::layer_management::LayerData;
+use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 use crate::schema::options::{OsLayerOptions, OsLayerType};
 
 pub use acl::{VmAccess, grant_vm_group_access, revoke_vm_group_access};
@@ -318,13 +318,20 @@ impl Sandbox {
     /// (`HcsAttachLayerStorageFilter`). The container's file system is then
     /// at [`MountedSandbox::path`]. List `layers` from the topmost parent
     /// down to the base layer.
+    ///
+    /// With the `UnionFS` filter type, `layers` is one mounted CimFS image,
+    /// and `HcsAttachOverlayFilter` joins it instead.
     pub fn mount(&self, layers: &LayerData) -> Result<MountedSandbox> {
         let layer_data = serde_json::to_string(layers).expect("LayerData serializes");
         let disk = self.attach()?;
         let mounted = (|| {
             let path = computestorage::layer_vhd_mount_path(disk.as_handle())?;
-            computestorage::initialize_writable_layer(&path, &layer_data, None)?;
-            computestorage::attach_layer_storage_filter(&path, &layer_data)?;
+            if layers.filter_type == Some(FileSystemFilterType::UnionFS) {
+                computestorage::attach_overlay_filter(&path, &union_layer_data(layers))?;
+            } else {
+                computestorage::initialize_writable_layer(&path, &layer_data, None)?;
+                computestorage::attach_layer_storage_filter(&path, &layer_data)?;
+            }
             Ok(path)
         })();
         match mounted {
@@ -374,6 +381,15 @@ impl Sandbox {
     }
 }
 
+/// `layers` for the union file system, which joins only their `Files`.
+fn union_layer_data(layers: &LayerData) -> String {
+    let mut layers = layers.clone();
+    for layer in &mut layers.layers {
+        layer.path = Path::new(&layer.path).join("Files").display().to_string();
+    }
+    serde_json::to_string(&layers).expect("LayerData serializes")
+}
+
 /// A mounted [`Sandbox`]. Dropping it unmounts the sandbox, ignoring
 /// errors; call [`unmount`](Self::unmount) to see them.
 #[derive(Debug)]
@@ -405,7 +421,11 @@ impl MountedSandbox {
         let Some(disk) = self.disk.take() else {
             return Ok(());
         };
-        let filter = computestorage::detach_layer_storage_filter(&self.path);
+        let filter = if self.layers.filter_type == Some(FileSystemFilterType::UnionFS) {
+            computestorage::detach_overlay_filter(&self.path, r#"{"FilterType":"UnionFS"}"#)
+        } else {
+            computestorage::detach_layer_storage_filter(&self.path)
+        };
         let detached = disk.detach();
         filter.and(detached)
     }

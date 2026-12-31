@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
 use winerror_rs::{Error, HResult, Result, codes};
 
 use super::linux;
@@ -559,10 +560,14 @@ impl Collect {
     }
 }
 
-/// A request to a process that has already exited is fine.
+/// A request to a process that has already exited is fine. While it exits, HCS
+/// may find neither the process nor its input.
 fn exiting(result: Result<()>) -> Result<()> {
+    let not_found = HResult::from_win32(ERROR_NOT_FOUND);
     match result {
-        Err(error) if error.code() == codes::HCS_E_PROCESS_ALREADY_STOPPED => Ok(()),
+        Err(error) if [codes::HCS_E_PROCESS_ALREADY_STOPPED, not_found].contains(&error.code()) => {
+            Ok(())
+        }
         result => result,
     }
 }
