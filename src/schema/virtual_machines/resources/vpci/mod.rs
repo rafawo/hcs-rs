@@ -34,6 +34,15 @@ pub struct FlexibleIoDevice {
 pub struct VirtualPciDevice {
     #[serde(default, rename = "Functions", skip_serializing_if = "Vec::is_empty")]
     pub functions: Vec<VirtualPciFunction>,
+
+    /// Whether the guest learns which NUMA node the device is on.
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "PropagateNumaAffinity",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub propagate_numa_affinity: Option<bool>,
 }
 
 /// Added in schema 2.3.

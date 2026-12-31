@@ -50,6 +50,7 @@
 
 mod cpu_group;
 mod migration;
+mod pci;
 mod resources;
 mod saved;
 
@@ -81,6 +82,8 @@ use crate::schema::virtual_machines::resources::{
 use crate::schema::virtual_machines::{Devices, GuestConnection};
 
 pub use cpu_group::CpuGroup;
+pub(crate) use pci::oci_device;
+pub use pci::{AssignedDevice, InstalledDrivers};
 pub(crate) use resources::Resources;
 
 /// How long [`UtilityVm::close`] waits for the VM to stop.
@@ -93,6 +96,9 @@ const SCSI_CONTROLLER: &str = "df6d0690-79e5-55b6-a5ec-c1e2f77f580a";
 /// Finding that there is no serial port takes the kernel a while.
 const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
 const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200";
+
+/// Looking for PCI devices takes a while too.
+const NO_PCI: &str = " pci=off ";
 
 /// Administrators and the system can listen on the VM's Hyper-V sockets.
 const HV_SOCKET_ACCESS: &str = "D:P(A;;FA;;;SY)(A;;FA;;;BA)";
@@ -404,7 +410,7 @@ impl UtilityVm {
             init_rd_path: initrd.display().to_string(),
             // What comes after `--` is for `/init`: the agent to run.
             kernel_cmd_line: format!(
-                "{NO_SERIAL_PORT} panic=-1 quiet pci=off brd.rd_nr=0 pmtmr=0 -- \
+                "{NO_SERIAL_PORT} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 -- \
                  /bin/gcs -v4 -log-format text -loglevel info"
             ),
         };

@@ -34,6 +34,7 @@ use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9Share, VirtualSmbShare, VirtualSmbShareOptions,
 };
+use crate::schema::virtual_machines::resources::vpci::VirtualPciDevice;
 use crate::storage::Sandbox;
 
 /// Where the guest sees the host's shares.
@@ -47,6 +48,7 @@ const PLAN9_PORT: u32 = 564;
 /// follows.
 const LINUX_LAYERS: &str = "/run/hcs-rs/layer";
 const LINUX_SCRATCH: &str = "/run/hcs-rs/scratch";
+const LINUX_DRIVERS: &str = "/run/hcs-rs/drivers";
 const LINUX_SHARES: &str = "/run/hcs-rs/share";
 /// How many disks a SCSI controller takes.
 const DISKS: u32 = 64;
@@ -526,6 +528,41 @@ impl Resources {
         self.add_in_guest(ModifyResourceType::MappedDirectory, mount.clone(), mount)
             .await?;
         Ok(guest)
+    }
+
+    /// Assigns a PCI device of the host.
+    pub(crate) async fn pci_device(&mut self, id: &Guid, device: &VirtualPciDevice) -> Result<()> {
+        let mut request = ModifySettingRequest {
+            resource_path: format!("VirtualMachine/Devices/VirtualPci/{id}"),
+            settings: value(device),
+            ..ModifySettingRequest::default()
+        };
+        // A Linux guest answers when the device showed up. A Windows guest
+        // needs no request.
+        if self.machine.guest == Guest::Linux {
+            request.guest_request = guest_request(
+                ModifyRequestType::Add,
+                ModifyResourceType::VPCIDevice,
+                json!({ "VMBusGUID": id }),
+            );
+        }
+        self.modify(&request).await?;
+        self.undo.push(Undo::Request(ModifySettingRequest {
+            resource_path: request.resource_path,
+            request_type: ModifyRequestType::Remove,
+            ..ModifySettingRequest::default()
+        }));
+        Ok(())
+    }
+
+    /// Shares a folder with a Windows guest. Returns its path there.
+    pub(crate) async fn read_only_folder(&mut self, folder: &Path) -> Result<String> {
+        self.share(folder, read_only_share()).await
+    }
+
+    /// Mounts a disk with drivers in a Linux guest. Returns its path there.
+    pub(crate) async fn linux_drivers(&mut self, disk: &Path) -> Result<String> {
+        self.mount_disk(disk, true, LINUX_DRIVERS).await
     }
 
     /// Removes everything, last first, even if something fails. Returns the
