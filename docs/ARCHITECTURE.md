@@ -38,9 +38,12 @@ The code has comments where Windows is surprising. These concern more than one p
 
 - Closing the last handle of a compute system stops it in the background, with its files still in use. Everything here terminates, waits, and then closes.
 - HCS replays a system's exit to a callback that is registered after it. The exit futures rely on that.
+- HCS never calls back about an operation whose handle is closed, although the call goes on.
+- HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
 - A Linux guest wants a disk unplugged by its agent before HCS detaches it.
 - The agent of a Linux guest reports a process's exit only after the host has closed its end of the output pipes. `PipeReader` closes when it reads the end.
 - The agent of a Windows guest only finds disks on the first SCSI controller.
+- The tar crate ends a PAX record at its first newline, also in the middle of a file capability. It only writes archives here, and `layers::archive` reads them.
 - A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it.
 
 ## Tests

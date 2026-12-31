@@ -341,6 +341,9 @@ impl<'a> CimLayer<'a> {
 /// `name`, such as `layer.cim`, in `folder`. `parent` is the name of the
 /// image of the layer below it, in the same folder, or `None` for a base
 /// layer.
+///
+/// If the import fails, there is no image `name`. The folder can have `region`
+/// and `objectid` files left that no image uses.
 pub fn import_layer(
     folder: &Path,
     name: &str,
@@ -367,6 +370,8 @@ pub fn import_layer(
 /// To run a container, merge the image of its topmost layer and all of
 /// `parents` with [`BlockImage::merge`], mount that, and give it to
 /// [`layer_data`]. An image with a single layer mounts as it is.
+///
+/// If the import fails, delete the image's file.
 ///
 /// Not tested yet, see [`BlockImage`].
 pub fn import_block_layer(

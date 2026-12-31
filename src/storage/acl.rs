@@ -9,6 +9,7 @@
 //! Access for the "Virtual Machines" group (`NT VIRTUAL MACHINE\Virtual
 //! Machines`, `S-1-5-83-0`), which every VM's worker process belongs to.
 
+use core::ffi::c_void;
 use core::ptr;
 use std::path::Path;
 
@@ -19,8 +20,7 @@ use windows_sys::Win32::Security::Authorization::{
     TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
-    PSECURITY_DESCRIPTOR, PSID,
+    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
@@ -82,19 +82,13 @@ pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     update(path, REVOKE_ACCESS, 0)
 }
 
-fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
-    let is_dir = path.is_dir();
-    let sid_text = wide::to_wide(VM_GROUP_SID);
-    let mut sid: PSID = ptr::null_mut();
-    // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
-    check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) })?;
-    let sid = Local(sid);
-
+/// The DACL of `path`, which points into the descriptor that comes with it.
+/// It is null if `path` has none.
+fn dacl(path: &Path) -> Result<(*mut ACL, Local<c_void>)> {
     let name = WideArg::path(path);
-    let mut dacl: *mut ACL = ptr::null_mut();
-    let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
+    let mut dacl = ptr::null_mut();
+    let mut descriptor = Local(ptr::null_mut());
     // SAFETY: the name is NUL-terminated; the out pointers are valid.
-    // `dacl` points into `descriptor`, which is freed after its last use.
     let code = unsafe {
         GetNamedSecurityInfoW(
             name.as_ptr(),
@@ -104,18 +98,52 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
             ptr::null_mut(),
             &mut dacl,
             ptr::null_mut(),
-            &mut descriptor,
+            &mut descriptor.0,
         )
     };
     check_win32(code, || {
         format!("could not read the ACL of {}", path.display())
     })?;
-    let _descriptor = Local(descriptor);
+    Ok((dacl, descriptor))
+}
+
+/// Gives `path` a DACL, which must be valid, or none if it is null.
+fn set_dacl(path: &Path, dacl: *const ACL) -> Result<()> {
+    let name = WideArg::path(path);
+    // SAFETY: the name is NUL-terminated, and the caller has the DACL.
+    let code = unsafe {
+        SetNamedSecurityInfoW(
+            name.as_ptr(),
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            dacl,
+            ptr::null(),
+        )
+    };
+    check_win32(code, || {
+        format!("could not set the ACL of {}", path.display())
+    })
+}
+
+fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
+    let sid_text = wide::to_wide(VM_GROUP_SID);
+    let mut sid: PSID = ptr::null_mut();
+    // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
+    check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) })?;
+    let sid = Local(sid);
+
+    let (dacl, _descriptor) = dacl(path)?;
+    if dacl.is_null() {
+        // Everyone has access, and only an entry would take it from them.
+        return Ok(());
+    }
 
     let entry = EXPLICIT_ACCESS_W {
         grfAccessPermissions: mask,
         grfAccessMode: mode,
-        grfInheritance: if is_dir {
+        grfInheritance: if path.is_dir() {
             OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
         } else {
             NO_INHERITANCE
@@ -130,26 +158,26 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
     };
     let mut new_dacl: *mut ACL = ptr::null_mut();
     // SAFETY: one entry whose SID lives across the call; `dacl` is the
-    // object's current DACL, or null.
+    // object's current DACL.
     let code = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
     check_win32(code, || {
         format!("could not build the ACL of {}", path.display())
     })?;
     let new_dacl = Local(new_dacl);
+    set_dacl(path, new_dacl.0)
+}
 
-    // SAFETY: the name is NUL-terminated and `new_dacl` is a valid ACL.
-    let code = unsafe {
-        SetNamedSecurityInfoW(
-            name.as_ptr(),
-            SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            new_dacl.0,
-            ptr::null(),
-        )
-    };
-    check_win32(code, || {
-        format!("could not set the ACL of {}", path.display())
-    })
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_file_that_everyone_can_use_stays_so() {
+        let path = std::env::temp_dir().join(format!("hcs-rs-no-dacl-{}", std::process::id()));
+        std::fs::write(&path, "").unwrap();
+        set_dacl(&path, ptr::null()).unwrap();
+        grant_vm_group_access(&path, VmAccess::Read).unwrap();
+        assert!(dacl(&path).unwrap().0.is_null());
+        std::fs::remove_file(&path).unwrap();
+    }
 }

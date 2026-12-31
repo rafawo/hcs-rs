@@ -188,16 +188,37 @@ pub(crate) fn decode_reparse_point(bytes: &[u8]) -> Result<(String, bool), Forma
             )));
         }
     };
-    let (offset, len) = (u16_at(12)?, u16_at(14)?);
-    let print = bytes
-        .get(names + offset..names + offset + len)
-        .ok_or_else(bad)?;
-    let units: Vec<u16> = print
-        .chunks_exact(2)
-        .map(|b| u16::from_le_bytes([b[0], b[1]]))
-        .collect();
-    let target = String::from_utf16(&units).map_err(|_| bad())?;
+    // Where the offset and the length of a name are.
+    let name = |at: usize| {
+        let (offset, len) = (names + u16_at(at)?, u16_at(at + 2)?);
+        let name = bytes.get(offset..offset + len).ok_or_else(bad)?;
+        let units = name.chunks_exact(2);
+        let units = units.map(|b| u16::from_le_bytes([b[0], b[1]]));
+        String::from_utf16(&units.collect::<Vec<_>>()).map_err(|_| bad())
+    };
+    let mut target = name(12)?;
+    if target.is_empty() {
+        // Not every program fills in the name for users. Junctions from
+        // PowerShell have none.
+        target = from_nt_path(&name(8)?);
+    }
+    if target.is_empty() {
+        return Err(bad());
+    }
     Ok((target, mount_point))
+}
+
+/// The usual form of an absolute NT path, the inverse of what
+/// [`encode_reparse_point`] does. Other paths stay as they are.
+fn from_nt_path(path: &str) -> String {
+    let Some(rest) = path.strip_prefix(r"\??\") else {
+        return path.to_owned();
+    };
+    match (rest.strip_prefix(r"UNC\"), rest.as_bytes()) {
+        (Some(share), _) => format!(r"\\{share}"),
+        (None, [drive, b':', ..]) if drive.is_ascii_alphabetic() => rest.to_owned(),
+        _ => format!(r"\\?\{rest}"),
+    }
 }
 
 /// One backup stream record's header, as [`BackupReader`] reads it.
@@ -347,7 +368,7 @@ impl StreamMetadata {
                 }
                 // A sparse file's last block is empty and marks its end.
                 BACKUP_SPARSE_BLOCK if sparse => {
-                    meta.size = meta.size.max(record.offset + record.size);
+                    meta.size = meta.size.max(record.offset.saturating_add(record.size));
                 }
                 _ => {}
             }
@@ -533,6 +554,24 @@ mod tests {
             );
         }
         assert!(decode_reparse_point(&0x8000_0018u32.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn links_without_a_name_for_users_keep_their_target() {
+        for target in [
+            r"C:\a\b",
+            r"\\server\x",
+            r"\\?\Volume{0}\",
+            r"..\c",
+            r"\rooted",
+        ] {
+            let mut bytes = encode_reparse_point(target, true).unwrap();
+            // The length of the name for users, then of the other one.
+            bytes[14..16].fill(0);
+            assert_eq!(decode_reparse_point(&bytes).unwrap().0, target);
+            bytes[10..12].fill(0);
+            assert!(decode_reparse_point(&bytes).is_err());
+        }
     }
 
     fn record(id: u32, attributes: u32, offset: u64, name: &str, content: &[u8]) -> Vec<u8> {

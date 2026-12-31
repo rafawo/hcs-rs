@@ -275,3 +275,35 @@ fn runs_containers_from_images() {
     store.remove(&base).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+#[test]
+fn a_failed_import_leaves_no_image() {
+    let folder = temp_dir("cimfs-failed");
+    let mut tar = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_ustar();
+    header.set_path("Files/").unwrap();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_cksum();
+    tar.append(&header, &b""[..]).unwrap();
+    let content = vec![7; 4 << 20];
+    header.set_path("Files/large").unwrap();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(content.len() as u64);
+    header.set_cksum();
+    tar.append(&header, content.as_slice()).unwrap();
+    let archive = tar.into_inner().unwrap();
+
+    // It ends in the middle of the file.
+    let half = &archive[..archive.len() / 2];
+    let error = cim::import_layer(&folder, "layer.cim", None, half).unwrap_err();
+    println!("{error:#}");
+    let files = std::fs::read_dir(&folder).unwrap();
+    let left: Vec<_> = files.map(|file| file.unwrap().file_name()).collect();
+    println!("left: {left:?}");
+    assert!(!left.iter().any(|name| name == "layer.cim"), "{left:?}");
+
+    // Whatever is left isn't in the way.
+    cim::import_layer(&folder, "layer.cim", None, archive.as_slice()).unwrap();
+    remove_image(&folder, "layer.cim").unwrap();
+}

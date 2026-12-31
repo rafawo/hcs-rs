@@ -69,7 +69,7 @@ use winerror_rs::{HResult, Result};
 
 use crate::computestorage;
 use crate::error::io_error;
-use crate::json::to_json;
+use crate::json::{host_path, to_json};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 use crate::schema::options::{OsLayerOptions, OsLayerType};
 
@@ -402,7 +402,7 @@ impl Sandbox {
 fn union_layer_data(layers: &LayerData) -> String {
     let mut layers = layers.clone();
     for layer in &mut layers.layers {
-        layer.path = Path::new(&layer.path).join("Files").display().to_string();
+        layer.path = host_path(&Path::new(&layer.path).join("Files"));
     }
     to_json(&layers)
 }

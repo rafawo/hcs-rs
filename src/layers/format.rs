@@ -24,6 +24,8 @@ use super::backup::ExtendedAttribute;
 pub(crate) const PAX_FILE_ATTRIBUTES: &str = "MSWINDOWS.fileattr";
 /// `MSWINDOWS.rawsd`: the self-relative security descriptor, base64.
 pub(crate) const PAX_RAW_SECURITY_DESCRIPTOR: &str = "MSWINDOWS.rawsd";
+/// `MSWINDOWS.sd`: the security descriptor as text, in older archives.
+pub(crate) const PAX_SDDL: &str = "MSWINDOWS.sd";
 /// `MSWINDOWS.mountpoint`: present when a link is a mount point (junction).
 pub(crate) const PAX_MOUNT_POINT: &str = "MSWINDOWS.mountpoint";
 /// `MSWINDOWS.xattr.<name>`: an extended attribute, base64.
@@ -128,6 +130,8 @@ pub(crate) struct WindowsMetadata {
     /// The Win32 attributes, if the entry had `MSWINDOWS.fileattr`.
     pub(crate) attributes: Option<u32>,
     pub(crate) security_descriptor: Option<Vec<u8>>,
+    /// The security descriptor in SDDL. Only counts without the other one.
+    pub(crate) sddl: Option<String>,
     pub(crate) extended_attributes: Vec<ExtendedAttribute>,
     pub(crate) mount_point: bool,
     pub(crate) creation_time: Option<UnixTime>,
@@ -159,6 +163,7 @@ impl WindowsMetadata {
                         .map_err(|_| FormatError(format!("{key} is not base64")))?;
                     meta.security_descriptor = Some(bytes);
                 }
+                PAX_SDDL => meta.sddl = Some(text()?.to_owned()),
                 PAX_MOUNT_POINT => meta.mount_point = true,
                 PAX_CREATION_TIME => meta.creation_time = Some(parse_pax_time(text()?)?),
                 "atime" => meta.access_time = Some(parse_pax_time(text()?)?),
@@ -395,6 +400,8 @@ mod tests {
             .collect();
         assert_eq!(names, ["a", "b"]);
         assert!(meta.mount_point);
+        let older = WindowsMetadata::from_pax([("MSWINDOWS.sd", b"O:SY".as_slice())]);
+        assert_eq!(older.unwrap().sddl.as_deref(), Some("O:SY"));
 
         let info = BasicInfo::new(&meta, 99, false);
         assert_eq!(

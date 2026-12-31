@@ -8,14 +8,16 @@
 
 //! Pulling images from a registry with dkreg, and unpacking their layers.
 
-use std::io;
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use dkreg::{Client, ImageRef, ImageStore, Layer, Platform, Pull};
 use winerror_rs::{Error, Result, codes};
 
-use super::linux;
-use crate::error::invalid;
+use super::hash::Hashed;
+use super::{decompressed, linux};
+use crate::error::{invalid, io_error};
 
 /// Where the simple functions keep an image's layers until they are unpacked.
 const DOWNLOADS: &str = "downloads";
@@ -63,20 +65,22 @@ impl super::LayerStore {
         keep_downloads: bool,
     ) -> Result<super::StoredLayer> {
         // An error here comes up again when the layer is unpacked.
-        let is_unpacked =
-            |layer: &Layer| matches!(self.get(&layer.chain_id().to_string()), Ok(Some(_)));
+        let unpacked = |layer: &Layer| self.get(&layer.chain_id().to_string());
         let image = pull
-            .skip_layers(is_unpacked)
+            .skip_layers(|layer| matches!(unpacked(layer), Ok(Some(_))))
             .to(downloads)
             .map_err(failed)?;
         let mut top: Option<super::StoredLayer> = None;
         for layer in image.layers() {
-            let unpacked = match self.get(&layer.chain_id().to_string())? {
+            let unpacked = match unpacked(&layer)? {
                 Some(unpacked) => unpacked,
-                None => {
-                    let archive = layer.open().map_err(failed)?;
-                    self.import(&layer.diff_id().to_string(), top.as_ref(), archive)?
-                }
+                None => match layer.open() {
+                    Ok(archive) => {
+                        self.import(&layer.diff_id().to_string(), top.as_ref(), archive)?
+                    }
+                    // Another pull may just have unpacked and deleted it.
+                    Err(error) => unpacked(&layer)?.ok_or_else(|| failed(error))?,
+                },
             };
             if !keep_downloads {
                 layer.delete_download().map_err(failed)?;
@@ -93,8 +97,12 @@ impl super::LayerStore {
 ///
 /// Takes the image for this computer's architecture. The disks are named by
 /// their layers' diff IDs, and a disk that is there already isn't pulled
-/// again, so images in one folder share them. Downloads are in the folder
-/// while they are needed. For more choices, use [`pull_linux_with`].
+/// again, so images in one folder share them. A layer whose content doesn't
+/// match its diff ID fails with `ERROR_CRC`. Downloads are in the folder while
+/// they are needed. For more choices, use [`pull_linux_with`].
+///
+/// Several threads and processes can use one folder. A pull that is killed
+/// can leave a file that ends in `.partial`.
 pub fn pull_linux(folder: &Path, image: &str) -> Result<Vec<PathBuf>> {
     let name = parse(image)?;
     let architecture = match std::env::consts::ARCH {
@@ -121,7 +129,7 @@ pub fn pull_linux_with(
     keep_downloads: bool,
 ) -> Result<Vec<PathBuf>> {
     let disk = |layer: &Layer| folder.join(format!("{}.vhd", layer.diff_id().hex()));
-    std::fs::create_dir_all(folder)?;
+    std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder.display()))?;
     let image = pull
         .skip_layers(|layer| disk(layer).exists())
         .to(downloads)
@@ -130,14 +138,15 @@ pub fn pull_linux_with(
     for layer in image.layers() {
         let disk = disk(&layer);
         if !disk.exists() {
-            // Another name until it's complete, and one of our own.
-            let partial = disk.with_extension(format!("{}.partial", std::process::id()));
-            match std::fs::remove_file(&partial) {
-                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
-                _ => {}
+            let written = layer
+                .open()
+                .map_err(failed)
+                .and_then(|archive| write_disk(&disk, &layer.diff_id().to_string(), archive));
+            // Another pull may have written the same disk, deleted the
+            // download, and started to use the disk.
+            if written.is_err() && !disk.exists() {
+                written?;
             }
-            linux::import_layer(&partial, layer.open().map_err(failed)?)?;
-            std::fs::rename(&partial, &disk)?;
         }
         if !keep_downloads {
             layer.delete_download().map_err(failed)?;
@@ -145,4 +154,58 @@ pub fn pull_linux_with(
         disks.push(disk);
     }
     Ok(disks)
+}
+
+/// Writes the layer in `archive` to `disk`, which only shows up once it is
+/// complete and has the content that `diff_id` promises.
+fn write_disk(disk: &Path, diff_id: &str, archive: impl Read) -> Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let partial = disk.with_extension(format!("{}-{number}.partial", std::process::id()));
+    // An older process can have had the same ID.
+    let _ = std::fs::remove_file(&partial);
+
+    let written = Hashed::new(decompressed(archive)?).and_then(|mut tar| {
+        linux::import_layer(&partial, &mut tar)?;
+        tar.verify(diff_id)?;
+        std::fs::rename(&partial, disk).map_err(|error| io_error(error, disk.display()))
+    });
+    if written.is_err() {
+        let _ = std::fs::remove_file(&partial);
+    }
+    written
+}
+
+#[cfg(test)]
+mod tests {
+    use dkreg::Digest;
+
+    use super::*;
+
+    #[test]
+    fn a_disk_only_shows_up_with_what_its_name_promises() {
+        let folder = std::env::temp_dir().join(format!("hcs-rs-pull-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).unwrap();
+        let files = || {
+            let files = std::fs::read_dir(&folder).unwrap();
+            let names = files.map(|file| file.unwrap().file_name());
+            names.collect::<Vec<_>>()
+        };
+        // An empty tar, and something behind it, which is a part of the digest.
+        let archive = [0; 4096];
+        let disk = folder.join("layer.vhd");
+
+        let other = Digest::of(&archive[..1024]).to_string();
+        let error = write_disk(&disk, &other, archive.as_slice()).unwrap_err();
+        assert!(error.detail().unwrap().contains(&other), "{error:#}");
+        assert!(files().is_empty(), "{:?}", files());
+
+        let digest = Digest::of(&archive).to_string();
+        for _ in 0..2 {
+            write_disk(&disk, &digest, archive.as_slice()).unwrap();
+            assert_eq!(files(), ["layer.vhd"]);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 }

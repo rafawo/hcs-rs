@@ -15,6 +15,7 @@ use winerror_rs::{HResult, Result};
 use winutils_rs::guid::Guid;
 
 use crate::error::invalid;
+use crate::json::host_path;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::LayerData;
 
@@ -66,7 +67,7 @@ pub fn layer_data<P: AsRef<Path>>(layers: &[P]) -> Result<LayerData> {
             let path = path.as_ref();
             Ok(Layer {
                 id: layer_id(path)?,
-                path: path.display().to_string(),
+                path: host_path(path),
                 path_type: PathType::AbsolutePath,
                 cache: None,
             })

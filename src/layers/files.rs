@@ -492,9 +492,10 @@ impl Root {
             .expect("names have a component")
             .encode_utf16()
             .collect();
-        // FILE_LINK_INFORMATION ends in a variable-length name.
+        // FILE_LINK_INFORMATION ends in a variable-length name, but NT also
+        // wants room for the whole structure.
         let header = core::mem::offset_of!(FILE_LINK_INFORMATION, FileName);
-        let size = header + last.len() * 2;
+        let size = (header + last.len() * 2).max(size_of::<FILE_LINK_INFORMATION>());
         let mut buffer = vec![0u64; size.div_ceil(8)];
         let info = buffer.as_mut_ptr().cast::<FILE_LINK_INFORMATION>();
         // SAFETY: the buffer is 8-byte aligned and large enough for the

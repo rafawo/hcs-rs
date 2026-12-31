@@ -29,8 +29,11 @@ const EXTENT_BLOCKS: u64 = 32768;
 /// Extents in the inode, and in a block of them.
 const INODE_EXTENTS: u64 = 4;
 const BLOCK_EXTENTS: u64 = (BLOCK - 12) / 12;
-/// A directory with more subdirectories has a link count of 1.
+/// A directory with more subdirectories has a link count of 1. Other files
+/// can't have more.
 const MAX_LINKS: u32 = 65_000;
+/// The times that an inode has room for: 1901 to 2446.
+const TIMES: core::ops::RangeInclusive<i64> = i32::MIN as i64..=(3 << 32) + i32::MAX as i64;
 
 /// A file by its place in [`Writer::nodes`].
 pub(crate) type NodeId = usize;
@@ -300,6 +303,9 @@ impl<W: Write + Seek> Writer<W> {
         }
         let live = self.number_inodes();
         for &node in &live {
+            if self.nodes[node].links > MAX_LINKS && !self.is_directory(node) {
+                return Err(invalid("a file has more than 65,000 names"));
+            }
             self.write_node(node)?;
         }
         // Inodes 1 to 10 are reserved, and the root is one of them.
@@ -579,8 +585,9 @@ impl<W: Write + Seek> Writer<W> {
             (metadata.modified, 16, 136),
             (metadata.modified, 144, 148),
         ] {
-            let low = time.seconds as i32;
-            let epoch = (time.seconds - i64::from(low)) >> 32 & 3;
+            let seconds = time.seconds.clamp(*TIMES.start(), *TIMES.end());
+            let low = seconds as i32;
+            let epoch = (seconds - i64::from(low)) >> 32 & 3;
             put32(bytes, at, low as u32);
             put32(bytes, extra, epoch as u32 | time.nanoseconds << 2);
         }

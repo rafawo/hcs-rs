@@ -15,7 +15,7 @@ use winerror_rs::Result;
 
 use super::{UtilityVm, UtilityVmBuilder};
 use crate::computecore::{block_on, create_empty_runtime_state_file, grant_vm_access};
-use crate::json::to_json;
+use crate::json::{host_path, to_json};
 use crate::schema::options::{PauseNotification, PauseOptions, PauseReason, SaveOptions, SaveType};
 use crate::schema::virtual_machines::RestoreState;
 
@@ -49,7 +49,7 @@ impl UtilityVmBuilder {
     /// saved, so give each VM that starts from the same state copies of them.
     pub fn restored_from(mut self, state: &Path) -> Self {
         self.machine.restore_state = Some(RestoreState {
-            save_state_file_path: state.display().to_string(),
+            save_state_file_path: host_path(state),
             ..RestoreState::default()
         });
         self.files.push(state.to_owned());
@@ -119,7 +119,7 @@ impl UtilityVm {
             PauseReason::Save,
             SaveOptions {
                 save_type: Some(SaveType::ToFile),
-                saved_state_filepath: state.display().to_string(),
+                saved_state_filepath: host_path(state),
             },
         )
         .await

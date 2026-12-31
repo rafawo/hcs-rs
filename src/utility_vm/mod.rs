@@ -66,7 +66,7 @@ use winerror_rs::Result;
 
 use crate::computecore::{ComputeSystem, block_on, grant_vm_access};
 use crate::container::{Command, system};
-use crate::json::to_json;
+use crate::json::{host_path, to_json};
 use crate::schema;
 use crate::schema::hvsocket::HvSocketSystemConfig;
 use crate::schema::processors::{self, ProcessorLimits};
@@ -392,7 +392,7 @@ impl UtilityVm {
                         attachments: HashMap::from([(
                             0,
                             Attachment {
-                                path: scratch.display().to_string(),
+                                path: host_path(scratch),
                                 ..Attachment::default()
                             },
                         )]),
@@ -404,7 +404,7 @@ impl UtilityVm {
                     // The name the boot loader looks for.
                     shares: vec![VirtualSmbShare {
                         name: "os".to_owned(),
-                        path: utility_vm.join("Files").display().to_string(),
+                        path: host_path(&utility_vm.join("Files")),
                         options: resources::image_share(),
                         ..VirtualSmbShare::default()
                     }],
@@ -437,8 +437,8 @@ impl UtilityVm {
     /// (`/init` and `/bin/gcs`), which hcsshim's repository builds.
     pub fn linux(id: &str, kernel: &Path, initrd: &Path) -> UtilityVmBuilder {
         let kernel_direct = LinuxKernelDirect {
-            kernel_file_path: kernel.display().to_string(),
-            init_rd_path: initrd.display().to_string(),
+            kernel_file_path: host_path(kernel),
+            init_rd_path: host_path(initrd),
             // What comes after `--` is for `/init`: the agent to run.
             kernel_cmd_line: format!(
                 "{NO_SERIAL_PORT} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 -- \

@@ -14,7 +14,9 @@ use std::io::{self, Read, Write as _};
 
 use tar::EntryType;
 use winerror_rs::{Error, Result};
+use winutils_rs::security::SecurityDescriptor;
 
+use super::archive::{Archive, Entry};
 use super::backup;
 use super::backup_api::BackupStream;
 use super::decompressed;
@@ -25,20 +27,18 @@ use crate::error::{invalid, io_error};
 
 /// Reads the archive's entries into `target`.
 pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<ImportedLayer> {
-    let mut tar = tar::Archive::new(decompressed(archive).map_err(archive_error)?);
+    let mut archive = Archive::new(decompressed(archive).map_err(archive_error)?);
     let mut imported = ImportedLayer::default();
     // The last file, which entries with its alternate data streams follow.
     let mut current: Option<Current> = None;
 
-    for entry in tar.entries().map_err(archive_error)? {
-        let mut entry = entry.map_err(archive_error)?;
-        let name = String::from_utf8(entry.path_bytes().into_owned())
-            .map_err(|_| invalid("an entry name is not UTF-8"))?;
-        let kind = entry.header().entry_type();
+    while let Some(mut entry) = archive.next_entry().map_err(archive_error)? {
+        let name = utf8(&entry.path)?.to_owned();
+        let kind = entry.kind;
 
         if let Some(file) = current.as_mut().filter(|_| has_data(kind)) {
             if let Some(stream) = format::alternate_stream_name(&file.name, &name) {
-                let (id, size) = (backup::BACKUP_ALTERNATE_DATA, entry.size());
+                let (id, size) = (backup::BACKUP_ALTERNATE_DATA, entry.size);
                 imported.bytes += copy_record(&mut file.output, id, &stream, size, &mut entry)?;
                 continue;
             }
@@ -54,11 +54,7 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
         let components = split_name(&name)?;
         match kind {
             EntryType::Link => {
-                let link_target = entry
-                    .link_name_bytes()
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                    .ok_or_else(|| invalid(format!("{name}: hard link without a target")))?;
-                target.link(&components, &split_name(&link_target)?)?;
+                target.link(&components, &split_name(utf8(&entry.target)?)?)?;
                 imported.files += 1;
             }
             EntryType::Directory
@@ -68,12 +64,12 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
                 if components == ["UtilityVM", "Files"] {
                     imported.has_utility_vm = true;
                 }
-                let metadata = Metadata::read(&name, &mut entry)?;
+                let metadata = Metadata::read(&name, &entry)?;
                 let Some(mut output) = target.create(&metadata.file(&components))? else {
                     continue;
                 };
                 if has_data(kind) {
-                    let (id, size) = (backup::BACKUP_DATA, entry.size());
+                    let (id, size) = (backup::BACKUP_DATA, entry.size);
                     imported.bytes += copy_record(&mut output, id, "", size, &mut entry)?;
                 }
                 imported.files += 1;
@@ -98,14 +94,19 @@ fn has_data(kind: EntryType) -> bool {
     matches!(kind, EntryType::Regular | EntryType::Continuous)
 }
 
+fn utf8(name: &[u8]) -> Result<&str> {
+    core::str::from_utf8(name)
+        .map_err(|_| invalid(format!("{} is not UTF-8", String::from_utf8_lossy(name))))
+}
+
 fn split_name(name: &str) -> Result<Vec<&str>> {
     format::split_name(name).map_err(|error| format_error(name, error))
 }
 
 /// The path that the whiteout `name` deletes.
 fn deleted_path<'a>(name: &str, deleted: &'a str) -> Result<Vec<&'a str>> {
-    let base = deleted.rsplit('/').next();
-    if base.is_some_and(|base| base.starts_with(".wh.")) {
+    let base = deleted.rsplit('/').next().unwrap_or_default();
+    if base.is_empty() || base.starts_with(".wh.") {
         return Err(invalid(format!(
             "{name}: Windows layers don't use this kind of deletion marker"
         )));
@@ -123,38 +124,35 @@ struct Metadata {
 }
 
 impl Metadata {
-    fn read(name: &str, entry: &mut tar::Entry<'_, impl Read>) -> Result<Self> {
-        let kind = entry.header().entry_type();
-        let mut pax = Vec::new();
-        for extension in entry.pax_extensions().map_err(archive_error)?.into_iter() {
-            let readable = extension.filter_map(|extension| extension.ok());
-            pax.extend(readable.filter_map(|extension| {
-                let key = extension.key().ok()?;
-                Some((key.to_owned(), extension.value_bytes().to_vec()))
-            }));
-        }
+    fn read<R>(name: &str, entry: &Entry<'_, R>) -> Result<Self> {
+        let kind = entry.kind;
+        let records = entry.records.iter();
+        let records = records
+            .filter_map(|(key, value)| Some((core::str::from_utf8(key).ok()?, value.as_slice())));
         let error = |error| format_error(name, error);
-        let pax = pax.iter();
-        let windows =
-            WindowsMetadata::from_pax(pax.map(|(key, value)| (key.as_str(), value.as_slice())))
-                .map_err(error)?;
-        let mtime = entry.header().mtime().unwrap_or(0);
+        let windows = WindowsMetadata::from_pax(records).map_err(error)?;
+        let mtime = entry.header.mtime().unwrap_or(0);
         let reparse_data = if kind == EntryType::Symlink {
-            let target = entry
-                .link_name_bytes()
-                .map(|bytes| String::from_utf8_lossy(&bytes).replace('/', "\\"))
-                .unwrap_or_default();
+            let target = utf8(&entry.target)?.replace('/', "\\");
             backup::encode_reparse_point(&target, windows.mount_point).map_err(error)?
         } else {
             Vec::new()
+        };
+        let security_descriptor = match (&windows.security_descriptor, &windows.sddl) {
+            (Some(descriptor), _) => descriptor.clone(),
+            (None, Some(sddl)) => SecurityDescriptor::from_sddl(sddl)
+                .map_err(|error| error.set_detail(format!("{name}: {sddl:?} is not SDDL")))?
+                .as_bytes()
+                .to_vec(),
+            (None, None) => Vec::new(),
         };
         Ok(Self {
             info: BasicInfo::new(&windows, mtime, kind == EntryType::Directory),
             extended_attributes: backup::encode_extended_attributes(&windows.extended_attributes)
                 .map_err(error)?,
-            security_descriptor: windows.security_descriptor.unwrap_or_default(),
+            security_descriptor,
             reparse_data,
-            size: if has_data(kind) { entry.size() } else { 0 },
+            size: if has_data(kind) { entry.size } else { 0 },
         })
     }
 
