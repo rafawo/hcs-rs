@@ -28,6 +28,8 @@
 //! keeps imported layers so that images share them.
 //!
 //! With the `cimfs` feature, `layers::cim` keeps layers in CimFS images.
+//! With the `pull` feature, `LayerStore::pull` and `pull_linux` download
+//! images from a registry.
 //! Linux image layers are in [`linux`], which works on any OS. The rest of
 //! this module is for Windows only.
 //!
@@ -36,6 +38,9 @@
 //! for the duration.
 //!
 //! ```no_run
+//! # #[cfg(not(windows))]
+//! # fn main() {}
+//! # #[cfg(windows)]
 //! # fn main() -> winerror_rs::Result<()> {
 //! use std::fs::File;
 //! use std::path::Path;
@@ -64,10 +69,18 @@ mod id;
 #[cfg(windows)]
 mod import;
 pub mod linux;
+#[cfg(feature = "pull")]
+mod pull;
 #[cfg(windows)]
 mod store;
 #[cfg(windows)]
 mod writer;
+
+#[cfg(feature = "pull")]
+pub use self::pull::{pull_linux, pull_linux_with};
+/// The crate that the `pull` feature downloads images with.
+#[cfg(feature = "pull")]
+pub use dkreg;
 
 #[cfg(windows)]
 pub use self::{

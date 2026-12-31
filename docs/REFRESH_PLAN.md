@@ -23,6 +23,7 @@ Done so far:
 - The `guest` feature: the guest agent's protocol, without HCS in between.
 - Utility VMs can be paused, saved, restored and cloned (`utility_vm::saved`).
 - The `images` feature applies, captures and installs WIM images.
+- The `pull` feature pulls images with dkreg and unpacks them, tested on CI with images from MCR.
 - The schema covers 2.0 to 2.6. `tests/schema_reference.rs` compares every type, field and name with Microsoft's reference, and `tests/schema_live.rs` uses the types with the real HCS.
 
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.
