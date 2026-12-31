@@ -27,7 +27,10 @@
 //! changed, which is how a container becomes a new layer. A [`LayerStore`]
 //! keeps imported layers so that images share them.
 //!
-//! Importing and exporting need administrator rights: the backup, restore,
+//! Linux image layers are in [`linux`], which works on any OS. The rest of
+//! this module is for Windows only.
+//!
+//! Importing and exporting Windows layers need administrator rights: the backup, restore,
 //! security and symbolic link privileges are enabled on the calling thread
 //! for the duration.
 //!
@@ -45,6 +48,9 @@
 //! # }
 //! ```
 
+// Most of what the text above links to is only there on Windows.
+#![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
+
 #[cfg(windows)]
 mod export;
 mod format;
@@ -54,6 +60,7 @@ mod hash;
 mod id;
 #[cfg(windows)]
 mod import;
+pub mod linux;
 #[cfg(windows)]
 mod store;
 #[cfg(windows)]
