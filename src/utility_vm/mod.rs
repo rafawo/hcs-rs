@@ -48,6 +48,7 @@
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
 
+mod cpu_group;
 mod migration;
 mod resources;
 mod saved;
@@ -64,10 +65,12 @@ use crate::computecore::{ComputeSystem, block_on, block_on_until, grant_vm_acces
 use crate::container::{Command, limits, stopping};
 use crate::schema;
 use crate::schema::hvsocket::HvSocketSystemConfig;
+use crate::schema::processors::{self, ProcessorLimits};
 use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
 };
 use crate::schema::responses::system::{Statistics, SystemExitStatus};
+use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare,
@@ -77,6 +80,7 @@ use crate::schema::virtual_machines::resources::{
 };
 use crate::schema::virtual_machines::{Devices, GuestConnection};
 
+pub use cpu_group::CpuGroup;
 pub(crate) use resources::Resources;
 
 /// How long [`UtilityVm::close`] waits for the VM to stop.
@@ -126,6 +130,15 @@ impl UtilityVmBuilder {
     /// Default 2, or 1 if the host has one.
     pub fn processor_count(mut self, count: u32) -> Self {
         self.machine.compute_topology.processor.count = count;
+        self
+    }
+
+    /// Limits the VM to the processors of `group`. Needs Windows build 19043
+    /// or newer. **Not tested**, see [`CpuGroup`].
+    pub fn cpu_group(mut self, group: &CpuGroup) -> Self {
+        self.machine.compute_topology.processor.cpu_group = Some(processors::CpuGroup {
+            id: Some(group.id()),
+        });
         self
     }
 
@@ -470,6 +483,33 @@ impl UtilityVm {
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Memory/SizeInMB";
         block_on(limits::update(self.system(), path, &size))
+    }
+
+    /// Changes the processor limits of the running VM. Needs Windows build
+    /// 19042 or newer.
+    ///
+    /// **Not tested:** the hypervisor on the machines that run this crate's
+    /// tests refuses it. The request is the one that
+    /// [hcsshim](https://github.com/microsoft/hcsshim) makes.
+    pub fn set_processor_limits(&self, limits: &ProcessorLimits) -> Result<()> {
+        let path = "VirtualMachine/ComputeTopology/Processor/Limits";
+        block_on(limits::update(self.system(), path, limits))
+    }
+
+    /// Moves the running VM to the processors of `group`, or to no group.
+    ///
+    /// A VM leaves its group before it joins another one, so for a moment
+    /// nothing limits it. If joining fails, it is in no group.
+    /// **Not tested**, see [`CpuGroup`].
+    pub fn set_cpu_group(&self, group: Option<&CpuGroup>) -> Result<()> {
+        let path = "VirtualMachine/ComputeTopology/Processor/CpuGroup";
+        // The ID with only zeros is no group.
+        let ids = [Some(Guid::default()), group.map(CpuGroup::id)];
+        for id in ids.into_iter().flatten() {
+            let group = processors::CpuGroup { id: Some(id) };
+            block_on(limits::update(self.system(), path, &group))?;
+        }
+        Ok(())
     }
 
     /// Stops the VM at once, with everything in it.
