@@ -30,6 +30,7 @@ Done so far:
 - PCI devices in utility VMs, untested.
 - The `confidential` feature: confidential VMs, untested.
 - Block, merged and verified CimFS images, untested.
+- Linux layers can be attached as virtual persistent memory.
 - The schema covers 2.0 to 2.6. `tests/schema_reference.rs` compares every type, field and name with Microsoft's reference, and `tests/schema_live.rs` uses the types with the real HCS.
 
 Budget: about one week (5 focused days). Each day should end in a mergeable PR.

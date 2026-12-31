@@ -2,7 +2,7 @@
 # Builds the Linux guest that tests/virtual_machine.rs boots, in the folder
 # given as the only argument: `kernel`, `initrd.img`, and `alpine.tar.gz`, an
 # image layer to run containers with. Runs on Linux, and needs Docker, Go, a C
-# compiler, make, cpio and unzip.
+# compiler, make, cpio, unzip and debugfs.
 #
 # On Windows, set HCS_RS_LINUX_GUEST to the folder to run the Linux tests.
 set -euo pipefail
@@ -29,9 +29,22 @@ unzip -q kernel.zip -d package
 chmod -R u+rwX package
 cp "$(find package -type f -path '*x64*' -name kernel)" "$out/kernel"
 
-docker build -q -t hcs-rs-linux-guest - <<EOF
+# The driver that finds persistent memory. WSL's kernel has it as a module.
+mkdir image modules
+debugfs -R "rdump / modules" package/build/native/bin/x64/artifacts.vhd 2> debugfs.log
+nfit=$(find modules -name 'nfit.ko*')
+if [ -z "$nfit" ]; then
+    cat debugfs.log
+    find modules | grep -i 'nfit\|nvdimm\|pmem\|modules\.' || find modules | sed -n 1,50p
+    echo "the kernel package has no nfit.ko" >&2
+    exit 1
+fi
+cp "$nfit" image/nfit.ko
+
+docker build -q -t hcs-rs-linux-guest -f - image <<EOF
 FROM $alpine
 RUN apk add --no-cache runc e2fsprogs
+COPY nfit.ko /nfit.ko
 EOF
 container=$(docker create hcs-rs-linux-guest)
 docker export "$container" | gzip > base.tar.gz
@@ -52,7 +65,8 @@ kernel: Microsoft.WSL.Kernel $kernel (GPL-2.0). Its source and configuration
   (Microsoft/config-wsl) are the tag linux-msft-wsl-${kernel%-*} of
   https://github.com/microsoft/WSL2-Linux-Kernel
 initrd.img: $alpine with runc and e2fsprogs
-  (https://gitlab.alpinelinux.org/alpine/aports), and the guest agent from
+  (https://gitlab.alpinelinux.org/alpine/aports), nfit.ko from the kernel's
+  package (GPL-2.0), and the guest agent from
   https://github.com/microsoft/hcsshim at $hcsshim (MIT)
 EOF
 ls -l "$out"
