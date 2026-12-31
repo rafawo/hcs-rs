@@ -25,6 +25,8 @@ pub enum ModifyResourceType {
     SCSIDevice,
     /// Only for Linux guests. Not in Microsoft's reference.
     VPCIDevice,
+    /// Only for Linux guests. Not in Microsoft's reference.
+    VPMemDevice,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

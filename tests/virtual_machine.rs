@@ -413,6 +413,56 @@ fn runs_linux_containers() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Layers as persistent memory, and as a disk once there is no room.
+#[test]
+fn attaches_linux_layers_as_memory() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-pmem");
+    let id = format!("hcs-rs-test-pmem-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"))
+        .virtual_pmem(1, 1 << 30)
+        .create()
+        .unwrap();
+    vm.start().unwrap();
+    // Built into other kernels, but a module of this one.
+    let driver = vm.command("insmod").arg("/nfit.ko").output().unwrap();
+    assert!(driver.status.success(), "{driver:?}");
+    let mounts = || {
+        let output = vm.command("cat").arg("/proc/mounts").output().unwrap();
+        let mounts = text(&output.stdout);
+        println!("{mounts}");
+        mounts
+    };
+    let start = |name: &str| {
+        let base = dir.join(format!("{name}.vhd"));
+        linux::import_layer(&base, linux_layer(&guest).as_slice()).unwrap();
+        let scratch = dir.join(format!("{name}.vhdx"));
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let container = LinuxContainer::builder(&format!("{id}-{name}"))
+            .command(["sleep", "600"])
+            .create_in(&vm, &scratch, &[&base])
+            .unwrap();
+        container.start().unwrap();
+        let output = container.command("ls").arg("/etc/alpine-release");
+        let output = output.output().unwrap();
+        assert_eq!(text(&output.stdout), "/etc/alpine-release");
+        container
+    };
+    let one = start("one");
+    assert!(mounts().contains("/dev/pmem0 "));
+    let two = start("two");
+    assert_eq!(mounts().matches("/dev/pmem").count(), 1);
+    one.close().unwrap();
+    assert!(!mounts().contains("/dev/pmem"));
+    // The device is free again.
+    let three = start("three");
+    assert!(mounts().contains("/dev/pmem0 "));
+    three.close().unwrap();
+    two.close().unwrap();
+    vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Commands and a container through the agent's own protocol.
 #[cfg(feature = "guest")]
 #[test]

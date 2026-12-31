@@ -32,7 +32,8 @@ use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceTy
 use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
-    Attachment, Plan9Share, VirtualSmbShare, VirtualSmbShareOptions,
+    Attachment, Plan9Share, VirtualPMemController, VirtualPMemDevice, VirtualPMemImageFormat,
+    VirtualSmbShare, VirtualSmbShareOptions,
 };
 use crate::schema::virtual_machines::resources::vpci::VirtualPciDevice;
 use crate::storage::Sandbox;
@@ -47,11 +48,31 @@ const PLAN9_PORT: u32 = 564;
 /// Where a Linux guest mounts layers, containers' disks and shares. A number
 /// follows.
 const LINUX_LAYERS: &str = "/run/hcs-rs/layer";
+const LINUX_PMEM_LAYERS: &str = "/run/hcs-rs/pmem";
 const LINUX_SCRATCH: &str = "/run/hcs-rs/scratch";
 const LINUX_DRIVERS: &str = "/run/hcs-rs/drivers";
 const LINUX_SHARES: &str = "/run/hcs-rs/share";
 /// How many disks a SCSI controller takes.
 const DISKS: u32 = 64;
+
+/// The VM's devices of virtual persistent memory.
+#[derive(Debug, Default)]
+pub(super) struct Pmem {
+    free: BTreeSet<u8>,
+    max_bytes: u64,
+}
+
+impl Pmem {
+    pub(super) fn new(controller: &VirtualPMemController) -> Self {
+        let all = 0..controller.maximum_count;
+        Self {
+            free: all
+                .filter(|device| !controller.devices.contains_key(device))
+                .collect(),
+            max_bytes: controller.maximum_size_bytes,
+        }
+    }
+}
 
 /// Read-only access to an image's files, whatever their own access lists
 /// say.
@@ -112,6 +133,8 @@ enum Undo {
     Shared(Key),
     /// Frees the number on the SCSI controller.
     Disk(u32),
+    /// Frees the device of persistent memory.
+    Pmem(u8),
     Access(PathBuf),
 }
 
@@ -449,6 +472,59 @@ impl Resources {
         Ok(mount)
     }
 
+    /// Mounts a layer in a Linux guest, from persistent memory if there is
+    /// room.
+    async fn mount_layer(&mut self, path: &Path) -> Result<String> {
+        let size = std::fs::metadata(path)
+            .map_err(|error| {
+                Error::from(error).set_detail(format!("could not open {}", path.display()))
+            })?
+            .len();
+        let device = {
+            let mut pmem = self.machine.pmem();
+            if size > pmem.max_bytes {
+                None
+            } else {
+                pmem.free.pop_first()
+            }
+        };
+        let Some(device) = device else {
+            return self.mount_disk(path, true, LINUX_LAYERS).await;
+        };
+        self.undo.push(Undo::Pmem(device));
+        grant_vm_access(&self.machine.id, path)?;
+        self.undo.push(Undo::Access(path.to_owned()));
+        let vhdx = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"));
+        let mount = format!("{LINUX_PMEM_LAYERS}{device}");
+        let in_guest = |request_type| {
+            let settings = json!({ "DeviceNumber": device, "MountPath": mount });
+            guest_request(request_type, ModifyResourceType::VPMemDevice, settings)
+        };
+        let mut request = ModifySettingRequest {
+            resource_path: format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}"),
+            settings: value(&VirtualPMemDevice {
+                host_path: path.display().to_string(),
+                read_only: true,
+                image_format: if vhdx {
+                    VirtualPMemImageFormat::Vhdx
+                } else {
+                    VirtualPMemImageFormat::Vhd1
+                },
+                ..VirtualPMemDevice::default()
+            }),
+            guest_request: in_guest(ModifyRequestType::Add),
+            ..ModifySettingRequest::default()
+        };
+        self.modify(&request).await?;
+        request.request_type = ModifyRequestType::Remove;
+        request.settings = Value::Null;
+        request.guest_request = in_guest(ModifyRequestType::Remove);
+        self.undo.push(Undo::Request(request));
+        Ok(mount)
+    }
+
     /// Makes `layers`, base first, and the disk `scratch` the file system of
     /// a container in a Linux guest. Returns its path there.
     pub(crate) async fn linux_storage(
@@ -463,7 +539,7 @@ impl Resources {
             let key = Key::Layer(layer.clone());
             if self.start_sharing(&key) {
                 let first = self.undo.len();
-                let path = self.mount_disk(layer, true, LINUX_LAYERS).await?;
+                let path = self.mount_layer(layer).await?;
                 self.finish_sharing(&key, first, path);
             }
             let shared = self.machine.shared();
@@ -581,6 +657,10 @@ impl Resources {
                     self.machine.disks().remove(&disk);
                     Ok(())
                 }
+                Undo::Pmem(device) => {
+                    self.machine.pmem().free.insert(device);
+                    Ok(())
+                }
                 Undo::Access(path) => revoke_vm_access(&self.machine.id, &path),
             };
             match undone {
@@ -601,6 +681,10 @@ impl Drop for Resources {
 impl Machine {
     fn disks(&self) -> MutexGuard<'_, BTreeSet<u32>> {
         self.disks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn pmem(&self) -> MutexGuard<'_, Pmem> {
+        self.pmem.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn shared(&self) -> MutexGuard<'_, HashMap<Key, Shared>> {

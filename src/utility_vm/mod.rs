@@ -76,7 +76,7 @@ use crate::schema::responses::system::{Statistics, SystemExitStatus};
 use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
-    Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare,
+    Attachment, Plan9, Scsi, VirtualPMemController, VirtualSmb, VirtualSmbShare,
 };
 use crate::schema::virtual_machines::resources::{
     Chipset, ComPort, HvSocket, LinuxKernelDirect, Uefi, UefiBootDevice, UefiBootEntry,
@@ -179,6 +179,25 @@ impl UtilityVmBuilder {
         self
     }
 
+    /// Gives a Linux VM up to `count` devices of virtual persistent memory
+    /// (128 at most), and attaches the layers of Linux containers to them
+    /// instead of to the SCSI controller, which has room for 64 disks. The
+    /// guest reads a layer from the host's memory then, and keeps no copy in
+    /// its own.
+    ///
+    /// A layer that is larger than `max_bytes`, or that finds no free device,
+    /// is a SCSI disk as before. hcsshim uses 64 devices of 4 GiB. The kernel
+    /// needs the drivers for them (`CONFIG_ACPI_NFIT` and
+    /// `CONFIG_BLK_DEV_PMEM`).
+    pub fn virtual_pmem(mut self, count: u8, max_bytes: u64) -> Self {
+        self.machine.devices.virtual_pmem = Some(VirtualPMemController {
+            maximum_count: count,
+            maximum_size_bytes: max_bytes,
+            ..VirtualPMemController::default()
+        });
+        self
+    }
+
     /// Leaves the connection to the VM's agent to this program, which must
     /// make it with a [`GuestListener`](crate::guest::GuestListener). HCS
     /// then can't run commands or containers in the VM.
@@ -210,6 +229,8 @@ impl UtilityVmBuilder {
         let disks = controller
             .map(|controller| controller.attachments.keys().copied().collect())
             .unwrap_or_default();
+        let pmem = self.machine.devices.virtual_pmem.as_ref();
+        let pmem = pmem.map_or_else(resources::Pmem::default, resources::Pmem::new);
         let destination = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
             owner: self.owner,
@@ -230,6 +251,7 @@ impl UtilityVmBuilder {
                 shares: AtomicU32::new(0),
                 guest: self.guest,
                 disks: Mutex::new(disks),
+                pmem: Mutex::new(pmem),
                 shared: Mutex::default(),
             }),
         })
@@ -260,6 +282,7 @@ pub(crate) struct Machine {
     shares: AtomicU32,
     /// The numbers (LUNs) in use on the SCSI controller.
     disks: Mutex<BTreeSet<u32>>,
+    pmem: Mutex<resources::Pmem>,
     /// What several containers use.
     shared: Mutex<HashMap<resources::Key, resources::Shared>>,
 }

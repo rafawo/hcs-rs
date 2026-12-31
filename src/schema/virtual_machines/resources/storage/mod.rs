@@ -356,7 +356,7 @@ pub struct VirtualPMemDevice {
     pub host_path: String,
 
     #[serde(default, rename = "ReadOnly", skip_serializing_if = "is_default")]
-    pub rean_only: bool,
+    pub read_only: bool,
 
     #[serde(default, rename = "ImageFormat", skip_serializing_if = "is_default")]
     pub image_format: VirtualPMemImageFormat,
