@@ -239,6 +239,15 @@ impl Resources {
         };
         self.add(disk_path(disk), value(&attachment), Value::Null)
             .await?;
+        if self.machine.guest == Guest::Linux {
+            // Linux doesn't always notice that a disk is gone, and would use
+            // the old one when another disk gets its number.
+            self.undo.push(Undo::Request(in_guest(
+                ModifyRequestType::Remove,
+                ModifyResourceType::SCSIDevice,
+                json!({ "Lun": disk }),
+            )));
+        }
         Ok(disk)
     }
 

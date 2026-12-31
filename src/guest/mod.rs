@@ -394,6 +394,10 @@ impl GuestContainer {
 
     /// Waits until the container exits, or the connection closes. It fails
     /// with `HCS_E_OPERATION_TIMEOUT` if the timeout passes first.
+    ///
+    /// Linux's agent reports the exit only once the output of the
+    /// [`init`](Self::init) process was read to its end or its pipes were
+    /// dropped.
     pub fn wait(&self, timeout: Duration) -> Result<()> {
         let deadline = Instant::now().checked_add(timeout);
         block_on_until(self.wait_async(), deadline)

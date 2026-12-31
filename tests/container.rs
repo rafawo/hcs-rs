@@ -382,6 +382,7 @@ fn networks_with_the_host() {
         builder.network_namespace(nat.namespace)
     });
     nat.check(&running.container);
+    nat.check_rules(&running.container);
     running.container.close().unwrap();
     nat.delete();
     std::fs::remove_dir_all(&running.dir).unwrap();

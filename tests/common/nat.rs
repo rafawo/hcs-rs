@@ -15,7 +15,8 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use hcs_rs::computenetwork::{Endpoint, Namespace, Network};
 use hcs_rs::container::Container;
 use hcs_rs::netschema::{
-    HostComputeEndpoint, HostComputeNamespace, HostComputeNetwork, HostComputeQuery,
+    AclPolicy, Action, Direction, EndpointPolicy, HostComputeEndpoint, HostComputeNamespace,
+    HostComputeNetwork, HostComputeQuery, RequestType,
 };
 use winutils_rs::guid::Guid;
 
@@ -103,11 +104,88 @@ impl Nat {
         server.join().unwrap();
     }
 
+    /// Blocks one port of the host with a rule for the endpoint. The
+    /// container still reaches another port, and both once the rule is gone.
+    #[allow(
+        dead_code,
+        reason = "Windows has no such rules for VMs on NAT networks"
+    )]
+    pub fn check_rules(&self, container: &Container) {
+        let [open, blocked] = [(); 2].map(|()| serve());
+        assert!(fetches(container, open) && fetches(container, blocked));
+        let endpoint = Endpoint::open(&self.endpoint).unwrap();
+        let rule = EndpointPolicy::Acl(AclPolicy {
+            protocols: "6".to_owned(),
+            action: Action::Block,
+            direction: Direction::Out,
+            remote_addresses: HOST.to_owned(),
+            remote_ports: blocked.to_string(),
+            priority: 200,
+            ..AclPolicy::default()
+        });
+        // With any rule, what no rule allows is blocked.
+        let allow = |direction| {
+            EndpointPolicy::Acl(AclPolicy {
+                direction,
+                priority: 1000,
+                ..AclPolicy::default()
+            })
+        };
+        let rules = [rule, allow(Direction::Out), allow(Direction::In)];
+        endpoint.change_policies(RequestType::Add, &rules).unwrap();
+        println!("{:#?}", endpoint.document().unwrap().policies);
+        let reached = [open, blocked].map(|port| fetches(container, port));
+        assert_eq!(reached, [true, false]);
+        endpoint
+            .change_policies(RequestType::Remove, &rules)
+            .unwrap();
+        assert!(fetches(container, blocked));
+    }
+
+    /// The container, which has no network, doesn't reach the host.
+    #[allow(dead_code, reason = "not every test has such a container")]
+    pub fn check_unreachable(&self, container: &Container) {
+        assert!(!fetches(container, serve()));
+    }
+
     pub fn delete(self) {
         Namespace::delete(&self.namespace).unwrap();
         Endpoint::delete(&self.endpoint).unwrap();
         Network::delete(&self.network).unwrap();
     }
+}
+
+impl Drop for Nat {
+    /// After a failure, so that the next test can use the subnet.
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let _ = Namespace::delete(&self.namespace);
+            let _ = Endpoint::delete(&self.endpoint);
+            let _ = Network::delete(&self.network);
+        }
+    }
+}
+
+/// Answers on a port of the host until the tests end.
+fn serve() -> u16 {
+    let listener = TcpListener::bind((HOST, 0)).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            // A client that is gone doesn't matter.
+            let _ = stream.read(&mut [0; 1024]);
+            let _ = stream.write_all(b"HTTP/1.0 200 OK\r\nContent-Length: 5\r\n\r\nhello");
+        }
+    });
+    port
+}
+
+fn fetches(container: &Container, port: u16) -> bool {
+    let url = format!("http://{HOST}:{port}/");
+    let options = ["--silent", "--show-error", "--max-time", "10", &url];
+    let output = container.command("curl").args(options).output().unwrap();
+    println!("{url}: {output:?}");
+    text(&output.stdout) == "hello"
 }
 
 /// Lets the containers in a subnet connect to this computer, whose firewall

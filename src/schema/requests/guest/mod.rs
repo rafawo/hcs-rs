@@ -21,6 +21,8 @@ pub enum ModifyResourceType {
     /// Added in schema 2.3.
     CimMount,
     Network,
+    /// Only for Linux guests. Not in Microsoft's reference.
+    SCSIDevice,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

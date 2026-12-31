@@ -181,6 +181,8 @@ fn runs_a_hyper_v_isolated_container() {
     let output = text(&output.stdout);
     assert!(output.starts_with("made in a VM"), "{output}");
     assert!(output.ends_with("base"), "{output}");
+    // It isn't in the network namespace of the others.
+    nat.check_unreachable(&third);
     third.close().unwrap();
 
     // It keeps the VM running.
@@ -259,6 +261,13 @@ fn runs_commands_in_a_linux_vm() {
     stdin.write_all(b"two\none\n").unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(text(&output.stdout), "one\ntwo");
+
+    // Without a network adapter it reaches nothing, but still answers.
+    let script = "ls -d /sys/class/net/*/device; ip route; wget -T 5 -O - http://1.1.1.1";
+    let output = vm.command("sh").args(["-c", script]).output().unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert!(text(&output.stderr).contains("unreachable"));
 
     vm.close().unwrap();
 }
@@ -438,6 +447,70 @@ fn talks_to_the_agent_without_hcs() {
     assert!(killed.success());
     assert!(!again.wait_timeout(TIMEOUT).unwrap().unwrap().success());
 
+    // A container whose files are a copy of the VM's programs. Programs and
+    // devices don't work on /run itself.
+    let copy = "mkdir /run/root && mount -t tmpfs tmpfs /run/root \
+                && mkdir /run/root/proc && cp -a /bin /lib /usr /etc /run/root";
+    let copied = guest.command("sh").args(["-c", copy]).output().unwrap();
+    assert!(copied.status.success(), "{copied:?}");
+    let name = format!("{id}-container");
+    let script = "read line; echo \"init got $line\"; exec sleep 600";
+    let namespaces = ["pid", "ipc", "uts", "mount", "network"];
+    let container = guest
+        .create_container(
+            &name,
+            &serde_json::json!({
+                "SchemaVersion": { "Major": 2, "Minor": 1 },
+                "OciBundlePath": format!("/run/gcs/c/{name}"),
+                "OciSpecification": {
+                    "ociVersion": "1.0.2",
+                    "hostname": "inside",
+                    "process": {
+                        "args": ["sh", "-c", script],
+                        "cwd": "/",
+                        "env": ["PATH=/bin:/usr/bin"],
+                        "user": { "uid": 0, "gid": 0 },
+                    },
+                    "root": { "path": "/run/root" },
+                    "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc" }],
+                    "linux": {
+                        "resources": {},
+                        "namespaces": namespaces.map(|kind| serde_json::json!({ "type": kind })),
+                    },
+                    "windows": {
+                        "network": { "networkNamespace": "5c3e1f0a-7d2b-4b8e-9a61-0f4d2c7b8e35" },
+                    },
+                },
+            }),
+        )
+        .unwrap();
+    container.start().unwrap();
+    let mut init = container
+        .init()
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    let mut line = [0; 14];
+    init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"init got this\n");
+    let hostname = container.command("/bin/hostname").output().unwrap();
+    assert_eq!(text(&hostname.stdout), "inside");
+    println!("{}", container.properties(&["Statistics"]).unwrap());
+    container.terminate().unwrap();
+    // The agent waits until this is read to the end.
+    let mut rest = Vec::new();
+    init.stdout
+        .as_mut()
+        .unwrap()
+        .read_to_end(&mut rest)
+        .unwrap();
+    assert!(rest.is_empty());
+    container.wait(TIMEOUT).unwrap();
+    assert!(!init.wait_timeout(TIMEOUT).unwrap().unwrap().success());
+    guest.delete_container_state(&name).unwrap();
+
     let error = guest.command("no-such-program").spawn().unwrap_err();
     println!("{error:?}");
     let missing = guest.open_container("missing").unwrap();
@@ -490,6 +563,214 @@ fn talks_to_a_windows_agent_without_hcs() {
     assert_eq!(text(&output.stdout), "hello");
     assert_eq!(text(&output.stderr), "oops");
     vm.close().unwrap();
+    store.remove(&top).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A program that counts in the VM, to see whether it kept running.
+#[cfg(feature = "guest")]
+const COUNTER: &str =
+    "echo was here > /marker; i=0; while true; do i=$((i+1)); echo $i > /count; sleep 0.1; done";
+
+#[cfg(feature = "guest")]
+fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
+    // The file is empty for a moment.
+    let script = "while ! grep . /count; do :; done";
+    let output = guest.command("sh").args(["-c", script]).output().unwrap();
+    text(&output.stdout).parse().unwrap()
+}
+
+/// Pauses a Linux VM, saves it to a file, and starts it again from there.
+#[cfg(feature = "guest")]
+#[test]
+fn saves_and_restores_a_linux_vm() {
+    use hcs_rs::guest::GuestListener;
+
+    let Some(folder) = linux_guest() else { return };
+    let dir = temp_dir("saved-vm");
+    let state = dir.join("state.vmrs");
+    let describe = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+            .memory_mb(512)
+            .external_guest_connection()
+            .savable()
+    };
+    let booting = std::time::Instant::now();
+    let vm = describe("saved").create().unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    println!("booted in {:?}", booting.elapsed());
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    let before = count(&guest);
+    vm.pause().unwrap();
+    std::thread::sleep(Duration::from_secs(3));
+    vm.resume().unwrap();
+    // The connection doesn't outlast the pause.
+    drop((counter, guest));
+    let guest = listener.accept_again(TIMEOUT).unwrap();
+    let after = count(&guest);
+    println!("paused: {before} to {after}");
+    // It would have counted to 30 more.
+    assert!((before..before + 20).contains(&after));
+
+    let before = count(&guest);
+    let saving = std::time::Instant::now();
+    vm.save(&state).unwrap();
+    println!(
+        "saved {} bytes in {:?}",
+        std::fs::metadata(&state).unwrap().len(),
+        saving.elapsed()
+    );
+    drop(guest);
+    vm.close().unwrap();
+
+    // Twice from the same file.
+    for name in ["restored-1", "restored-2"] {
+        let restoring = std::time::Instant::now();
+        let vm = describe(name).restored_from(&state).create().unwrap();
+        let mut listener = GuestListener::bind(&vm).unwrap();
+        vm.start().unwrap();
+        println!("{name} runs after {:?}", restoring.elapsed());
+        let guest = listener.accept_again(TIMEOUT).unwrap();
+        println!("{name} answers after {:?}", restoring.elapsed());
+        let marker = guest.command("cat").arg("/marker").output().unwrap();
+        assert_eq!(text(&marker.stdout), "was here");
+        let now = count(&guest);
+        println!("{name}: {before} to {now}");
+        assert!((before..before + 200).contains(&now));
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(count(&guest) > now);
+        vm.close().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Clones of one Linux VM, which run at the same time.
+#[cfg(feature = "guest")]
+#[test]
+fn clones_a_linux_vm() {
+    use hcs_rs::guest::GuestListener;
+
+    let Some(folder) = linux_guest() else { return };
+    let describe = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+            .memory_mb(512)
+            .external_guest_connection()
+            .savable()
+    };
+    let template = describe("template").create().unwrap();
+    let mut listener = GuestListener::bind(&template).unwrap();
+    template.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let before = count(&guest);
+    let saving = std::time::Instant::now();
+    template.save_as_template().unwrap();
+    println!("a template after {:?}", saving.elapsed());
+    drop((counter, guest));
+
+    let clones: Vec<_> = ["clone-1", "clone-2", "clone-3"]
+        .into_iter()
+        .map(|name| {
+            let cloning = std::time::Instant::now();
+            let vm = describe(name).cloned_from(&template).create().unwrap();
+            let mut listener = GuestListener::bind(&vm).unwrap();
+            vm.start().unwrap();
+            println!("{name} runs after {:?}", cloning.elapsed());
+            let guest = listener.accept_again(TIMEOUT).unwrap();
+            println!("{name} answers after {:?}", cloning.elapsed());
+            (name, vm, guest)
+        })
+        .collect();
+    // The clones keep it.
+    drop(template);
+    let run = |guest: &hcs_rs::guest::GuestConnection, script: &str| {
+        let output = guest.command("sh").args(["-c", script]).output().unwrap();
+        text(&output.stdout)
+    };
+    for (name, _, guest) in &clones {
+        assert!(count(guest) >= before);
+        assert_eq!(run(guest, "cat /marker"), "was here");
+        run(guest, &format!("echo {name} > /marker"));
+    }
+    // What one changes, the others don't see.
+    for (name, vm, guest) in clones {
+        assert_eq!(run(&guest, "cat /marker"), name);
+        println!("{name}: {:?}", vm.statistics().unwrap().memory);
+        vm.close().unwrap();
+    }
+}
+
+/// The same with a Windows VM, whose agent HCS talks to.
+#[test]
+fn saves_and_restores_a_windows_vm() {
+    let dir = temp_dir("saved-windows-vm");
+    let store = LayerStore::open(&dir.join("layers")).unwrap();
+    let mut top = None;
+    for layer in nanoserver().layers() {
+        let diff_id = layer.diff_id().to_string();
+        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
+        top = Some(imported.unwrap());
+    }
+    let top = top.unwrap();
+    let files = top.utility_vm().unwrap();
+    let scratch = dir.join("vm.vhdx");
+    storage::create_utility_vm_scratch(&scratch, &files).unwrap();
+    let describe = |name: &str, scratch: &Path| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::windows(&id, &files, scratch).savable()
+    };
+    let booting = std::time::Instant::now();
+    let vm = describe("wsaved", &scratch).create().unwrap();
+    vm.start().unwrap();
+    println!("booted in {:?}", booting.elapsed());
+    let run = |vm: &UtilityVm, script: &str| {
+        let output = vm.command("cmd").args(["/c", script]).output().unwrap();
+        text(&output.stdout)
+    };
+    run(&vm, r"echo was here> C:\marker.txt");
+    vm.pause().unwrap();
+    vm.resume().unwrap();
+    assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
+
+    let state = dir.join("state.vmrs");
+    vm.save(&state).unwrap();
+    println!("saved {} bytes", std::fs::metadata(&state).unwrap().len());
+    vm.close().unwrap();
+    let copy = dir.join("copy.vhdx");
+    std::fs::copy(&scratch, &copy).unwrap();
+    let restoring = std::time::Instant::now();
+    let vm = describe("wrestored", &copy)
+        .restored_from(&state)
+        .create()
+        .unwrap();
+    vm.start().unwrap();
+    println!("runs after {:?}", restoring.elapsed());
+    assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
+    println!("answered after {:?}", restoring.elapsed());
+
+    // And as a template.
+    vm.save_as_template().unwrap();
+    let second = dir.join("clone.vhdx");
+    std::fs::copy(&copy, &second).unwrap();
+    let cloning = std::time::Instant::now();
+    let clone = describe("wclone", &second)
+        .cloned_from(&vm)
+        .create()
+        .unwrap();
+    clone.start().unwrap();
+    println!("a clone runs after {:?}", cloning.elapsed());
+    assert_eq!(run(&clone, r"type C:\marker.txt"), "was here");
+    println!("a clone answered after {:?}", cloning.elapsed());
+    clone.close().unwrap();
+    drop(vm);
+
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
