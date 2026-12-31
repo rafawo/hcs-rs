@@ -112,7 +112,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
     };
-    result.map_err(|error| io_error(&error, format!("could not remove {}", path.display())))
+    result.map_err(|error| io_error(error, format!("could not remove {}", path.display())))
 }
 
 fn os_layer_options(layer_type: OsLayerType) -> String {

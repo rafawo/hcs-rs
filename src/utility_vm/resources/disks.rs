@@ -17,7 +17,7 @@ use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use winerror_rs::{Error, Result};
 
 use super::{Key, Resources, Undo, guest_request, image_share, in_guest};
-use crate::error::invalid;
+use crate::error::{invalid, io_error};
 use crate::json::to_value;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::containers::resources::Storage;
@@ -303,9 +303,7 @@ impl Resources {
         options: &PmemOptions,
     ) -> Result<Option<(u8, String)>> {
         let size = std::fs::metadata(path)
-            .map_err(|error| {
-                Error::from(error).set_detail(format!("could not open {}", path.display()))
-            })?
+            .map_err(|error| io_error(error, format!("could not open {}", path.display())))?
             .len();
         let device = self.machine.devices().pmem.take(options.device, size);
         let Some(device) = device else {

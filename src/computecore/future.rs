@@ -20,15 +20,14 @@ use std::time::Instant;
 use winerror_rs::Result;
 
 use super::operation::{Operation, ProcessInfo};
-use crate::sync::Promise;
+use crate::sync::{Promise, Wait};
 
 /// An HCS call in progress, to await. It resolves to the call's result
 /// document, or to its error, as [`Operation::result`] returns them.
 ///
 /// HCS wakes the task from one of its own threads, so this works with any
 /// async runtime, and needs none in particular. The `*_async` methods cover
-/// the common calls; use this for any other call that takes an operation,
-/// or to cancel one:
+/// the common calls; use this for any other call that takes an operation:
 ///
 /// ```no_run
 /// # async fn example() -> winerror_rs::Result<()> {
@@ -36,7 +35,6 @@ use crate::sync::Promise;
 ///
 /// let system = ComputeSystem::open("my-vm")?;
 /// let save = OperationFuture::start(|operation| system.save_with(operation, None))?;
-/// // `save.operation().cancel()` would ask HCS to cancel it.
 /// save.await?;
 /// # Ok(())
 /// # }
@@ -46,7 +44,7 @@ use crate::sync::Promise;
 #[must_use = "the result is only known once the future is awaited"]
 pub struct OperationFuture {
     operation: Operation,
-    completed: Promise<()>,
+    completed: Wait<()>,
 }
 
 impl OperationFuture {
@@ -59,7 +57,7 @@ impl OperationFuture {
         call(&operation)?;
         Ok(Self {
             operation,
-            completed,
+            completed: completed.wait(),
         })
     }
 
@@ -71,7 +69,7 @@ impl OperationFuture {
     /// Waits as the future does, and also returns the process the call
     /// started or described.
     pub async fn with_process_info(self) -> Result<(ProcessInfo, String)> {
-        self.completed.wait().await;
+        self.completed.await;
         self.operation.result_with_process_info()
     }
 }
@@ -79,8 +77,8 @@ impl OperationFuture {
 impl Future for OperationFuture {
     type Output = Result<String>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        self.completed
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        Pin::new(&mut self.completed)
             .poll(context)
             .map(|()| self.operation.result())
     }
@@ -90,7 +88,7 @@ impl fmt::Debug for OperationFuture {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("OperationFuture")
             .field("operation", &self.operation)
-            .field("done", &self.completed.is_set())
+            .field("done", &self.completed.is_ready())
             .finish()
     }
 }

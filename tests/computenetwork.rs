@@ -66,6 +66,16 @@ fn private_network_with_an_endpoint() {
         "{properties}"
     );
 
+    {
+        // SAFETY: `network` keeps the handle open for the view's life.
+        let view = unsafe { Network::borrow_raw(network.as_raw()) };
+        assert_eq!(view.id().unwrap(), network_id);
+    }
+    // Neither the view nor giving up the handle closed it.
+    // SAFETY: nothing else owns the handle.
+    let network = unsafe { Network::from_raw(network.into_raw()) };
+    assert_eq!(network.id().unwrap(), network_id);
+
     let endpoint_id = Guid::new().unwrap();
     let endpoint = network
         .create_endpoint(

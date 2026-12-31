@@ -14,11 +14,10 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::sync::Arc;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::Threading::*;
@@ -32,7 +31,7 @@ use super::streams::{PseudoConsole, Streams};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
 use crate::error::{invalid, unexpected};
 use crate::ffi::check_bool;
-use crate::sync::Promise;
+use crate::sync::{Promise, Registration, Registry};
 
 /// The variable that holds the image's folder, as Kubernetes names it.
 const ROOT_VARIABLE: &str = "CONTAINER_SANDBOX_MOUNT_POINT";
@@ -534,48 +533,58 @@ impl HostChild {
     }
 }
 
+/// The processes whose exit is waited for.
+static EXITS: Registry<Promise<()>> = Registry::new();
+
 /// Is ready once a process has exited.
 struct Exit {
-    /// The callback uses it until the wait is unregistered.
-    exited: Arc<Promise<()>>,
+    exited: Promise<()>,
     wait: HANDLE,
+    _callback: Registration<Promise<()>>,
 }
 
-// SAFETY: the wait handle can be unregistered from any thread, and the
-// promise is thread-safe.
+// SAFETY: the wait handle can be unregistered from any thread, and the rest
+// is thread-safe.
 unsafe impl Send for Exit {}
 
 unsafe extern "system" fn on_exit(context: *mut c_void, _timed_out: u8) {
-    // SAFETY: the context is the promise of an `Exit`, which waits for this
-    // callback before it drops the promise.
-    unsafe { &*context.cast::<Promise<()>>() }.set(());
+    if let Some(exited) = EXITS.get(context) {
+        exited.set(());
+    }
 }
 
 impl Exit {
     fn new(process: &OwnedHandle) -> Result<Self> {
-        let exited = Arc::new(Promise::new());
+        let exited = Promise::new();
+        let callback = EXITS.register(exited.clone());
         let mut wait = ptr::null_mut();
-        // SAFETY: the process handle is open, and the promise lives until the
-        // wait is unregistered.
+        // SAFETY: the process handle is open until after the wait is
+        // unregistered. The context is a registry key, and a late call with
+        // it is ignored.
         check_bool(unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
                 process.as_raw_handle(),
                 Some(on_exit),
-                Arc::as_ptr(&exited).cast(),
+                callback.context(),
                 INFINITE,
                 WT_EXECUTEONLYONCE,
             )
         })?;
-        Ok(Self { exited, wait })
+        Ok(Self {
+            exited,
+            wait,
+            _callback: callback,
+        })
     }
 }
 
 impl Drop for Exit {
     fn drop(&mut self) {
-        // SAFETY: the wait is registered, and this waits until its callback
-        // is done, so the promise can go.
-        unsafe { UnregisterWaitEx(self.wait, INVALID_HANDLE_VALUE) };
+        // This doesn't wait for a callback that is running: waking a task may
+        // be what drops this, on the callback's own thread.
+        // SAFETY: the wait is registered, and isn't used after this.
+        unsafe { UnregisterWaitEx(self.wait, ptr::null_mut()) };
     }
 }
 

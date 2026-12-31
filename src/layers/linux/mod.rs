@@ -45,10 +45,11 @@ use std::io::{self, BufWriter, Read, Seek, Write};
 use std::path::Path;
 
 use tar::EntryType;
-use winerror_rs::{Error, Result};
+use winerror_rs::Result;
 
 use self::ext4::{Inode, Kind, Metadata, Reader, WHITEOUT, Writer};
 use super::format::{UnixTime, parse_pax_time};
+use crate::error::io_error;
 
 const WHITEOUT_PREFIX: &[u8] = b".wh.";
 /// Hides everything that the layers below have in its directory.
@@ -103,7 +104,7 @@ pub fn import_layer(disk: &Path, archive: impl Read) -> Result<ImportedLinuxLaye
         .write(true)
         .create_new(true)
         .open(disk)
-        .map_err(|error| Error::from(error).set_detail(disk.display().to_string()))?;
+        .map_err(|error| io_error(error, disk.display()))?;
     let imported = write_disk(file, archive);
     if imported.is_err() {
         let _ = std::fs::remove_file(disk);

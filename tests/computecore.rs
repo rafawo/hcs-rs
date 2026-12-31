@@ -81,6 +81,19 @@ fn completion_callback_gets_result() {
 }
 
 #[test]
+fn dropping_a_running_operation_frees_its_callback() {
+    let (sender, receiver) = mpsc::channel::<()>();
+    let operation = Operation::with_completion(move |_| drop(sender)).unwrap();
+    ComputeSystem::enumerate_with(&operation, None).unwrap();
+    drop(operation);
+    // HCS doesn't call it any more, unless it just did.
+    assert_eq!(
+        receiver.recv_timeout(CALLBACK_TIMEOUT),
+        Err(mpsc::RecvTimeoutError::Disconnected)
+    );
+}
+
+#[test]
 fn operation_with_callback_starts_once() {
     let operation = Operation::with_completion(|_| {}).unwrap();
     ComputeSystem::enumerate_with(&operation, None).unwrap();

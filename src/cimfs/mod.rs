@@ -51,12 +51,12 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
 };
-use winerror_rs::{Error, Result};
+use winerror_rs::Result;
 use winutils_rs::guid::Guid;
 
 pub use self::block::{BlockImage, MountOptions, RootHash};
 use self::ffi::*;
-use crate::error::{invalid, unexpected};
+use crate::error::{invalid, io_error, unexpected};
 use crate::ffi::{WideArg, check, raw_guid};
 
 /// Seconds from 1601, when a `FILETIME` starts, to 1970.
@@ -462,9 +462,7 @@ fn content_files(header: &[u8]) -> Option<Vec<String>> {
 /// Deletes the image `name` in `folder`. Images forked from it stop working.
 pub fn remove_image(folder: &Path, name: &str) -> Result<()> {
     let path = folder.join(name);
-    let error = |error: io::Error| {
-        Error::from(error).set_detail(format!("could not remove {}", path.display()))
-    };
+    let error = |error| io_error(error, format!("could not remove {}", path.display()));
     let header = std::fs::read(&path).map_err(error)?;
     let files = content_files(&header)
         .ok_or_else(|| invalid(format!("{} is not an image", path.display())))?;

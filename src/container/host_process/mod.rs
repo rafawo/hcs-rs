@@ -22,6 +22,7 @@ use winerror_rs::{Error, Result, codes};
 use self::user::Account;
 use super::job::Job;
 use crate::dll::{Dll, dll_functions};
+use crate::error::io_error;
 use crate::ffi::{WideArg, check};
 use crate::schema::responses::system::Statistics;
 use crate::storage::MountedSandbox;
@@ -158,7 +159,7 @@ impl HostProcessContainerBuilder {
 /// `path` without relative parts, links and short names.
 fn full_path(path: &Path) -> Result<String> {
     let full = std::fs::canonicalize(path)
-        .map_err(|error| Error::from(error).set_detail(format!("could not find {path:?}")))?;
+        .map_err(|error| io_error(error, format!("could not find {}", path.display())))?;
     let full = full.display().to_string();
     // The usual form of a path on a drive.
     Ok(match full.strip_prefix(r"\\?\") {

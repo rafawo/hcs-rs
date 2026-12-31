@@ -161,6 +161,8 @@ macro_rules! hcn_handle {
         $(#[$doc])*
         pub struct $name {
             handle: *mut c_void,
+            /// Whether to close the handle.
+            owned: bool,
         }
 
         // SAFETY: HCN handles are RPC context handles that can be used from
@@ -193,8 +195,9 @@ macro_rules! hcn_handle {
 
             /// Gives up ownership of the handle. Nothing closes it; close it
             #[doc = concat!("later with `", stringify!($close), "`.")]
-            pub fn into_raw(self) -> RawHcsHandle {
-                core::mem::ManuallyDrop::new(self).handle
+            pub fn into_raw(mut self) -> RawHcsHandle {
+                self.owned = false;
+                self.handle
             }
 
             #[doc = concat!("Takes ownership of a raw ", $what, " handle.")]
@@ -204,7 +207,7 @@ macro_rules! hcn_handle {
             /// `handle` must be an open HCN handle of this kind that nobody
             /// else owns. It is closed on drop.
             pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
-                Self { handle }
+                Self { handle, owned: true }
             }
 
             /// The raw handle, for a call this crate doesn't wrap. `self`
@@ -220,20 +223,22 @@ macro_rules! hcn_handle {
             /// `handle` must be an open HCN handle of this kind that stays
             /// open for `'a`.
             pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
-                Borrowed::new(Self { handle })
+                Borrowed::new(Self { handle, owned: false })
             }
 
             fn opened(open: impl FnOnce(*mut *mut c_void, *mut PWSTR) -> Result<HRESULT>) -> Result<Self> {
                 let mut handle = core::ptr::null_mut();
                 call_checked(|record| open(&mut handle, record))?;
-                Ok(Self { handle })
+                Ok(Self { handle, owned: true })
             }
         }
 
         impl Drop for $name {
             fn drop(&mut self) {
-                // SAFETY: the handle is open and owned by `self`.
-                let _ = unsafe { $close(self.handle) };
+                if self.owned {
+                    // SAFETY: the handle is open and owned by `self`.
+                    let _ = unsafe { $close(self.handle) };
+                }
             }
         }
     };
