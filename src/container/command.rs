@@ -22,6 +22,8 @@ use super::linux;
 use crate::computecore::{
     ComputeSystem, PipeReader, PipeWriter, Process, block_on, block_on_until,
 };
+#[cfg(feature = "guest")]
+use crate::guest::{GuestConnection, GuestProcess};
 use crate::schema::process::{
     CloseHandle, ConsoleSize, ModifyOperation, ProcessModifyRequest, ProcessParameters, StdHandle,
 };
@@ -37,6 +39,15 @@ pub enum Stdio {
     Piped,
 }
 
+/// What runs a [`Command`].
+#[derive(Clone)]
+enum Host<'a> {
+    System(&'a ComputeSystem),
+    /// The agent in a VM, and the container's ID.
+    #[cfg(feature = "guest")]
+    Guest(&'a GuestConnection, &'a str),
+}
+
 /// A process to run in a container, like [`std::process::Command`]. Create
 /// it with [`Container::command`](super::Container::command).
 ///
@@ -46,7 +57,7 @@ pub enum Stdio {
 #[derive(Clone)]
 #[must_use = "a command does nothing until it is started"]
 pub struct Command<'a> {
-    system: &'a ComputeSystem,
+    host: Host<'a>,
     parameters: ProcessParameters,
     /// What a process in a Linux container gets instead.
     oci: Option<OciProcess>,
@@ -135,13 +146,17 @@ impl<'a> Command<'a> {
     /// Prepares to run `program` in any compute system that runs Windows
     /// processes.
     pub fn new(system: &'a ComputeSystem, program: &str) -> Self {
+        Self::windows_on(Host::System(system), program)
+    }
+
+    fn windows_on(host: Host<'a>, program: &str) -> Self {
         let mut parameters = ProcessParameters {
             working_directory: r"C:\".to_owned(),
             ..ProcessParameters::default()
         };
         push_arg(&mut parameters.command_line, program);
         Self {
-            system,
+            host,
             parameters,
             oci: None,
             stdout: None,
@@ -151,8 +166,12 @@ impl<'a> Command<'a> {
 
     /// A command for a Linux guest, which gets its arguments as a list.
     pub(crate) fn linux(system: &'a ComputeSystem, program: &str) -> Self {
+        Self::linux_on(Host::System(system), program)
+    }
+
+    fn linux_on(host: Host<'a>, program: &str) -> Self {
         Self {
-            system,
+            host,
             parameters: ProcessParameters {
                 command_args: vec![program.to_owned()],
                 working_directory: "/".to_owned(),
@@ -177,13 +196,52 @@ impl<'a> Command<'a> {
 
     /// The process that a Linux container's document already describes.
     pub(crate) fn linux_init(system: &'a ComputeSystem) -> Self {
+        Self::init_on(Host::System(system))
+    }
+
+    fn init_on(host: Host<'a>) -> Self {
         Self {
-            system,
+            host,
             parameters: ProcessParameters::default(),
             oci: Some(OciProcess::Init),
             stdout: None,
             stderr: None,
         }
+    }
+
+    /// A command that the agent in a VM runs, in the container `id`.
+    #[cfg(feature = "guest")]
+    pub(crate) fn in_guest(
+        guest: &'a GuestConnection,
+        id: &'a str,
+        program: &str,
+        linux: bool,
+    ) -> Self {
+        let host = Host::Guest(guest, id);
+        if linux {
+            Self::linux_on(host, program)
+        } else {
+            Self::windows_on(host, program)
+        }
+    }
+
+    /// A command that a Linux VM's agent runs in a container.
+    #[cfg(feature = "guest")]
+    pub(crate) fn in_guest_container(
+        guest: &'a GuestConnection,
+        id: &'a str,
+        program: &str,
+    ) -> Self {
+        let mut command = Self::in_guest(guest, id, program, true);
+        let env = BTreeMap::new();
+        command.oci = Some(OciProcess::Exec { env });
+        command
+    }
+
+    /// The process that a Linux container's document already describes.
+    #[cfg(feature = "guest")]
+    pub(crate) fn linux_init_in_guest(guest: &'a GuestConnection, id: &'a str) -> Self {
+        Self::init_on(Host::Guest(guest, id))
     }
 
     /// Adds an argument, quoted if needed.
@@ -258,6 +316,9 @@ impl<'a> Command<'a> {
     /// interactive programs. Its input and output are then a terminal's, with
     /// VT sequences. Standard error is part of the output, so its own pipe
     /// isn't used.
+    ///
+    /// A process in a Linux VM itself, not in a container, gets a
+    /// console without a size: its agent ignores it.
     pub fn console(mut self, width: u16, height: u16) -> Self {
         self.parameters.emulate_console = true;
         self.parameters.console_size = [height, width];
@@ -328,13 +389,30 @@ impl<'a> Command<'a> {
         self.parameters.create_std_err_pipe =
             self.stderr.unwrap_or(default) == Stdio::Piped && !self.parameters.emulate_console;
         let document = self.document();
-        let (process, info) = self.system.create_process_async(&document).await?;
+        // With only one host there is only one pattern.
+        #[cfg_attr(not(feature = "guest"), allow(clippy::infallible_destructuring_match))]
+        let system = match self.host {
+            Host::System(system) => system,
+            #[cfg(feature = "guest")]
+            Host::Guest(guest, id) => {
+                let parameters = &self.parameters;
+                let piped = [
+                    parameters.create_std_in_pipe,
+                    parameters.create_std_out_pipe,
+                    parameters.create_std_err_pipe,
+                ];
+                let started = GuestProcess::start(guest, id, &document, piped).await?;
+                let (process, (stdin, stdout, stderr)) = started;
+                return Ok(Child::from_guest(process, stdin, stdout, stderr));
+            }
+        };
+        let (process, info) = system.create_process_async(&document).await?;
         Ok(Child {
             id: info.process_id,
             stdin: info.stdin,
             stdout: info.stdout,
             stderr: info.stderr,
-            process,
+            process: Running::System(process),
         })
     }
 }
@@ -391,7 +469,15 @@ pub struct Child {
     pub stdout: Option<PipeReader>,
     /// The process's standard error, if piped.
     pub stderr: Option<PipeReader>,
-    process: Process,
+    process: Running,
+}
+
+/// Who runs a [`Child`].
+#[derive(Debug)]
+enum Running {
+    System(Process),
+    #[cfg(feature = "guest")]
+    Guest(GuestProcess),
 }
 
 impl Child {
@@ -400,9 +486,30 @@ impl Child {
         self.id
     }
 
-    /// The process, for calls this type doesn't have.
-    pub fn process(&self) -> &Process {
-        &self.process
+    /// The process, for calls this type doesn't have. `None` if a guest's
+    /// agent runs it without HCS.
+    pub fn process(&self) -> Option<&Process> {
+        match &self.process {
+            Running::System(process) => Some(process),
+            #[cfg(feature = "guest")]
+            Running::Guest(_) => None,
+        }
+    }
+
+    #[cfg(feature = "guest")]
+    pub(crate) fn from_guest(
+        process: GuestProcess,
+        stdin: Option<PipeWriter>,
+        stdout: Option<PipeReader>,
+        stderr: Option<PipeReader>,
+    ) -> Self {
+        Self {
+            id: process.id(),
+            stdin,
+            stdout,
+            stderr,
+            process: Running::Guest(process),
+        }
     }
 
     /// Ends the standard input, so the process reads the end of its input.
@@ -416,7 +523,16 @@ impl Child {
 
     /// Ends the standard input as [`close_stdin`](Self::close_stdin) does.
     pub async fn close_stdin_async(&mut self) -> Result<()> {
-        self.stdin = None;
+        let stdin = self.stdin.take();
+        #[cfg(feature = "guest")]
+        if let Running::Guest(_) = self.process {
+            // Nobody else has the pipe.
+            if let Some(stdin) = stdin {
+                stdin.finish()?;
+            }
+            return Ok(());
+        }
+        drop(stdin);
         let request = ProcessModifyRequest {
             operation: ModifyOperation::CloseHandle,
             close_handle: Some(CloseHandle {
@@ -434,6 +550,10 @@ impl Child {
 
     /// Changes the size of the console, in characters.
     pub async fn resize_console_async(&self, width: u16, height: u16) -> Result<()> {
+        #[cfg(feature = "guest")]
+        if let Running::Guest(process) = &self.process {
+            return process.resize_console(width, height).await;
+        }
         self.modify(&ProcessModifyRequest {
             operation: ModifyOperation::ConsoleSize,
             console_size: Some(ConsoleSize { height, width }),
@@ -444,17 +564,28 @@ impl Child {
 
     async fn modify(&self, request: &ProcessModifyRequest) -> Result<()> {
         let request = serde_json::to_string(request).expect("ProcessModifyRequest serializes");
-        self.process.modify_async(&request).await
+        match &self.process {
+            Running::System(process) => process.modify_async(&request).await,
+            #[cfg(feature = "guest")]
+            Running::Guest(_) => unreachable!("the agent takes other requests"),
+        }
     }
 
     /// Stops the process at once. Does nothing if it already exited.
+    ///
+    /// Linux's guest agent only does this for processes in containers. To stop
+    /// one in the VM itself, run `kill` there with its [`id`](Self::id).
     pub fn kill(&self) -> Result<()> {
-        exiting(self.process.terminate(None))
+        block_on(self.kill_async())
     }
 
     /// Stops the process at once. Does nothing if it already exited.
     pub async fn kill_async(&self) -> Result<()> {
-        exiting(self.process.terminate_async(None).await)
+        match &self.process {
+            Running::System(process) => exiting(process.terminate_async(None).await),
+            #[cfg(feature = "guest")]
+            Running::Guest(process) => process.kill().await,
+        }
     }
 
     /// Waits for the process to exit. As in the standard library, this first
@@ -480,7 +611,16 @@ impl Child {
     }
 
     async fn exited(&self) -> Result<ExitStatus> {
-        let document = self.process.wait_for_exit_async().await?;
+        // With only one host there is only one pattern.
+        #[cfg_attr(not(feature = "guest"), allow(clippy::infallible_destructuring_match))]
+        let process = match &self.process {
+            Running::System(process) => process,
+            #[cfg(feature = "guest")]
+            Running::Guest(process) => {
+                return process.exited().await.map(|code| ExitStatus { code });
+            }
+        };
+        let document = process.wait_for_exit_async().await?;
         let status: ProcessStatus = serde_json::from_str(&document).map_err(|error| {
             Error::with_detail(
                 codes::E_UNEXPECTED,

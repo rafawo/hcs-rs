@@ -153,6 +153,15 @@ impl UtilityVmBuilder {
         self
     }
 
+    /// Leaves the connection to the VM's agent to this program, which must
+    /// make it with a [`GuestListener`](crate::guest::GuestListener). HCS
+    /// then can't run commands or containers in the VM.
+    #[cfg(feature = "guest")]
+    pub fn external_guest_connection(mut self) -> Self {
+        self.machine.guest_connection = None;
+        self
+    }
+
     /// Changes the VM's document directly, for what the other methods don't
     /// cover.
     pub fn configure(mut self, change: impl FnOnce(&mut schema::VirtualMachine)) -> Self {
