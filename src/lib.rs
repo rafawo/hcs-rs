@@ -52,6 +52,9 @@ pub mod layers;
 #[cfg(all(windows, feature = "containers"))]
 pub mod utility_vm;
 
+#[cfg(all(windows, feature = "images"))]
+pub mod wim;
+
 /// The result of an HCS call. Errors are [`winerror_rs::Error`], which
 /// carries the `HRESULT` and, where HCS returns one, the result document as
 /// its detail.

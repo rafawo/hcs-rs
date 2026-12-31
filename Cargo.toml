@@ -33,6 +33,9 @@ cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
 # Windows containers, process isolated or in utility VMs, and the commands run
 # in them. Windows only.
 containers = ["storage"]
+# WIM images: reading, applying and capturing them, and installing one as a
+# utility VM image. Windows only; adds no dependency.
+images = ["storage"]
 # Named pipes and Hyper-V sockets. Windows only; adds no dependency.
 sockets = ["windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Pipes"]
 # futures-io's AsyncRead and AsyncWrite for process pipes and sockets.
