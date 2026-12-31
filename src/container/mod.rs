@@ -228,6 +228,10 @@ impl ContainerBuilder {
     /// does. Paths given to [`map_directory`](Self::map_directory) and
     /// [`map_pipe`](Self::map_pipe) are the host's, as for other containers.
     ///
+    /// What the container needs is attached to the VM, unless
+    /// [`UtilityVm::disk`], [`share`](UtilityVm::share) or
+    /// [`network`](UtilityVm::network) already did, with the same path or ID.
+    ///
     /// Containers in the same VM can share a
     /// [`network_namespace`](Self::network_namespace). Create the first of
     /// them before the others, not at the same time.
@@ -259,7 +263,7 @@ impl ContainerBuilder {
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
         let qos = self.container.storage.qos.take();
-        self.container.storage = resources.storage(sandbox, layers).await?;
+        self.container.storage = resources.windows_storage(sandbox, layers).await?;
         self.container.storage.qos = qos;
         resources.mappings(&mut self.container).await?;
         let namespace = &self.container.networking.namespace;

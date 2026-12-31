@@ -1,0 +1,341 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Attaching disks, layers, folders and networks to a VM where the caller
+//! wants them.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use winerror_rs::Result;
+
+use super::resources::{DiskOptions, DiskSlot, PmemOptions, ShareOptions};
+use super::{Resources, UtilityVm};
+use crate::computecore::block_on;
+use crate::schema::utils::Guid;
+use crate::schema::virtual_machines::resources::storage::VirtualSmbShareOptions;
+
+/// Creating a container in a VM attaches what it needs, and picks where.
+/// These choose that instead: attach the container's disks, layers, folders
+/// or network first, and it uses them where they are.
+impl UtilityVm {
+    /// Attaches the VHD or VHDX at `path` to the running VM: a container's
+    /// disk, a Linux layer, or any other.
+    ///
+    /// ```no_run
+    /// # fn main() -> winerror_rs::Result<()> {
+    /// # fn vm() -> hcs_rs::utility_vm::UtilityVm { todo!() }
+    /// use std::path::Path;
+    ///
+    /// use hcs_rs::container::LinuxContainer;
+    ///
+    /// let vm = vm();
+    /// let (scratch, layer) = (Path::new(r"C:\one.vhdx"), Path::new(r"C:\alpine.vhd"));
+    /// let _layer = vm.disk(layer).read_only().lun(7).guest_path("/layers/alpine").attach()?;
+    /// let _scratch = vm.disk(scratch).format().lun(8).attach()?;
+    /// // Uses the two disks where they are.
+    /// let container = LinuxContainer::builder("one").create_in(&vm, scratch, &[layer])?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn disk(&self, path: &Path) -> DiskBuilder<'_> {
+        DiskBuilder {
+            vm: self,
+            path: path.to_owned(),
+            options: DiskOptions::default(),
+        }
+    }
+
+    /// Attaches the Linux layer at `path` as virtual persistent memory. The
+    /// VM needs [`virtual_pmem`](super::UtilityVmBuilder::virtual_pmem).
+    pub fn pmem(&self, path: &Path) -> PmemBuilder<'_> {
+        PmemBuilder {
+            vm: self,
+            path: path.to_owned(),
+            options: PmemOptions::default(),
+        }
+    }
+
+    /// Shares a folder or a file of the host with the VM: one that a
+    /// container maps, a Windows layer, or any other.
+    pub fn share(&self, path: &Path) -> ShareBuilder<'_> {
+        ShareBuilder {
+            vm: self,
+            path: path.to_owned(),
+            options: ShareOptions::default(),
+        }
+    }
+
+    /// Connects the VM to the endpoints in an HCN
+    /// [`Namespace`](crate::computenetwork::Namespace), for the containers
+    /// that name it.
+    pub fn network(&self, namespace: Guid) -> NetworkBuilder<'_> {
+        NetworkBuilder {
+            vm: self,
+            namespace,
+            adapters: HashMap::new(),
+        }
+    }
+
+    fn resources(&self) -> Resources {
+        Resources::new(Arc::clone(&self.machine))
+    }
+}
+
+/// Something attached to a VM. Dropping it detaches it, ignoring errors, or
+/// call [`detach`](Self::detach) to see them. If containers use it, it stays
+/// until the last of them is closed.
+///
+/// It keeps the VM running, as a container in it does.
+#[derive(Debug)]
+pub struct AttachedDevice {
+    resources: Resources,
+    slot: Option<DiskSlot>,
+    pmem_device: Option<u8>,
+    guest_path: Option<String>,
+}
+
+impl AttachedDevice {
+    fn new(resources: Resources) -> Self {
+        Self {
+            resources,
+            slot: None,
+            pmem_device: None,
+            guest_path: None,
+        }
+    }
+
+    /// Its path in the guest. A disk that isn't mounted and a network have
+    /// none.
+    pub fn guest_path(&self) -> Option<&str> {
+        self.guest_path.as_deref()
+    }
+
+    /// Where a disk is attached.
+    pub fn disk_slot(&self) -> Option<DiskSlot> {
+        self.slot
+    }
+
+    /// The number of a device of persistent memory.
+    pub fn pmem_device(&self) -> Option<u8> {
+        self.pmem_device
+    }
+
+    /// Detaches it, or leaves that to the containers that use it.
+    pub fn detach(self) -> Result<()> {
+        block_on(self.detach_async())
+    }
+
+    /// Detaches it as [`detach`](Self::detach) does.
+    pub async fn detach_async(mut self) -> Result<()> {
+        self.resources.release().await
+    }
+}
+
+/// How to attach a disk, from [`UtilityVm::disk`]. What isn't set is picked.
+#[derive(Debug, Clone)]
+#[must_use = "a builder does nothing until `attach` is called"]
+pub struct DiskBuilder<'a> {
+    vm: &'a UtilityVm,
+    path: PathBuf,
+    options: DiskOptions,
+}
+
+impl DiskBuilder<'_> {
+    /// The SCSI controller, from 0. A VM has one, unless its builder had
+    /// [`scsi_controllers`](super::UtilityVmBuilder::scsi_controllers).
+    /// Windows guests mount disks of controller 0 only.
+    pub fn controller(mut self, controller: u8) -> Self {
+        self.options.controller = Some(controller);
+        self
+    }
+
+    /// The disk's number on the controller, from 0 to 63.
+    pub fn lun(mut self, lun: u32) -> Self {
+        self.options.lun = Some(lun);
+        self
+    }
+
+    /// The folder where the guest mounts the disk. What is picked otherwise
+    /// is in `C:\mounts\scsi` or `/run/hcs-rs`.
+    pub fn guest_path(mut self, path: &str) -> Self {
+        self.options.guest_path = Some(path.to_owned());
+        self
+    }
+
+    /// Doesn't have the guest mount the disk. A container can't use it then.
+    pub fn unmounted(mut self) -> Self {
+        self.options.unmounted = true;
+        self
+    }
+
+    /// Lets the VM read the disk only, as for a layer that other VMs or
+    /// containers use.
+    pub fn read_only(mut self) -> Self {
+        self.options.read_only = true;
+        self
+    }
+
+    /// Has a Linux guest make an ext4 file system on the disk if it doesn't
+    /// have one, as a new scratch disk needs. This **erases** a disk with
+    /// another file system.
+    pub fn format(mut self) -> Self {
+        self.options.format = true;
+        self
+    }
+
+    /// Attaches the disk.
+    pub fn attach(self) -> Result<AttachedDevice> {
+        block_on(self.attach_async())
+    }
+
+    /// Attaches the disk as [`attach`](Self::attach) does.
+    pub async fn attach_async(self) -> Result<AttachedDevice> {
+        let mut resources = self.vm.resources();
+        let (slot, guest_path) = resources.attach_disk(&self.path, &self.options).await?;
+        Ok(AttachedDevice {
+            slot: Some(slot),
+            guest_path,
+            ..AttachedDevice::new(resources)
+        })
+    }
+}
+
+/// How to attach a layer as persistent memory, from [`UtilityVm::pmem`]. What
+/// isn't set is picked.
+#[derive(Debug, Clone)]
+#[must_use = "a builder does nothing until `attach` is called"]
+pub struct PmemBuilder<'a> {
+    vm: &'a UtilityVm,
+    path: PathBuf,
+    options: PmemOptions,
+}
+
+impl PmemBuilder<'_> {
+    /// The device's number, from 0. The guest calls it `/dev/pmem<number>`.
+    pub fn device(mut self, device: u8) -> Self {
+        self.options.device = Some(device);
+        self
+    }
+
+    /// The folder where the guest mounts the layer.
+    pub fn guest_path(mut self, path: &str) -> Self {
+        self.options.guest_path = Some(path.to_owned());
+        self
+    }
+
+    /// Attaches the layer.
+    pub fn attach(self) -> Result<AttachedDevice> {
+        block_on(self.attach_async())
+    }
+
+    /// Attaches the layer as [`attach`](Self::attach) does.
+    pub async fn attach_async(self) -> Result<AttachedDevice> {
+        let mut resources = self.vm.resources();
+        let (device, path) = resources.attach_pmem(&self.path, &self.options).await?;
+        Ok(AttachedDevice {
+            pmem_device: Some(device),
+            guest_path: Some(path),
+            ..AttachedDevice::new(resources)
+        })
+    }
+}
+
+/// How to share a folder or a file, from [`UtilityVm::share`]. What isn't set
+/// is picked.
+#[derive(Debug, Clone)]
+#[must_use = "a builder does nothing until `attach` is called"]
+pub struct ShareBuilder<'a> {
+    vm: &'a UtilityVm,
+    path: PathBuf,
+    options: ShareOptions,
+}
+
+impl ShareBuilder<'_> {
+    /// The share's name. A Windows guest sees it as
+    /// `\\?\VMSMB\VSMB-{dcc079ae-60ba-4d07-847c-3493609c0870}\<name>`.
+    pub fn name(mut self, name: &str) -> Self {
+        self.options.name = Some(name.to_owned());
+        self
+    }
+
+    /// The folder where a Linux guest mounts the share. If a file is shared,
+    /// it is in there.
+    pub fn guest_path(mut self, path: &str) -> Self {
+        self.options.guest_path = Some(path.to_owned());
+        self
+    }
+
+    /// Lets the VM read the share only.
+    pub fn read_only(mut self) -> Self {
+        self.options.read_only = true;
+        self
+    }
+
+    /// Shares a Windows image's layer: read-only, and whatever the access
+    /// lists of its files say.
+    pub fn image_layer(self) -> Self {
+        self.smb_options(super::resources::image_share())
+    }
+
+    /// Every option of a share for a Windows guest, instead of those that
+    /// [`read_only`](Self::read_only) sets.
+    pub fn smb_options(mut self, options: VirtualSmbShareOptions) -> Self {
+        self.options.smb = Some(options);
+        self
+    }
+
+    /// Shares the folder or file.
+    pub fn attach(self) -> Result<AttachedDevice> {
+        block_on(self.attach_async())
+    }
+
+    /// Shares the folder or file as [`attach`](Self::attach) does.
+    pub async fn attach_async(self) -> Result<AttachedDevice> {
+        let mut resources = self.vm.resources();
+        let path = resources.attach_share(&self.path, self.options).await?;
+        Ok(AttachedDevice {
+            guest_path: Some(path),
+            ..AttachedDevice::new(resources)
+        })
+    }
+}
+
+/// How to connect a VM to a namespace's endpoints, from
+/// [`UtilityVm::network`]. What isn't set is picked.
+#[derive(Debug, Clone)]
+#[must_use = "a builder does nothing until `attach` is called"]
+pub struct NetworkBuilder<'a> {
+    vm: &'a UtilityVm,
+    namespace: Guid,
+    adapters: HashMap<Guid, Guid>,
+}
+
+impl NetworkBuilder<'_> {
+    /// The ID of the VM's network adapter for `endpoint`, one of those in the
+    /// namespace.
+    pub fn adapter(mut self, endpoint: Guid, id: Guid) -> Self {
+        self.adapters.insert(endpoint, id);
+        self
+    }
+
+    /// Adds an adapter for each endpoint.
+    pub fn attach(self) -> Result<AttachedDevice> {
+        block_on(self.attach_async())
+    }
+
+    /// Adds the adapters as [`attach`](Self::attach) does.
+    pub async fn attach_async(self) -> Result<AttachedDevice> {
+        let mut resources = self.vm.resources();
+        resources
+            .attach_network(&self.namespace, &self.adapters)
+            .await?;
+        Ok(AttachedDevice::new(resources))
+    }
+}

@@ -11,11 +11,15 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::Value;
+use serde_json::{Value, json};
 use winerror_rs::{Error, Result, codes};
 
+use super::resources::{Undo, guest_request, read_only_share, value};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::computecore::block_on;
+use crate::schema::requests::ModifyRequestType;
+use crate::schema::requests::guest::ModifyResourceType;
+use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::vpci::{VirtualPciDevice, VirtualPciFunction};
 
@@ -104,6 +108,32 @@ pub struct InstalledDrivers {
     _resources: Resources,
 }
 
+impl Resources {
+    async fn pci_device(&mut self, id: &Guid, device: &VirtualPciDevice) -> Result<()> {
+        let mut request = ModifySettingRequest {
+            resource_path: format!("VirtualMachine/Devices/VirtualPci/{id}"),
+            settings: value(device),
+            ..ModifySettingRequest::default()
+        };
+        // A Linux guest answers when the device showed up. A Windows guest
+        // needs no request.
+        if self.machine.guest == Guest::Linux {
+            request.guest_request = guest_request(
+                ModifyRequestType::Add,
+                ModifyResourceType::VPCIDevice,
+                json!({ "VMBusGUID": id }),
+            );
+        }
+        self.modify(&request).await?;
+        self.undo.push(Undo::Request(ModifySettingRequest {
+            resource_path: request.resource_path,
+            request_type: ModifyRequestType::Remove,
+            ..ModifySettingRequest::default()
+        }));
+        Ok(())
+    }
+}
+
 impl UtilityVm {
     /// Gives the running VM a PCI device of the host.
     ///
@@ -123,7 +153,29 @@ impl UtilityVm {
         instance_path: &str,
         function: u16,
     ) -> Result<AssignedDevice> {
-        let id = Guid::new()?;
+        self.assign_device_with_id_async(Guid::new()?, instance_path, function)
+            .await
+    }
+
+    /// Gives the VM a device as [`assign_device`](Self::assign_device) does,
+    /// with an [ID](AssignedDevice::id) that the caller chose.
+    pub fn assign_device_with_id(
+        &self,
+        id: Guid,
+        instance_path: &str,
+        function: u16,
+    ) -> Result<AssignedDevice> {
+        block_on(self.assign_device_with_id_async(id, instance_path, function))
+    }
+
+    /// Gives the VM a device as
+    /// [`assign_device_with_id`](Self::assign_device_with_id) does.
+    pub async fn assign_device_with_id_async(
+        &self,
+        id: Guid,
+        instance_path: &str,
+        function: u16,
+    ) -> Result<AssignedDevice> {
         let mut resources = Resources::new(Arc::clone(&self.machine));
         resources
             .pci_device(&id, &vpci_device(instance_path, function))
@@ -149,7 +201,7 @@ impl UtilityVm {
         let mut resources = Resources::new(Arc::clone(&self.machine));
         let command = match self.machine.guest {
             Guest::Windows => {
-                let folder = resources.read_only_folder(drivers).await?;
+                let folder = resources.windows_folder(drivers, read_only_share()).await?;
                 self.command(r"C:\Windows\System32\pnputil.exe").args([
                     "/add-driver",
                     &format!(r"{folder}\*.inf"),
@@ -183,13 +235,11 @@ impl UtilityVm {
 
 /// How a Linux container's OCI specification names an assigned device.
 pub(crate) fn oci_device(device: &AssignedDevice) -> Value {
-    serde_json::json!({ "id": device.id, "idType": "vpci-instance-id" })
+    json!({ "id": device.id, "idType": "vpci-instance-id" })
 }
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
-
     use super::*;
 
     #[test]

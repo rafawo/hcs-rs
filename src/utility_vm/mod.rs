@@ -48,6 +48,7 @@
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
 
+mod attach;
 #[cfg(feature = "confidential")]
 pub mod confidential;
 mod cpu_group;
@@ -56,9 +57,8 @@ mod pci;
 mod resources;
 mod saved;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -83,17 +83,26 @@ use crate::schema::virtual_machines::resources::{
 };
 use crate::schema::virtual_machines::{Devices, GuestConnection};
 
+pub use attach::{AttachedDevice, DiskBuilder, NetworkBuilder, PmemBuilder, ShareBuilder};
 pub use cpu_group::CpuGroup;
 pub(crate) use pci::oci_device;
 pub use pci::{AssignedDevice, InstalledDrivers};
+pub use resources::DiskSlot;
 pub(crate) use resources::Resources;
 
 /// How long [`UtilityVm::close`] waits for the VM to stop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// The SCSI controller for the VM's disk and those of its containers. The
-/// ID only has to be the same everywhere.
-const SCSI_CONTROLLER: &str = "df6d0690-79e5-55b6-a5ec-c1e2f77f580a";
+/// The IDs of the SCSI controllers that a VM can have. A Linux guest's agent
+/// knows them by these.
+const SCSI_CONTROLLERS: [&str; 4] = [
+    "df6d0690-79e5-55b6-a5ec-c1e2f77f580a",
+    "0110f83b-de10-5172-a266-78bca56bf50a",
+    "b5d2d8d4-3a75-51bf-945b-3444dc6b8579",
+    "305891a9-b251-5dfe-91a2-c25d9212275b",
+];
+/// The controller that every VM has, with its own disks.
+const SCSI_CONTROLLER: &str = SCSI_CONTROLLERS[0];
 
 /// Finding that there is no serial port takes the kernel a while.
 const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
@@ -198,6 +207,19 @@ impl UtilityVmBuilder {
         self
     }
 
+    /// Gives the VM up to 4 SCSI controllers instead of one, for 64 disks
+    /// each.
+    pub fn scsi_controllers(mut self, count: u8) -> Self {
+        for id in SCSI_CONTROLLERS.iter().take(count.into()) {
+            self.machine
+                .devices
+                .scsi
+                .entry((*id).to_owned())
+                .or_default();
+        }
+        self
+    }
+
     /// Leaves the connection to the VM's agent to this program, which must
     /// make it with a [`GuestListener`](crate::guest::GuestListener). HCS
     /// then can't run commands or containers in the VM.
@@ -224,13 +246,7 @@ impl UtilityVmBuilder {
         for file in &self.files {
             grant_vm_access(&self.id, file)?;
         }
-        // The numbers that the VM's own disks have.
-        let controller = self.machine.devices.scsi.get(SCSI_CONTROLLER);
-        let disks = controller
-            .map(|controller| controller.attachments.keys().copied().collect())
-            .unwrap_or_default();
-        let pmem = self.machine.devices.virtual_pmem.as_ref();
-        let pmem = pmem.map_or_else(resources::Pmem::default, resources::Pmem::new);
+        let devices = resources::Devices::new(&self.machine.devices);
         let destination = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
             owner: self.owner,
@@ -248,11 +264,8 @@ impl UtilityVmBuilder {
                 _template: self.template,
                 destination,
                 confidential: self.confidential,
-                shares: AtomicU32::new(0),
                 guest: self.guest,
-                disks: Mutex::new(disks),
-                pmem: Mutex::new(pmem),
-                shared: Mutex::default(),
+                devices: Mutex::new(devices),
             }),
         })
     }
@@ -278,13 +291,7 @@ pub(crate) struct Machine {
     /// Whether its agent expects a security policy.
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) confidential: bool,
-    /// How many shares were added, to name the next one.
-    shares: AtomicU32,
-    /// The numbers (LUNs) in use on the SCSI controller.
-    disks: Mutex<BTreeSet<u32>>,
-    pmem: Mutex<resources::Pmem>,
-    /// What several containers use.
-    shared: Mutex<HashMap<resources::Key, resources::Shared>>,
+    devices: Mutex<resources::Devices>,
 }
 
 fn default_topology() -> Topology {

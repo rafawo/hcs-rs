@@ -59,7 +59,12 @@ impl CpuGroup {
     /// Creates a group of the logical processors with these indexes. A
     /// processor can be in one group only.
     pub fn create(processors: &[u32]) -> Result<Self> {
-        let id = Guid::new()?;
+        Self::create_with_id(Guid::new()?, processors)
+    }
+
+    /// Creates a group as [`create`](Self::create) does, with an ID that the
+    /// caller chose.
+    pub fn create_with_id(id: Guid, processors: &[u32]) -> Result<Self> {
         let details = CreateGroupOperation {
             group_id: Some(id),
             logical_processor_count: Some(processors.len() as u32),

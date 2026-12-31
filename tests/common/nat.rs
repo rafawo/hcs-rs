@@ -32,7 +32,7 @@ fn text(bytes: &[u8]) -> String {
 /// A network with one endpoint, in a namespace for one container.
 pub struct Nat {
     network: Guid,
-    endpoint: Guid,
+    pub endpoint: Guid,
     address: String,
     pub namespace: Guid,
     _rule: FirewallRule,
