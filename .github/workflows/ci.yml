@@ -28,8 +28,27 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test $PATCH --all-features --all-targets
 
+  linux-guest:
+    name: Build the Linux guest for the tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - id: cache
+        uses: actions/cache@v4
+        with:
+          path: linux-guest
+          key: linux-guest-${{ hashFiles('scripts/linux-guest.sh') }}
+      - if: steps.cache.outputs.cache-hit != 'true'
+        run: scripts/linux-guest.sh linux-guest
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-guest
+          path: linux-guest
+
   windows:
     name: Test (windows-latest)
+    needs: linux-guest
     runs-on: windows-latest
     timeout-minutes: 20
     defaults:
@@ -38,7 +57,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-guest
+          path: linux-guest
       - run: cargo test $PATCH --all-features --all-targets -- --nocapture
+        env:
+          HCS_RS_LINUX_GUEST: ${{ github.workspace }}\linux-guest
       - run: cargo test $PATCH --all-features --doc
 
   lint:
