@@ -48,6 +48,7 @@
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
 
+mod migration;
 mod resources;
 mod saved;
 
@@ -185,6 +186,7 @@ impl UtilityVmBuilder {
             Guest::Windows => BTreeSet::from([0]),
             Guest::Linux => BTreeSet::new(),
         };
+        let destination = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
             owner: self.owner,
             virtual_machine: Some(self.machine),
@@ -198,6 +200,8 @@ impl UtilityVmBuilder {
                 id: self.id,
                 system,
                 _template: self.template,
+
+                destination,
                 shares: AtomicU32::new(0),
                 guest: self.guest,
                 disks: Mutex::new(disks),
@@ -222,6 +226,9 @@ pub(crate) struct Machine {
     pub(crate) system: ComputeSystem,
     /// The VM that this one was cloned from, which must outlive it.
     _template: Option<Arc<Machine>>,
+
+    /// Whether it started as the destination of a live migration.
+    destination: bool,
     /// How many shares were added, to name the next one.
     shares: AtomicU32,
     /// The numbers (LUNs) in use on the SCSI controller. 0 is a Windows
