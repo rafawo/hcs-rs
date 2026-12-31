@@ -166,12 +166,35 @@ pub(crate) struct Machine {
     namespaces: Mutex<HashMap<Guid, resources::Namespace>>,
 }
 
+impl Machine {
+    async fn stopped(&self) -> Result<SystemExitStatus> {
+        let document = self.system.wait_for_exit_async().await?;
+        Ok(serde_json::from_str(&document).unwrap_or_default())
+    }
+
+    fn wait(&self, timeout: Option<Duration>) -> Result<SystemExitStatus> {
+        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        block_on_until(self.stopped(), deadline)
+            .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
+    }
+}
+
+impl Drop for Machine {
+    /// Closing the handle would stop the VM too, but in the background, with
+    /// its files still in use.
+    fn drop(&mut self) {
+        if stopping(self.system.terminate(None)).is_ok() {
+            let _ = self.wait(Some(CLOSE_TIMEOUT));
+        }
+    }
+}
+
 /// A virtual machine that runs containers.
 ///
 /// Run containers in it with
 /// [`ContainerBuilder::create_in`](crate::container::ContainerBuilder::create_in).
-/// It stops when it and every container in it is dropped, or at once with
-/// [`close`](Self::close).
+/// It stops when it and every container in it is dropped, which waits until
+/// its files are free, or at once with [`close`](Self::close).
 #[derive(Debug)]
 pub struct UtilityVm {
     pub(crate) machine: Arc<Machine>,
@@ -309,15 +332,12 @@ impl UtilityVm {
     /// Waits for the VM to stop, forever if `timeout` is `None`. It fails
     /// with `HCS_E_OPERATION_TIMEOUT` if the timeout passes first.
     pub fn wait(&self, timeout: Option<Duration>) -> Result<SystemExitStatus> {
-        let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-        block_on_until(self.wait_async(), deadline)
-            .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
+        self.machine.wait(timeout)
     }
 
     /// Resolves when the VM stops.
     pub async fn wait_async(&self) -> Result<SystemExitStatus> {
-        let document = self.system().wait_for_exit_async().await?;
-        Ok(serde_json::from_str(&document).unwrap_or_default())
+        self.machine.stopped().await
     }
 
     /// Stops the VM, with everything in it, and waits until it stopped, so
