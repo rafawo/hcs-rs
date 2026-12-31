@@ -52,6 +52,7 @@ Other changes:
 - Fixed names that HCS doesn't know: `ChassisAssetTag` (was `ChassisAsetTag`), `PauseOptions`' `SuspensionLevel` (was `PauseSuspensionLevel`), `SignalProcessOptions`' `Signal` (was `ProcessSignal`), and `RegistryChanges`' `DeleteKeys`, a list of keys (`delete_keys`, was `delete_values`, a list of values).
 - Reading HCS's answers no longer fails when it leaves a field out. `OsType` and `State` have `Unknown`, which is `OsType`'s default, and `CacheMode` has `Unspecified`, its default. `TimeZoneInformation`'s fields are public.
 - `netschema` has the HCN documents: networks, endpoints, namespaces, load balancers, their policies, queries and changes. With the `schema` feature, `computenetwork`'s types take and return them: `create_from`, `list`, `find`, `document`, `Network::add_endpoint`, `Namespace::add_endpoint` and `change_policies`. `HostComputeNetwork::nat` describes a NAT network in one call, and a container joins one with `ContainerBuilder::network_namespace`. Policies and values this crate doesn't know are kept as they are.
+- New `utility_vm::cpu_group`: `CpuGroup` creates, lists, changes and deletes the hypervisor's CPU groups, and `UtilityVmBuilder::cpu_group` and `UtilityVm::set_cpu_group` put VMs in them. `UtilityVm::set_processor_limits` changes the limits of a running VM. Not tested on a host that allows them.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

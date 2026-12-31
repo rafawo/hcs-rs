@@ -27,9 +27,10 @@ use common::{nanoserver, temp_dir};
 use hcs_rs::computecore::ComputeSystem;
 use hcs_rs::container::{Container, LinuxContainer, Stdio};
 use hcs_rs::layers::{LayerStore, linux};
+use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
 use hcs_rs::storage;
-use hcs_rs::utility_vm::UtilityVm;
+use hcs_rs::utility_vm::{CpuGroup, UtilityVm};
 use nat::Nat;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -64,6 +65,25 @@ fn starts_a_machine_without_disks() {
     system.terminate(None).unwrap();
 }
 
+#[test]
+fn limits_vms_to_a_cpu_group() {
+    println!("groups: {:?}", CpuGroup::list());
+    let group = match CpuGroup::create(&[0]) {
+        Ok(group) => group,
+        // The hypervisor's scheduler doesn't have them.
+        Err(error) => return println!("skipped: {error:?}"),
+    };
+    let groups = CpuGroup::list().unwrap();
+    println!("groups: {groups:?}");
+    assert!(
+        groups
+            .iter()
+            .any(|found| found.group_id == Some(group.id()))
+    );
+    println!("capacity: {:?}", group.set_capacity(32_768));
+    group.delete().unwrap();
+}
+
 /// A Windows utility VM from Nano Server, and a container in it.
 #[test]
 fn runs_a_hyper_v_isolated_container() {
@@ -93,6 +113,13 @@ fn runs_a_hyper_v_isolated_container() {
     let statistics = vm.statistics().unwrap();
     println!("{statistics:#?}");
     assert!(statistics.processor.total_runtime100ns > 0);
+    // Hypervisors differ in what they allow.
+    let half = ProcessorLimits {
+        limit: Some(5000),
+        ..ProcessorLimits::default()
+    };
+    println!("limits: {:?}", vm.set_processor_limits(&half));
+    println!("no group: {:?}", vm.set_cpu_group(None));
     vm.set_memory_mb(1280).unwrap();
     let properties = vm
         .system()
