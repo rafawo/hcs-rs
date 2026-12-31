@@ -149,6 +149,16 @@ pub struct MappedDirectory {
 
     #[serde(default, rename = "ReadOnly", skip_serializing_if = "is_default")]
     pub read_only: bool,
+
+    /// When set to true, the mapped directory in the compute system's guest
+    /// will support cloud files.
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "SupportCloudFiles",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub support_cloud_files: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]

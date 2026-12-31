@@ -58,7 +58,7 @@ pub struct PauseNotification {
 // Options for HcsPauseComputeSystem
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct PauseOptions {
-    #[serde(rename = "PauseSuspensionLevel")]
+    #[serde(rename = "SuspensionLevel")]
     pub suspension_level: PauseSuspensionLevel,
 
     #[serde(
@@ -97,6 +97,14 @@ pub struct OsLayerOptions {
         skip_serializing_if = "is_default"
     )]
     pub disable_ci_cache_optimization: bool,
+
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "SkipUpdateBcdForBoot",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub skip_update_bcd_for_boot: Option<bool>,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
@@ -111,6 +119,58 @@ pub enum ProcessSignal {
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct SignalProcessOptions {
-    #[serde(default, rename = "ProcessSignal", skip_serializing_if = "is_default")]
+    #[serde(default, rename = "Signal", skip_serializing_if = "is_default")]
     pub signal: ProcessSignal,
+}
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct ShutdownOptions {
+    /// What kind of mechanism used to perform the shutdown operation.
+    #[serde(default, rename = "Mechanism", skip_serializing_if = "Option::is_none")]
+    pub mechanism: Option<ShutdownMechanism>,
+
+    /// What is the type of the shutdown operation.
+    #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<ShutdownType>,
+
+    /// If this shutdown is forceful or not.
+    #[serde(default, rename = "Force", skip_serializing_if = "Option::is_none")]
+    pub force: Option<bool>,
+
+    /// Reason for the shutdown.
+    #[serde(default, rename = "Reason", skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum ShutdownMechanism {
+    #[default]
+    GuestConnection,
+    IntegrationService,
+}
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum ShutdownType {
+    #[default]
+    Shutdown,
+    Hibernate,
+    Reboot,
+}
+
+/// Added in schema 2.3.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct CrashOptions {
+    #[serde(default, rename = "Type", skip_serializing_if = "Option::is_none")]
+    pub kind: Option<CrashType>,
+}
+
+/// Added in schema 2.3.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum CrashType {
+    /// Crash the guest through an architecturally defined mechanism.
+    #[default]
+    CrashGuest,
 }

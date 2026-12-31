@@ -77,6 +77,14 @@ pub struct Uefi {
         skip_serializing_if = "is_default"
     )]
     pub stop_on_boot_failure: bool,
+
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "ApplySecureBootTemplate",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub apply_secure_boot_template: Option<ApplySecureBootTemplateType>,
 }
 
 /// Added in schema 2.2.
@@ -118,7 +126,11 @@ pub struct Chipset {
     )]
     pub chassis_serial_number: String,
 
-    #[serde(default, rename = "ChassisAsetTag", skip_serializing_if = "is_default")]
+    #[serde(
+        default,
+        rename = "ChassisAssetTag",
+        skip_serializing_if = "is_default"
+    )]
     pub chassis_asset_tag: String,
 
     #[serde(default, rename = "UseUtc", skip_serializing_if = "is_default")]
@@ -131,6 +143,14 @@ pub struct Chipset {
         skip_serializing_if = "is_default"
     )]
     pub linux_kernel_direct: Option<LinuxKernelDirect>,
+
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "EnableHibernation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_hibernation: Option<bool>,
 }
 
 /// Specifies the named pipe that will be used for the port,
@@ -221,6 +241,10 @@ pub struct WindowsCrashReporting {
 
     #[serde(default, rename = "MaxDumpSize", skip_serializing_if = "is_default")]
     pub max_dump_size: i64,
+
+    /// Not in Microsoft's reference.
+    #[serde(default, rename = "DumpType", skip_serializing_if = "Option::is_none")]
+    pub dump_type: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -269,25 +293,25 @@ pub struct SystemTime {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct TimeZoneInformation {
     #[serde(rename = "Bias")]
-    bias: i32,
+    pub bias: i32,
 
     #[serde(rename = "StandardName")]
-    standard_name: String,
+    pub standard_name: String,
 
     #[serde(rename = "StandardDate")]
-    standard_date: SystemTime,
+    pub standard_date: SystemTime,
 
     #[serde(rename = "StandardBias")]
-    standard_bias: i32,
+    pub standard_bias: i32,
 
     #[serde(rename = "DaylightName")]
-    daylight_name: String,
+    pub daylight_name: String,
 
     #[serde(rename = "DaylightDate")]
-    daylight_date: SystemTime,
+    pub daylight_date: SystemTime,
 
     #[serde(rename = "DaylightBias")]
-    daylight_bias: i32,
+    pub daylight_bias: i32,
 }
 
 /// This class defines address settings applied to a VM
@@ -318,6 +342,17 @@ pub struct CimMount {
 
     #[serde(default, rename = "VolumeGuid", skip_serializing_if = "is_default")]
     pub volume_guid: Guid,
+
+    /// MountFlags are the flags that are used to alter the behaviour of a
+    /// mounted cim. These values are defined by the CIMFS API. The value
+    /// passed for this field will be forwarded to the the CimMountImage call.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "MountFlags",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub mount_flags: Option<u32>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -354,3 +389,22 @@ pub struct SharedMemoryConfiguration {
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct KernelIntegration {}
+
+/// Overrides a mode that the system otherwise picks.
+/// Added in schema 2.4.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum StateOverride {
+    /// Use the default mode specified by the system.
+    #[default]
+    Default,
+    Disabled,
+    Enabled,
+}
+
+/// Added in schema 2.3.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum ApplySecureBootTemplateType {
+    #[default]
+    Skip,
+    Apply,
+}

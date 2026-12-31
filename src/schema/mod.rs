@@ -8,15 +8,15 @@
 
 //! Contains all the JSON schema definitions used by the HCS APIs
 
-// TODO:rafawo Add conditional compilation to portions of the schema depending the release.
-
 pub mod common;
+pub mod container_definition;
 pub mod containers;
 pub mod device_assignment;
 pub mod hvsocket;
 pub mod layer_management;
 pub mod options;
 pub mod process;
+pub mod processors;
 pub mod registry;
 pub mod requests;
 pub mod responses;
@@ -49,6 +49,21 @@ impl Version {
     /// Returns a `Version` object constructured to properly reflect 19H1.
     pub fn schema_version_19h1() -> Self {
         Self { major: 2, minor: 2 }
+    }
+
+    /// The schema of Windows 10, version 2004 (build 19041).
+    pub fn schema_version_20h1() -> Self {
+        Self { major: 2, minor: 3 }
+    }
+
+    /// The schema of Windows Server 2022 (build 20348).
+    pub fn schema_version_server_2022() -> Self {
+        Self { major: 2, minor: 5 }
+    }
+
+    /// The schema of Windows 11, version 21H2 (build 22000).
+    pub fn schema_version_win11() -> Self {
+        Self { major: 2, minor: 6 }
     }
 }
 
@@ -108,6 +123,16 @@ pub struct Container {
         skip_serializing_if = "is_default"
     )]
     pub assigned_devices: Vec<device_assignment::Device>,
+
+    /// Optional list of container device extensions to use during device
+    /// assignment scenarios.
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "AdditionalDeviceNamespace",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub additional_device_namespace: Option<crate::schema::container_definition::DeviceDefinition>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -146,6 +171,28 @@ pub struct VirtualMachine {
         skip_serializing_if = "is_default"
     )]
     pub guest_connection: Option<virtual_machines::GuestConnection>,
+
+    /// The virtual machine's version that defines which virtual device's
+    /// features and which virtual machine features the virtual machine
+    /// supports. If a version isn't specified, the latest version will be
+    /// used.
+    /// Added in schema 2.5.
+    #[serde(default, rename = "Version", skip_serializing_if = "Option::is_none")]
+    pub version: Option<Version>,
+
+    /// An object that configures the different guest services the virtual
+    /// machine will support. Most of these are Windows specific.
+    /// Added in schema 2.5.
+    #[serde(default, rename = "Services", skip_serializing_if = "Option::is_none")]
+    pub services: Option<crate::schema::virtual_machines::services::Services>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "DebugOptions",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub debug_options: Option<virtual_machines::DebugOptions>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]

@@ -87,12 +87,8 @@ pub struct RegistryChanges {
     #[serde(default, rename = "AddValues", skip_serializing_if = "Vec::is_empty")]
     pub add_values: Vec<RegistryValue>,
 
-    #[serde(
-        default,
-        rename = "DeleteValues",
-        skip_serializing_if = "Vec::is_empty"
-    )]
-    pub delete_values: Vec<RegistryValue>,
+    #[serde(default, rename = "DeleteKeys", skip_serializing_if = "Vec::is_empty")]
+    pub delete_keys: Vec<RegistryKey>,
 }
 
 #[cfg(test)]

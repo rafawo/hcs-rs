@@ -28,3 +28,36 @@ pub struct FlexibleIoDevice {
     #[serde(default, rename = "Configuration", skip_serializing_if = "is_default")]
     pub configuration: Vec<String>,
 }
+
+/// Added in schema 2.3.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct VirtualPciDevice {
+    #[serde(default, rename = "Functions", skip_serializing_if = "Vec::is_empty")]
+    pub functions: Vec<VirtualPciFunction>,
+}
+
+/// Added in schema 2.3.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct VirtualPciFunction {
+    #[serde(
+        default,
+        rename = "DeviceInstancePath",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub device_instance_path: Option<String>,
+
+    #[serde(
+        default,
+        rename = "VirtualFunction",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtual_function: Option<u16>,
+
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "AllowDirectTranslatedP2P",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub allow_direct_translated_p2_p: Option<bool>,
+}

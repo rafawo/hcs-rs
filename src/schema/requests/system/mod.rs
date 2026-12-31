@@ -53,6 +53,17 @@ pub struct PropertyQuery {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub property_types: Vec<PropertyType>,
+
+    /// This is a new property request object, introduced in version 2.5, which
+    /// takes the names of the properties and their associated query objects if
+    /// needed.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "Queries",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub queries: std::collections::HashMap<String, serde_json::Value>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -68,4 +79,24 @@ pub struct SystemQuery {
 
     #[serde(default, rename = "Owners", skip_serializing_if = "Vec::is_empty")]
     pub owners: Vec<String>,
+}
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct ConsoleImageQuery {
+    /// Requested width of the resulting image.
+    #[serde(default, rename = "Width", skip_serializing_if = "Option::is_none")]
+    pub width: Option<u16>,
+
+    /// Requested height of the resulting image.
+    #[serde(default, rename = "Height", skip_serializing_if = "Option::is_none")]
+    pub height: Option<u16>,
+
+    /// Flags that determine certain characteristics of the output of the
+    /// returned image 0x00000001ul: The image data is returned in the
+    /// OctetString format defined by the DMTF. The first four bytes of the
+    /// data contains the number of octets (bytes), including the four-byte
+    /// length, in the big-endian format.
+    #[serde(default, rename = "Flags", skip_serializing_if = "Option::is_none")]
+    pub flags: Option<u32>,
 }

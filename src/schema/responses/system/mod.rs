@@ -18,11 +18,13 @@ pub enum State {
     Paused,
     Stopped,
     SavedAsTemplate,
+    Unknown,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 pub enum OsType {
     #[default]
+    Unknown,
     Windows,
     Linux,
 }
@@ -46,6 +48,7 @@ pub enum NotificationType {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VirtualNodeInfo {
     #[serde(rename = "VirtualNodeIndex")]
     pub virtual_node_index: u8,
@@ -61,6 +64,7 @@ pub struct VirtualNodeInfo {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VmMemory {
     #[serde(rename = "AvailableMemory")]
     pub available_memory: i32,
@@ -85,6 +89,7 @@ pub struct VmMemory {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MemoryInformationForVm {
     #[serde(rename = "VirtualNodeCount")]
     pub virtual_node_count: u8,
@@ -98,6 +103,7 @@ pub struct MemoryInformationForVm {
 
 /// CPU runtime statistics
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessorStats {
     #[serde(rename = "TotalRuntime100ns")]
     pub total_runtime100ns: u64,
@@ -119,6 +125,7 @@ pub struct ProcessorStats {
 
 /// Memory runtime statistics
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MemoryStats {
     #[serde(rename = "MemoryUsageCommitBytes")]
     pub memory_usage_commit_bytes: u64,
@@ -132,6 +139,7 @@ pub struct MemoryStats {
 
 /// Storage runtime statistics
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct StorageStats {
     #[serde(rename = "ReadCountNormalized")]
     pub read_count_normalized: u64,
@@ -148,6 +156,7 @@ pub struct StorageStats {
 
 /// Runtime statistics for a container
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Statistics {
     #[serde(rename = "Timestamp")]
     pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
@@ -170,6 +179,7 @@ pub struct Statistics {
 
 /// Information about a process running in a container
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessDetails {
     #[serde(rename = "ProcessId")]
     pub process_id: u32,
@@ -197,6 +207,7 @@ pub struct ProcessDetails {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SharedMemoryRegionInfo {
     #[serde(rename = "SectionName")]
     pub section_name: String,
@@ -206,6 +217,7 @@ pub struct SharedMemoryRegionInfo {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct GuestConnectionInfo {
     /// Each schema version x.y stands for the range of versions a.b where a==x
     /// and b<=y. This list comes from the SupportedSchemaVersions field in GcsCapabilities.
@@ -232,6 +244,7 @@ pub struct GuestConnectionInfo {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CacheQueryStatsResponse {
     #[serde(rename = "L3OccupancyBytes")]
     pub l3_occupancy_bytes: u64,
@@ -244,6 +257,7 @@ pub struct CacheQueryStatsResponse {
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Properties {
     #[serde(rename = "Id")]
     pub id: String,
@@ -315,9 +329,21 @@ pub struct Properties {
         skip_serializing_if = "is_default"
     )]
     pub guest_connection_info: Option<GuestConnectionInfo>,
+
+    /// This is a new response object, introduced in version 2.5, which maps
+    /// the requested property names to their associated response objects.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "PropertyResponses",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub property_responses:
+        std::collections::HashMap<String, crate::schema::responses::service::PropertyResponse>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SystemExitStatus {
     #[serde(rename = "Status")]
     pub status: i32,
@@ -325,9 +351,14 @@ pub struct SystemExitStatus {
     /// Added in schema 2.2.
     #[serde(default, rename = "ExitType", skip_serializing_if = "is_default")]
     pub exit_type: NotificationType,
+
+    /// Added in schema 2.4.
+    #[serde(default, rename = "Attribution", skip_serializing_if = "Vec::is_empty")]
+    pub attribution: Vec<crate::schema::responses::attribution::AttributionRecord>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ProcessStatus {
     #[serde(rename = "ProcessId")]
     pub process_id: u32,
@@ -355,6 +386,7 @@ pub enum WindowsCrashPhase {
 
 /// Windows specific crash information
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct WindowsCrashReport {
     #[serde(default, rename = "DumpFile", skip_serializing_if = "is_default")]
     pub dump_file: String,
@@ -397,6 +429,7 @@ pub struct WindowsCrashReport {
 
 /// crash information reported through CrashReport notifications
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CrashReport {
     #[serde(rename = "SystemId")]
     pub system_id: String,
@@ -420,4 +453,185 @@ pub struct CrashReport {
 
     #[serde(default, rename = "CrashLog", skip_serializing_if = "is_default")]
     pub crash_log: String,
+
+    /// Provides overall status on crash reporting, S_OK indicates success,
+    /// other HRESULT values on error.
+    /// Added in schema 2.4.
+    #[serde(default, rename = "Status", skip_serializing_if = "Option::is_none")]
+    pub status: Option<i32>,
+
+    /// Opaque guest OS reported ID.
+    /// Added in schema 2.4.
+    #[serde(default, rename = "PreOSId", skip_serializing_if = "Option::is_none")]
+    pub pre_os_id: Option<u32>,
+
+    /// If true, the guest OS reported that a crash dump stack/handler was
+    /// unavailable or could not be invoked.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "CrashStackUnavailable",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub crash_stack_unavailable: Option<bool>,
 }
+
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct ComputeSystemProperties {
+    #[serde(default, rename = "Id", skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+
+    #[serde(default, rename = "Name", skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+
+    #[serde(
+        default,
+        rename = "SystemType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub system_type: Option<SystemType>,
+
+    #[serde(default, rename = "State", skip_serializing_if = "Option::is_none")]
+    pub state: Option<State>,
+
+    #[serde(default, rename = "Owner", skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+
+    #[serde(default, rename = "RuntimeId", skip_serializing_if = "Option::is_none")]
+    pub runtime_id: Option<crate::schema::utils::Guid>,
+
+    #[serde(
+        default,
+        rename = "RuntimeOsType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_os_type: Option<OsType>,
+
+    #[serde(
+        default,
+        rename = "HostingSystemId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub hosting_system_id: Option<String>,
+
+    #[serde(default, rename = "IsDummy", skip_serializing_if = "Option::is_none")]
+    pub is_dummy: Option<bool>,
+
+    #[serde(default, rename = "ObRoot", skip_serializing_if = "Option::is_none")]
+    pub ob_root: Option<String>,
+
+    #[serde(
+        default,
+        rename = "RuntimeTemplateId",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub runtime_template_id: Option<String>,
+}
+
+/// A picture of a VM's screen.
+/// Added in schema 2.5.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct ConsoleImage {
+    #[serde(
+        default,
+        rename = "Image",
+        skip_serializing_if = "Option::is_none",
+        with = "crate::schema::utils::optional_base64"
+    )]
+    pub image: Option<Vec<u8>>,
+}
+
+/// Added in schema 2.6.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct OperationInfo {
+    /// Type of the operation.
+    #[serde(default, rename = "Operation", skip_serializing_if = "Option::is_none")]
+    pub operation: Option<OperationType>,
+
+    /// Start time of the operation.
+    #[serde(
+        default,
+        rename = "StartTimestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub start_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// End time of the operation.
+    #[serde(
+        default,
+        rename = "EndTimestamp",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub end_timestamp: Option<chrono::DateTime<chrono::Utc>>,
+
+    /// Contains extra information if the operation failed. If this field is
+    /// not present, the operation succeeded.
+    #[serde(
+        default,
+        rename = "FailureInfo",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub failure_info: Option<OperationFailureInfo>,
+}
+
+/// Added in schema 2.6.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum OperationType {
+    #[default]
+    None,
+    /// `HcsCreateComputeSystem`.
+    Construct,
+    /// `HcsStartComputeSystem`.
+    Start,
+    /// `HcsPauseComputeSystem`.
+    Pause,
+    /// `HcsResumeComputeSystem`.
+    Resume,
+    /// `HcsShutdownComputeSystem`.
+    Shutdown,
+    /// `HcsTerminateComputeSystem`.
+    Terminate,
+    /// `HcsSaveComputeSystem`.
+    Save,
+    /// `HcsGetComputeSystemProperties`.
+    GetProperties,
+    /// `HcsModifyComputeSystem`.
+    Modify,
+    /// `HcsCrashComputeSystem`.
+    Crash,
+    /// `HcsCreateProcess`.
+    ExecuteProcess,
+    /// `HcsGetProcessInfo`.
+    GetProcessInfo,
+    /// `HcsSignalProcess`.
+    SignalProcess,
+    /// `HcsModifyProcess`.
+    ModifyProcess,
+    /// `HcsCancelOperation`.
+    CancelOperation,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
+}
+
+/// Added in schema 2.6.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct OperationFailureInfo {
+    #[serde(default, rename = "Result", skip_serializing_if = "Option::is_none")]
+    pub result: Option<i32>,
+}
+
+/// Payload of an operation's notification.
+/// Added in schema 2.6. It has no fields.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct OperationNotificationInfo {}
+
+/// Progress of an operation.
+/// Added in schema 2.6. It has no fields.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct OperationProgress {}

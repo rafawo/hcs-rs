@@ -22,7 +22,7 @@ All of them are served by the Host Compute Service (vmcompute.exe). The C declar
 
 | Feature | Default | What it adds |
 | --- | --- | --- |
-| `schema` | yes | The HCS schema types, version 2.0 to 2.2, and the HCN documents. Builds on every target. |
+| `schema` | yes | The HCS schema types, version 2.0 to 2.6, and the HCN documents. Builds on every target. |
 | `storage` | no | Container storage workflows: base image and utility VM image setup, container sandboxes, VM group access. Windows only; adds virtdisk-rs. |
 | `layers` | no | Native import of Windows image layers from their tar or tar.gz archives, export back to tar, and a store of unpacked layers. Windows only; adds tar and flate2, and turns on `storage`. |
 | `containers` | no | Windows containers, process isolated or in utility VMs (Hyper-V isolation), and the commands run in them. Windows only; turns on `storage`. |
@@ -61,7 +61,7 @@ The `schema` module builds anywhere, so code that writes HCS documents can be te
 
 ## Status
 
-Version 0.10.0 is in development. It moves the crate to edition 2024, windows-sys and the shared `winerror-rs` error type, and brings the schema up to date. The changelog below lists what has landed so far.
+Version 0.10.0 is in development. It moves the crate to edition 2024, windows-sys and the shared `winerror-rs` error type, and brings the schema up to version 2.6. The changelog below lists what has landed so far.
 
 ## License
 
@@ -104,6 +104,9 @@ Other changes:
 - New in the `containers` feature: Hyper-V isolation. `UtilityVm::windows` boots a small VM from an image's utility VM files, on a disk from `storage::create_utility_vm_scratch`, and `ContainerBuilder::create_in` creates a container in it. Mapped folders, files and pipes, network namespaces and commands work as in process-isolated containers, and `UtilityVm::command` runs one in the VM itself. The VM stops once it and its containers are dropped. `StoredLayer::utility_vm` finds the image's files in a `LayerStore`. The schema's `ModifyResourceType` gained `Network`.
 - New in the `containers` feature: Linux VMs. `UtilityVm::linux` boots a Linux kernel and an initrd with Microsoft's guest agent, and `UtilityVm::command` runs commands in it. `UtilityVmBuilder::console_pipe` connects a named pipe to a VM's serial port, for its boot messages.
 - New `sockets` feature (Windows): `NamedPipeListener` and `NamedPipeStream` for named pipes, which can be mapped into a container, and `HvSocketListener` and `HvSocketStream` for Hyper-V sockets between a host and its VMs, including `AF_VSOCK` ports of Linux guests. They work like `std::net`'s types, block or are awaited with any async runtime, and split into two halves. Accepting can time out and never loses a client. `NamedPipeOptions` sets who may connect and message mode, which lets one end stop writing and still read.
+- The schema covers versions 2.3 to 2.6, the newest that Microsoft documents: the container definition's namespaces (`schema::container_definition`), processor features, topology and CPU groups (`schema::processors`), integration services (`virtual_machines::services`), why a system stopped or a call failed (`responses::attribution`), crash and shutdown options, and the new fields of the types that were there. New fields are `Option`, so a zero or `false` that you set is written. A few fields that Microsoft's reference lacks but hcsshim uses are there too, such as NUMA settings and Plan 9 flags, and say so. A test compares every type, field and name with the reference.
+- Fixed names that HCS doesn't know: `ChassisAssetTag` (was `ChassisAsetTag`), `PauseOptions`' `SuspensionLevel` (was `PauseSuspensionLevel`), `SignalProcessOptions`' `Signal` (was `ProcessSignal`), and `RegistryChanges`' `DeleteKeys`, a list of keys (`delete_keys`, was `delete_values`, a list of values).
+- Reading HCS's answers no longer fails when it leaves a field out. `OsType` and `State` have `Unknown`, which is `OsType`'s default, and `CacheMode` has `Unspecified`, its default. `TimeZoneInformation`'s fields are public.
 - `netschema` has the HCN documents: networks, endpoints, namespaces, load balancers, their policies, queries and changes. With the `schema` feature, `computenetwork`'s types take and return them: `create_from`, `list`, `find`, `document`, `Network::add_endpoint`, `Namespace::add_endpoint` and `change_policies`. `HostComputeNetwork::nat` describes a NAT network in one call, and a container joins one with `ContainerBuilder::network_namespace`. Policies and values this crate doesn't know are kept as they are.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.

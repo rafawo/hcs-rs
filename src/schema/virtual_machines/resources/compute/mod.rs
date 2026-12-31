@@ -89,6 +89,60 @@ pub struct Memory {
         skip_serializing_if = "is_default"
     )]
     pub enable_deferred_commit: bool,
+
+    /// Fault clustering size for primary RAM. Backported to windows 10 version
+    /// 2004.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "FaultClusterSizeShift",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub fault_cluster_size_shift: Option<u32>,
+
+    /// Fault clustering size for direct mapped memory. Backported to windows
+    /// 10 version 2004.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "DirectMapFaultClusterSizeShift",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub direct_map_fault_cluster_size_shift: Option<u32>,
+
+    /// Low MMIO region allocated below 4GB.
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "LowMmioGapInMB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub low_mmio_gap_in_mb: Option<u64>,
+
+    /// High MMIO region allocated above 4GB (base and size).
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "HighMmioBaseInMB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub high_mmio_base_in_mb: Option<u64>,
+
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "HighMmioGapInMB",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub high_mmio_gap_in_mb: Option<u64>,
+
+    /// How host memory backs the VM's. Not in Microsoft's reference.
+    #[serde(default, rename = "Backing", skip_serializing_if = "Option::is_none")]
+    pub backing: Option<MemoryBackingType>,
+
+    /// The table of distances between NUMA nodes that the VM sees. Not in Microsoft's reference.
+    #[serde(default, rename = "SlitType", skip_serializing_if = "Option::is_none")]
+    pub slit_type: Option<VirtualSlitType>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -140,6 +194,82 @@ pub struct Processor {
         skip_serializing_if = "is_default"
     )]
     pub enable_perfmon_ipt: bool,
+
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "Reservation",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reservation: Option<u64>,
+
+    /// Provides the target maximum CPU frequency, in MHz, for a virtual
+    /// machine.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "MaximumFrequencyMHz",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub maximum_frequency_mhz: Option<u32>,
+
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "EnablePerfmonArchPmu",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_perfmon_arch_pmu: Option<bool>,
+
+    /// Useful to enable if you want to protect against the Intel Processor
+    /// Machine Check Error vulnerability (CVE-2018-12207). For instance, if
+    /// you have some virtual machines that you trust that won't cause denial
+    /// of service on the virtualization hosts and some that you don't trust.
+    /// Additionally, disabling this may improve guest performance for some
+    /// workloads. This feature does nothing on non-Intel machines or on Intel
+    /// machines that are not vulnerable to CVE-2018-12207.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "EnablePageShattering",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub enable_page_shattering: Option<bool>,
+
+    /// Hides the presence of speculation controls commonly used by guest
+    /// operating systems as part of side channel vulnerability mitigations.
+    /// Additionally, these mitigations are often detrimental to guest
+    /// operating system performance.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "DisableSpeculationControls",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub disable_speculation_controls: Option<bool>,
+
+    /// Processor features object with processor features bit fields.
+    /// Added in schema 2.5.
+    #[serde(
+        default,
+        rename = "ProcessorFeatureSet",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub processor_feature_set: Option<crate::schema::processors::ProcessorFeatureSet>,
+
+    /// An optional object that configures the CPU Group to which a Virtual
+    /// Machine is going to bind to.
+    /// Added in schema 2.5.
+    #[serde(default, rename = "CpuGroup", skip_serializing_if = "Option::is_none")]
+    pub cpu_group: Option<crate::schema::processors::CpuGroup>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "NumaProcessorsSettings",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub numa_processors_settings: Option<NumaProcessors>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -149,4 +279,127 @@ pub struct Topology {
 
     #[serde(rename = "Processor")]
     pub processor: Processor,
+
+    /// The virtual NUMA nodes. Not in Microsoft's reference.
+    #[serde(default, rename = "Numa", skip_serializing_if = "Option::is_none")]
+    pub numa: Option<Numa>,
+}
+
+/// How host memory backs a VM's. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum MemoryBackingType {
+    #[default]
+    Physical,
+    Virtual,
+    Hybrid,
+}
+
+/// Where a VM's virtual SLIT (the table of distances between NUMA nodes) comes
+/// from. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub enum VirtualSlitType {
+    #[default]
+    None,
+    Firmware,
+    Measured,
+    FirmwareFallbackMeasured,
+}
+
+/// A VM's virtual NUMA nodes. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct Numa {
+    #[serde(
+        default,
+        rename = "VirtualNodeCount",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtual_node_count: Option<u8>,
+
+    #[serde(
+        default,
+        rename = "PreferredPhysicalNodes",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub preferred_physical_nodes: Vec<i64>,
+
+    #[serde(default, rename = "Settings", skip_serializing_if = "Vec::is_empty")]
+    pub settings: Vec<NumaSetting>,
+
+    #[serde(
+        default,
+        rename = "MaxSizePerNode",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub max_size_per_node: Option<u64>,
+}
+
+/// One virtual NUMA node. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct NumaSetting {
+    #[serde(
+        default,
+        rename = "VirtualNodeNumber",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtual_node_number: Option<u32>,
+
+    #[serde(
+        default,
+        rename = "PhysicalNodeNumber",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub physical_node_number: Option<u32>,
+
+    #[serde(
+        default,
+        rename = "VirtualSocketNumber",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub virtual_socket_number: Option<u32>,
+
+    #[serde(
+        default,
+        rename = "CountOfProcessors",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub count_of_processors: Option<u32>,
+
+    #[serde(
+        default,
+        rename = "CountOfMemoryBlocks",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub count_of_memory_blocks: Option<u64>,
+
+    #[serde(
+        default,
+        rename = "MemoryBackingType",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub memory_backing_type: Option<MemoryBackingType>,
+}
+
+/// How processors spread over NUMA nodes. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct NumaProcessors {
+    #[serde(
+        default,
+        rename = "count_per_node",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub count_per_node: Option<ProcessorRange>,
+
+    #[serde(
+        default,
+        rename = "node_per_socket",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub node_per_socket: Option<u32>,
+}
+
+/// A range of processor counts. Not in Microsoft's reference.
+#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct ProcessorRange {
+    #[serde(default, rename = "max", skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
 }

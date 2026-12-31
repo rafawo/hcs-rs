@@ -22,7 +22,9 @@ pub mod resources {
 
     #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
     pub enum CacheMode {
+        /// The default, which is usually `Enabled`.
         #[default]
+        Unspecified,
         Disabled,
         Enabled,
         Private,

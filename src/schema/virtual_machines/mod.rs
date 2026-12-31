@@ -7,6 +7,7 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 pub mod resources;
+pub mod services;
 
 use crate::schema;
 use crate::schema::utils::is_default;
@@ -87,6 +88,17 @@ pub struct Devices {
         skip_serializing_if = "is_default"
     )]
     pub kernel_integration: Option<schema::virtual_machines::resources::KernelIntegration>,
+
+    /// Added in schema 2.3.
+    #[serde(
+        default,
+        rename = "VirtualPci",
+        skip_serializing_if = "std::collections::HashMap::is_empty"
+    )]
+    pub virtual_pci: std::collections::HashMap<
+        String,
+        crate::schema::virtual_machines::resources::vpci::VirtualPciDevice,
+    >,
 }
 
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
@@ -145,6 +157,30 @@ pub struct DebugOptions {
         skip_serializing_if = "is_default"
     )]
     pub bugcheck_saved_state_file_name: String,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "BugcheckNoCrashdumpSavedStateFileName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub bugcheck_no_crashdump_saved_state_file_name: Option<String>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "TripleFaultSavedStateFileName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub triple_fault_saved_state_file_name: Option<String>,
+
+    /// Not in Microsoft's reference.
+    #[serde(
+        default,
+        rename = "FirmwareDumpFileName",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub firmware_dump_file_name: Option<String>,
 }
 
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -210,4 +246,13 @@ pub struct GuestConnection {
         skip_serializing_if = "is_default"
     )]
     pub use_connected_suspend: bool,
+
+    /// when true, set the guest's time zone to that of the host.
+    /// Added in schema 2.4.
+    #[serde(
+        default,
+        rename = "UseHostTimeZone",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub use_host_time_zone: Option<bool>,
 }
