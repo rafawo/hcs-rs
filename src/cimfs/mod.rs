@@ -37,8 +37,10 @@
 //! ```
 //!
 //! Windows Server 2025 and Windows 11 have CimFS. Without it, the functions
-//! here return an error.
+//! here return an error. [`BlockImage`] is for the images in a single file or
+//! on a disk that newer versions have.
 
+mod block;
 mod ffi;
 
 use std::io;
@@ -53,6 +55,7 @@ use windows_sys::core::GUID;
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 
+pub use self::block::{BlockImage, MountOptions, RootHash};
 use self::ffi::*;
 use crate::ffi::{WideArg, check};
 
@@ -126,6 +129,8 @@ pub struct ImageWriter {
     /// What `stream` writes, and how many bytes it still needs.
     path: String,
     left: u64,
+    /// The file or disk to seal once it's committed.
+    seal: Option<PathBuf>,
 }
 
 impl ImageWriter {
@@ -150,12 +155,18 @@ impl ImageWriter {
                 folder.join(name).display()
             ))
         })?;
-        Ok(Self {
+        Ok(Self::from_handle(image))
+    }
+
+    /// Owns an open image.
+    fn from_handle(image: ImageHandle) -> Self {
+        Self {
             image,
             stream: core::ptr::null_mut(),
             path: String::new(),
             left: 0,
-        })
+            seal: None,
+        }
     }
 
     /// Creates the empty image `name`, such as `base.cim`, in `folder`.
@@ -290,11 +301,36 @@ impl ImageWriter {
             .map_err(|error| error.set_detail(format!("could not remove {path}")))
     }
 
+    /// Adds `new`, another name of the file `existing`, which is in one of
+    /// the images below this one once a [`BlockImage`] is merged. Whether
+    /// it's there is only checked then.
+    pub fn add_merge_link(&mut self, existing: &str, new: &str) -> Result<()> {
+        self.close_stream()?;
+        let (existing_arg, new_arg) = (image_path(existing), image_path(new));
+        // SAFETY: the image is open and the paths live across the call.
+        check(unsafe { CimCreateMergeLink(self.image, new_arg.as_ptr(), existing_arg.as_ptr()) }?)
+            .map_err(|error| error.set_detail(format!("could not link {new} to {existing}")))
+    }
+
+    /// Hides the file or folder `path` of the images below this one once a
+    /// [`BlockImage`] is merged. [`remove`](Self::remove) is for what this
+    /// image or its parent has.
+    pub fn add_tombstone(&mut self, path: &str) -> Result<()> {
+        self.close_stream()?;
+        let path_arg = image_path(path);
+        // SAFETY: the image is open and the path lives across the call.
+        check(unsafe { CimTombstoneFile(self.image, path_arg.as_ptr()) }?)
+            .map_err(|error| error.set_detail(format!("could not hide {path}")))
+    }
+
     /// Finishes the image, which exists from then on.
     pub fn commit(mut self) -> Result<()> {
         self.close_stream()?;
         // SAFETY: the image is open.
-        check(unsafe { CimCommitImage(self.image) }?)
+        check(unsafe { CimCommitImage(self.image) }?)?;
+        let seal = self.seal.take();
+        drop(self);
+        seal.map_or(Ok(()), |path| block::seal(&path))
     }
 }
 
@@ -347,7 +383,12 @@ fn native(id: Guid) -> GUID {
 impl MountedImage {
     /// Mounts the image `name` in `folder`.
     pub fn mount(folder: &Path, name: &str) -> Result<Self> {
-        let volume = Guid::new()?;
+        Self::mount_with_id(folder, name, Guid::new()?)
+    }
+
+    /// Mounts the image `name` in `folder`, as a volume with the ID
+    /// `volume`.
+    pub fn mount_with_id(folder: &Path, name: &str, volume: Guid) -> Result<Self> {
         let (folder_arg, name_arg) = (WideArg::path(folder), WideArg::new(name));
         // SAFETY: the strings and the ID live across the call.
         check(unsafe {

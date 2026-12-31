@@ -48,7 +48,7 @@ use windows_sys::core::PCWSTR;
 use winerror_rs::{Error, HResult, Result, codes};
 
 use super::import::{self, ImportedLayer, NewFile, Output, Staging, Target, io_error};
-use crate::cimfs::{FileMetadata, ImageWriter, MountedImage, system_time};
+use crate::cimfs::{BlockImage, FileMetadata, ImageWriter, MountedImage, system_time};
 use crate::dll::{Dll, dll_functions};
 use crate::ffi::WideArg;
 use crate::schema::common::resources::{Layer, PathType};
@@ -124,18 +124,34 @@ impl Drop for Hive {
     }
 }
 
+/// What a layer is on top of.
+#[derive(Clone, Copy)]
+enum Parent<'a> {
+    None,
+    /// The image `name` in `folder`, which this one is forked from.
+    Forked {
+        folder: &'a Path,
+        name: &'a str,
+    },
+    /// Images to merge with this one later, the topmost first.
+    Merged(&'a [BlockImage]),
+}
+
 /// A layer that is written to an image.
-struct CimLayer {
+struct CimLayer<'a> {
     image: Rc<RefCell<ImageWriter>>,
     staging: Staging,
-    has_parent: bool,
+    parent: Parent<'a>,
     /// Lowercase names of the entries added so far.
     added: HashSet<String>,
     /// Which of `HIVES` the layer changes.
     deltas: Vec<&'static str>,
+    /// Links to add once it's known which files the layer has itself, as
+    /// target and new name.
+    links: Vec<(String, String)>,
 }
 
-impl Target for CimLayer {
+impl Target for CimLayer<'_> {
     fn create(&mut self, file: &NewFile<'_>) -> Result<Option<Output>> {
         let name = file.components.join("\\");
         self.added.insert(name.to_lowercase());
@@ -160,7 +176,7 @@ impl Target for CimLayer {
 
         // A copy of the registry's changes, to merge with the parent's.
         let delta = HIVES.iter().find(|(_, hive)| {
-            self.has_parent && name.eq_ignore_ascii_case(&format!(r"Hives\{hive}_DELTA"))
+            self.has_parent() && name.eq_ignore_ascii_case(&format!(r"Hives\{hive}_DELTA"))
         });
         let copy = match delta {
             Some((_, hive)) => {
@@ -178,19 +194,26 @@ impl Target for CimLayer {
     }
 
     fn link(&mut self, name: &[&str], target: &[&str]) -> Result<()> {
-        let name = name.join("\\");
+        let (name, target) = (name.join("\\"), target.join("\\"));
+        if let Parent::Merged(_) = self.parent {
+            self.links.push((target, name));
+            return Ok(());
+        }
         self.added.insert(name.to_lowercase());
-        let mut image = self.image.borrow_mut();
-        image.add_hard_link(&target.join("\\"), &name)
+        self.image.borrow_mut().add_hard_link(&target, &name)
     }
 
     fn delete(&mut self, components: &[&str]) -> Result<()> {
         let name = components.join("\\");
-        if !self.has_parent {
-            return Err(Error::with_detail(
-                codes::E_INVALIDARG,
-                format!("{name}: a base layer can't delete files from a parent"),
-            ));
+        match self.parent {
+            Parent::None => {
+                return Err(Error::with_detail(
+                    codes::E_INVALIDARG,
+                    format!("{name}: a base layer can't delete files from a parent"),
+                ));
+            }
+            Parent::Merged(_) => return self.image.borrow_mut().add_tombstone(&name),
+            Parent::Forked { .. } => {}
         }
         match self.image.borrow_mut().remove(&name) {
             Err(error)
@@ -205,7 +228,74 @@ impl Target for CimLayer {
     }
 }
 
-impl CimLayer {
+/// The registry hive `name` of the layers in `images`, the topmost first.
+/// Only the layers that change a hive have one.
+fn copy_hive(images: &[MountedImage], name: &str, to: &Path) -> Result<()> {
+    let copy = |image: &MountedImage| {
+        let source = image.path().join(name);
+        std::fs::copy(&source, to).map_err(|error| (error, source))
+    };
+    for image in images {
+        match copy(image) {
+            Ok(_) => return Ok(()),
+            Err((error, _)) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err((error, source)) => return Err(io_error(error, &source)),
+        }
+    }
+    Err(Error::with_detail(
+        HResult::from_win32(ERROR_FILE_NOT_FOUND),
+        format!("no parent layer has {name}"),
+    ))
+}
+
+impl<'a> CimLayer<'a> {
+    fn new(image: ImageWriter, staging: Staging, parent: Parent<'a>) -> Self {
+        Self {
+            image: Rc::new(RefCell::new(image)),
+            staging,
+            parent,
+            added: HashSet::new(),
+            deltas: Vec::new(),
+            links: Vec::new(),
+        }
+    }
+
+    fn has_parent(&self) -> bool {
+        !matches!(self.parent, Parent::None)
+    }
+
+    /// Unpacks `archive` and finishes the image.
+    fn import(mut self, archive: impl Read) -> Result<ImportedLayer> {
+        let imported = import::unpack(archive, &mut self)?;
+        self.add_links()?;
+        match self.parent {
+            Parent::None => self.finish_base()?,
+            Parent::Forked { folder, name } => {
+                self.finish_child(|| Ok(vec![MountedImage::mount(folder, name)?]))?;
+            }
+            Parent::Merged(parents) => {
+                self.finish_child(|| parents.iter().map(BlockImage::mount).collect())?;
+            }
+        }
+        let image = Rc::into_inner(self.image).expect("unpacking is over");
+        image.into_inner().commit()?;
+        Ok(imported)
+    }
+
+    /// Adds the links that waited, to files of this layer or of its parents.
+    fn add_links(&mut self) -> Result<()> {
+        let mut image = self.image.borrow_mut();
+        for (target, name) in &self.links {
+            if self.added.contains(&target.to_lowercase()) {
+                image.add_hard_link(target, name)?;
+                self.added.insert(name.to_lowercase());
+            } else {
+                image.add_merge_link(target, name)?;
+            }
+        }
+        Ok(())
+    }
+
     /// What HCS expects in a base layer besides the image's files: the
     /// original registry hives, and a file that names the layout.
     fn finish_base(&mut self) -> Result<()> {
@@ -226,17 +316,18 @@ impl CimLayer {
             .map_err(|error| io_error(error, Path::new("layout")))
     }
 
-    /// Merges the registry's changes with the parent's hives.
-    fn finish_child(&mut self, folder: &Path, parent: &str) -> Result<()> {
+    /// Merges the registry's changes with the hives of the parents, which
+    /// `mount` mounts, the topmost first.
+    fn finish_child(&self, mount: impl FnOnce() -> Result<Vec<MountedImage>>) -> Result<()> {
         if self.deltas.is_empty() {
             return Ok(());
         }
-        let parent = MountedImage::mount(folder, parent)?;
+        let parents = mount()?;
         for hive in &self.deltas {
             let name = format!(r"Hives\{hive}_BASE");
             let staged = |kind: &str| self.staging.path.join(format!("{hive}_{kind}"));
-            let (source, base) = (parent.path().join(&name), staged("BASE"));
-            std::fs::copy(&source, &base).map_err(|error| io_error(error, &source))?;
+            let base = staged("BASE");
+            copy_hive(&parents, &name, &base)?;
             let merged = Hive::open(&base)?.merge(&Hive::open(&staged("DELTA"))?)?;
             let path = staged("MERGED");
             merged.save(&path)?;
@@ -248,7 +339,7 @@ impl CimLayer {
                 .write_all(&contents)
                 .map_err(|error| io_error(error, Path::new(&name)))?;
         }
-        parent.dismount()
+        parents.into_iter().try_for_each(MountedImage::dismount)
     }
 }
 
@@ -267,21 +358,53 @@ pub fn import_layer(
         Some(parent) => ImageWriter::fork(folder, parent, name)?,
         None => ImageWriter::create(folder, name)?,
     };
-    let mut target = CimLayer {
-        image: Rc::new(RefCell::new(image)),
-        staging: Staging::new(&folder.join(name), "import")?,
-        has_parent: parent.is_some(),
-        added: HashSet::new(),
-        deltas: Vec::new(),
+    let staging = Staging::new(&folder.join(name), "import")?;
+    let parent = match parent {
+        Some(name) => Parent::Forked { folder, name },
+        None => Parent::None,
     };
-    let imported = import::unpack(archive, &mut target)?;
-    match parent {
-        Some(parent) => target.finish_child(folder, parent)?,
-        None => target.finish_base()?,
-    }
-    let image = Rc::into_inner(target.image).expect("unpacking is over");
-    image.into_inner().commit()?;
-    Ok(imported)
+    CimLayer::new(image, staging, parent).import(archive)
+}
+
+/// Imports the layer in `archive`, a tar or gzipped tar, into the new block
+/// image `image`, which is in a file. `parents` are the images of the layers
+/// below it, the topmost first, or empty for a base layer.
+///
+/// To run a container, merge the image of its topmost layer and all of
+/// `parents` with [`BlockImage::merge`], mount that, and give it to
+/// [`layer_data`]. An image with a single layer mounts as it is.
+///
+/// Not tested yet, see [`BlockImage`].
+pub fn import_block_layer(
+    image: &BlockImage,
+    parents: &[BlockImage],
+    archive: impl Read,
+) -> Result<ImportedLayer> {
+    import_block(image.create()?, image, parents, archive)
+}
+
+/// Like [`import_block_layer`], into an image whose contents are verified,
+/// see [`BlockImage::create_verified`]. The parents must be such images too.
+pub fn import_verified_block_layer(
+    image: &BlockImage,
+    parents: &[BlockImage],
+    archive: impl Read,
+) -> Result<ImportedLayer> {
+    import_block(image.create_verified()?, image, parents, archive)
+}
+
+fn import_block(
+    writer: ImageWriter,
+    image: &BlockImage,
+    parents: &[BlockImage],
+    archive: impl Read,
+) -> Result<ImportedLayer> {
+    let staging = Staging::new(image.path(), "import")?;
+    let parent = match parents {
+        [] => Parent::None,
+        parents => Parent::Merged(parents),
+    };
+    CimLayer::new(writer, staging, parent).import(archive)
 }
 
 /// Describes the mounted image of a container's topmost layer, to mount a
