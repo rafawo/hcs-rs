@@ -229,6 +229,15 @@ pub struct PortMappingPolicy {
 }
 
 /// A rule that allows or blocks traffic.
+///
+/// Once an endpoint has any rule, traffic that no rule allows is blocked, so
+/// add rules that allow the rest.
+///
+/// Rules do nothing for VMs, and containers in them, on NAT and transparent
+/// networks: HCN takes the rules, but [can't enforce them there]. Give a VM
+/// that must not reach something no network instead.
+///
+/// [can't enforce them there]: https://learn.microsoft.com/virtualization/windowscontainers/container-networking/network-isolation-security
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct AclPolicy {

@@ -181,6 +181,8 @@ fn runs_a_hyper_v_isolated_container() {
     let output = text(&output.stdout);
     assert!(output.starts_with("made in a VM"), "{output}");
     assert!(output.ends_with("base"), "{output}");
+    // It isn't in the network namespace of the others.
+    nat.check_unreachable(&third);
     third.close().unwrap();
 
     // It keeps the VM running.
@@ -259,6 +261,13 @@ fn runs_commands_in_a_linux_vm() {
     stdin.write_all(b"two\none\n").unwrap();
     let output = child.wait_with_output().unwrap();
     assert_eq!(text(&output.stdout), "one\ntwo");
+
+    // Without a network adapter it reaches nothing, but still answers.
+    let script = "ls -d /sys/class/net/*/device; ip route; wget -T 5 -O - http://1.1.1.1";
+    let output = vm.command("sh").args(["-c", script]).output().unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "");
+    assert!(text(&output.stderr).contains("unreachable"));
 
     vm.close().unwrap();
 }
