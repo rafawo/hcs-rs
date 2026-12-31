@@ -16,7 +16,7 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use winerror_rs::{Error, Result};
 
-use super::{Key, Resources, Undo, guest_request, image_share, in_guest};
+use super::{Key, Resources, Undo, guest_request, image_share, in_guest, on_host};
 use crate::error::{invalid, io_error};
 use crate::json::{host_path, to_value};
 use crate::schema::common::resources::{Layer, PathType};
@@ -24,7 +24,6 @@ use crate::schema::containers::resources::Storage;
 use crate::schema::layer_management::LayerData;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
-use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Scsi, VirtualPMemController, VirtualPMemDevice, VirtualPMemImageFormat,
 };
@@ -184,8 +183,8 @@ impl Resources {
         path: &Path,
         options: &DiskOptions,
     ) -> Result<(DiskSlot, Option<String>)> {
-        let key = Key::Host(path.to_owned());
-        self.start_attaching(&key)?;
+        let key = Key::host(path);
+        self.start_attaching(&key).await?;
         let first = self.undo.len();
         let attached = if options.unmounted {
             (self.add_disk(path, options).await?, None)
@@ -208,8 +207,8 @@ impl Resources {
         path: &Path,
         options: &PmemOptions,
     ) -> Result<(u8, String)> {
-        let key = Key::Host(path.to_owned());
-        self.start_attaching(&key)?;
+        let key = Key::host(path);
+        self.start_attaching(&key).await?;
         let first = self.undo.len();
         let attached = self.mount_pmem(path, options).await?.ok_or_else(|| {
             let what = match options.device {
@@ -238,17 +237,21 @@ impl Resources {
             read_only: options.read_only,
             ..Attachment::default()
         };
-        self.add(slot.resource_path(), to_value(&attachment), Value::Null)
-            .await?;
-        if self.machine.guest == Guest::Linux {
-            // Linux doesn't always notice that a disk is gone, and would use
-            // the old one when another disk gets its place.
-            self.undo.push(Undo::Request(in_guest(
+        let resource = slot.resource_path();
+        let add = on_host(ModifyRequestType::Add, &resource, to_value(&attachment));
+        let remove = on_host(ModifyRequestType::Remove, &resource, Value::Null);
+        // Linux doesn't always notice that a disk is gone, and would use the
+        // old one when another disk gets its place.
+        let unplug = (self.machine.guest == Guest::Linux).then(|| {
+            let settings = json!({ "Controller": slot.controller, "Lun": slot.lun });
+            in_guest(
                 ModifyRequestType::Remove,
                 ModifyResourceType::SCSIDevice,
-                json!({ "Controller": slot.controller, "Lun": slot.lun }),
-            )));
-        }
+                settings,
+            )
+        });
+        self.change(&add, [Some(remove), unplug].into_iter().flatten())
+            .await?;
         Ok(slot)
     }
 
@@ -322,33 +325,28 @@ impl Resources {
             let settings = json!({ "DeviceNumber": device, "MountPath": mount });
             guest_request(request_type, ModifyResourceType::VPMemDevice, settings)
         };
-        let mut request = ModifySettingRequest {
-            resource_path: format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}"),
-            settings: to_value(&VirtualPMemDevice {
-                host_path: host_path(path),
-                read_only: true,
-                image_format: if vhdx {
-                    VirtualPMemImageFormat::Vhdx
-                } else {
-                    VirtualPMemImageFormat::Vhd1
-                },
-                ..VirtualPMemDevice::default()
-            }),
-            guest_request: in_guest(ModifyRequestType::Add),
-            ..ModifySettingRequest::default()
+        let resource = format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}");
+        let settings = VirtualPMemDevice {
+            host_path: host_path(path),
+            read_only: true,
+            image_format: match vhdx {
+                true => VirtualPMemImageFormat::Vhdx,
+                false => VirtualPMemImageFormat::Vhd1,
+            },
+            ..VirtualPMemDevice::default()
         };
-        self.modify(&request).await?;
-        request.request_type = ModifyRequestType::Remove;
-        request.settings = Value::Null;
-        request.guest_request = in_guest(ModifyRequestType::Remove);
-        self.undo.push(Undo::Request(request));
+        let mut add = on_host(ModifyRequestType::Add, &resource, to_value(&settings));
+        add.guest_request = in_guest(ModifyRequestType::Add);
+        let mut remove = on_host(ModifyRequestType::Remove, &resource, Value::Null);
+        remove.guest_request = in_guest(ModifyRequestType::Remove);
+        self.change(&add, [remove]).await?;
         Ok(Some((device, mount)))
     }
 
     /// Mounts a read-only disk with drivers in a Linux guest, unless the
     /// caller did. Returns its path there.
     pub(in crate::utility_vm) async fn linux_drivers(&mut self, disk: &Path) -> Result<String> {
-        if let Some(path) = self.use_attached(disk)? {
+        if let Some(path) = self.use_attached(disk).await? {
             return Ok(path);
         }
         let options = DiskOptions {
@@ -378,7 +376,7 @@ impl Resources {
                 cache: None,
             });
         }
-        let root = match self.use_attached(sandbox.vhd())? {
+        let root = match self.use_attached(sandbox.vhd()).await? {
             Some(path) => path,
             None => {
                 let options = DiskOptions::default();
@@ -403,8 +401,8 @@ impl Resources {
     /// Mounts a layer in a Linux guest, unless a container or the caller did.
     /// Returns its path there.
     async fn linux_layer(&mut self, layer: &Path) -> Result<String> {
-        let key = Key::Host(layer.to_owned());
-        if self.start_sharing(&key) {
+        let key = Key::host(layer);
+        if self.start_sharing(&key).await {
             let first = self.undo.len();
             let path = match self.mount_pmem(layer, &PmemOptions::default()).await? {
                 Some((_, path)) => path,
@@ -418,11 +416,7 @@ impl Resources {
             };
             self.finish_sharing(&key, first, Some(path));
         }
-        let devices = self.machine.devices();
-        let shared = devices.shared.get(&key);
-        shared
-            .and_then(|shared| shared.path.clone())
-            .ok_or_else(|| super::not_mounted(layer))
+        self.shared_path(&key)
     }
 
     /// Makes `layers`, base first, and the disk `scratch` the file system of
@@ -440,7 +434,7 @@ impl Resources {
         for layer in layers.iter().rev() {
             mounted.push(json!({ "Path": self.linux_layer(layer).await? }));
         }
-        let scratch = match self.use_attached(scratch)? {
+        let scratch = match self.use_attached(scratch).await? {
             Some(path) => path,
             None => {
                 let options = DiskOptions {

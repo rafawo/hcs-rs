@@ -81,6 +81,27 @@ fn closed(why: &str) -> Error {
     )
 }
 
+/// Fails what waits for the guest, and what it is asked later.
+fn close(state: &Mutex<State>, why: &str) -> Error {
+    let error = closed(why);
+    let (calls, containers) = {
+        let mut state = lock(state);
+        state.closed.get_or_insert_with(|| error.clone());
+        (
+            core::mem::take(&mut state.calls),
+            core::mem::take(&mut state.containers),
+        )
+    };
+    for call in calls.into_values() {
+        call.set(Err(error.clone()));
+    }
+    // As when a VM stops, its containers are gone.
+    for exit in containers.into_values() {
+        exit.set(());
+    }
+    error
+}
+
 fn header(kind: u32, len: usize, id: u64) -> [u8; HEADER_LEN] {
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(&kind.to_le_bytes());
@@ -186,22 +207,7 @@ impl Bridge {
             .name("hcs-rs guest connection".to_owned())
             .spawn(move || {
                 let Err(why) = block_on(receive(reader, stop, &receiving));
-                let error = closed(&why);
-                let (calls, containers) = {
-                    let mut state = lock(&receiving);
-                    state.closed = Some(error.clone());
-                    (
-                        core::mem::take(&mut state.calls),
-                        core::mem::take(&mut state.containers),
-                    )
-                };
-                for call in calls.into_values() {
-                    call.set(Err(error.clone()));
-                }
-                // As when a VM stops, its containers are gone.
-                for exit in containers.into_values() {
-                    exit.set(());
-                }
+                close(&receiving, &why);
             })?;
         // The IDs differ from those of an earlier connection to this guest.
         let first = (Guid::new()?.to_u128() as u64 >> 2) | 1;
@@ -218,26 +224,29 @@ impl Bridge {
         request["ContainerId"] = id.into();
         request["ActivityId"] = Guid::new()?.to_string().into();
         let body = request.to_string();
-        let mut writer = lock(&self.writer);
-        let (writer, next) = &mut *writer;
-        let id = *next;
-        *next += 1;
         let reply = Reply::new();
-        {
-            let mut state = lock(&self.state);
-            if let Some(error) = &state.closed {
-                return Err(error.clone());
+        let written = {
+            let mut writer = lock(&self.writer);
+            let (writer, next) = &mut *writer;
+            let id = *next;
+            *next += 1;
+            {
+                let mut state = lock(&self.state);
+                if let Some(error) = &state.closed {
+                    return Err(error.clone());
+                }
+                state.calls.insert(id, reply.clone());
             }
-            state.calls.insert(id, reply.clone());
+            let mut message = header(REQUEST | call as u32, body.len(), id).to_vec();
+            message.extend_from_slice(body.as_bytes());
+            writer.write_all(&message)
+        };
+        match written {
+            Ok(()) => Ok(reply),
+            // The guest may have a part of it, and would take the next
+            // message for the rest.
+            Err(error) => Err(close(&self.state, &error.to_string())),
         }
-        // One write, so that messages don't mix.
-        let mut message = header(REQUEST | call as u32, body.len(), id).to_vec();
-        message.extend_from_slice(body.as_bytes());
-        if let Err(error) = writer.write_all(&message) {
-            lock(&self.state).calls.remove(&id);
-            return Err(closed(&error.to_string()));
-        }
-        Ok(reply)
     }
 
     /// Sends a request and waits for the response.

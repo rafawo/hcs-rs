@@ -21,6 +21,7 @@ mod nat;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::task::{Context, Waker};
 use std::time::Duration;
 
 use common::{nanoserver, temp_dir};
@@ -401,7 +402,8 @@ fn runs_linux_containers() {
     let layer = dir.join("changes.vhd");
     linux::import_layer(&layer, archive.as_slice()).unwrap();
 
-    // Two containers at once, which share the base layer.
+    // Two containers, which share the base layer. The second one is created
+    // while the first one attaches it.
     let start = |name: &str, layers: &[&Path]| {
         let scratch = dir.join(format!("{name}.vhdx"));
         storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
@@ -412,8 +414,11 @@ fn runs_linux_containers() {
         container.start().unwrap();
         container
     };
-    let two = start("two", &[&base, &layer]);
-    let three = start("three", &[&base]);
+    let (two, three) = std::thread::scope(|scope| {
+        let two = scope.spawn(|| start("two", &[&base, &layer]));
+        let three = start("three", &[&base]);
+        (two.join().unwrap(), three)
+    });
     let look = "cat /made.txt; stat -c %u:%g /made.txt; ls -d /etc/motd /srv";
     assert_eq!(run(&two, look), "made\n1:2");
     assert_eq!(run(&three, look), "/etc/motd\n/srv");
@@ -470,7 +475,13 @@ fn uses_what_was_attached() {
     // Its place and the file are taken.
     let taken = vm.disk(&scratch).controller(1).lun(5).attach();
     println!("{:?}", taken.unwrap_err());
-    println!("{:?}", vm.disk(&layer).attach().unwrap_err());
+    let same_layer = dir.join(".").join("ALPINE.vhd");
+    println!("{:?}", vm.disk(&same_layer).attach().unwrap_err());
+    // Nothing stays attached if this stops waiting.
+    let mut attach = Box::pin(vm.disk(&scratch).lun(9).attach_async());
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(attach.as_mut().poll(&mut context).is_pending());
+    drop(attach);
     let attached_scratch = vm
         .disk(&scratch)
         .format()
@@ -495,7 +506,7 @@ fn uses_what_was_attached() {
         .network_namespace(nat.namespace)
         .root_path("/scratch/root-of-one")
         .bundle_path("/run/bundle-of-one")
-        .create_in(&vm, &scratch, &[&layer])
+        .create_in(&vm, &scratch, &[&same_layer])
         .unwrap();
     container.start().unwrap();
 

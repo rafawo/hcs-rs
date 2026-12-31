@@ -14,7 +14,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use winerror_rs::{Error, Result, codes};
 
-use super::resources::{Undo, guest_request, read_only_share};
+use super::resources::{guest_request, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::computecore::block_on;
 use crate::json::to_value;
@@ -111,27 +111,26 @@ pub struct InstalledDrivers {
 
 impl Resources {
     async fn pci_device(&mut self, id: &Guid, device: &VirtualPciDevice) -> Result<()> {
-        let mut request = ModifySettingRequest {
+        let mut add = ModifySettingRequest {
             resource_path: format!("VirtualMachine/Devices/VirtualPci/{id}"),
             settings: to_value(device),
+            ..ModifySettingRequest::default()
+        };
+        let remove = ModifySettingRequest {
+            resource_path: add.resource_path.clone(),
+            request_type: ModifyRequestType::Remove,
             ..ModifySettingRequest::default()
         };
         // A Linux guest answers when the device showed up. A Windows guest
         // needs no request.
         if self.machine.guest == Guest::Linux {
-            request.guest_request = guest_request(
+            add.guest_request = guest_request(
                 ModifyRequestType::Add,
                 ModifyResourceType::VPCIDevice,
                 json!({ "VMBusGUID": id }),
             );
         }
-        self.modify(&request).await?;
-        self.undo.push(Undo::Request(ModifySettingRequest {
-            resource_path: request.resource_path,
-            request_type: ModifyRequestType::Remove,
-            ..ModifySettingRequest::default()
-        }));
-        Ok(())
+        self.change(&add, [remove]).await
     }
 }
 

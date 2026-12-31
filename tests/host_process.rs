@@ -24,6 +24,7 @@ use hcs_rs::container::{
 };
 use hcs_rs::layers::{LayerStore, StoredLayer};
 use hcs_rs::storage::MountedSandbox;
+use winerror_rs::codes;
 
 /// Nano Server, imported once for all tests.
 fn image() -> &'static StoredLayer {
@@ -119,11 +120,6 @@ fn runs_host_processes() {
         .output()
         .unwrap();
     assert_eq!(output.stdout.len(), 20_000 * 12);
-    let quoted = container.command("findstr").args(["/c:a&b", "NUL"]);
-    let quoted = quoted.output().unwrap();
-    println!("{quoted:?}");
-    // Nothing found, instead of a program `b` that doesn't exist.
-    assert!(quoted.stderr.is_empty());
     let status = container.command("no-such-program").status().unwrap();
     assert!(!status.success());
 
@@ -160,6 +156,125 @@ fn runs_host_processes() {
     assert!(!child.wait().unwrap().success());
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::remove_dir_all(&shared).unwrap();
+}
+
+#[test]
+#[ignore = "another test runs it in a container"]
+fn prints_its_arguments() {
+    println!();
+    println!("folder {:?}", std::env::current_dir().unwrap());
+    for argument in std::env::args() {
+        println!("argument {argument:?}");
+    }
+}
+
+/// Nothing in them may start another command, or change on the way.
+#[test]
+fn passes_arguments_as_they_are() {
+    let (dir, container) = create("host-arguments", HostProcessContainer::builder());
+    let folder = dir.join("a & b %PATH% ^");
+    std::fs::create_dir(&folder).unwrap();
+    let program = folder.join("print (1).exe");
+    std::fs::copy(std::env::current_exe().unwrap(), program).unwrap();
+    let arguments = [
+        r#"x" & echo injected & "y"#,
+        r#"say "a&b" | more > nul < nul"#,
+        "%PATH%",
+        "%PATH:a=b%",
+        "%PATH:a=b^%",
+        "%%PATH%%",
+        "100%",
+        "^",
+        "a^",
+        "!PATH!",
+        "( ) , ; = @ + ` ~ '",
+        "",
+        "two  words",
+        r"ends in\",
+        r#"\"\"#,
+        "ñ\t漢字",
+        "*",
+    ];
+    let command = || {
+        let command = container.command("print (1).exe");
+        command.current_dir(folder.to_str().unwrap())
+    };
+    let run = [
+        "--exact",
+        "prints_its_arguments",
+        "--ignored",
+        "--nocapture",
+    ];
+    let print = command().args(run).arg("--").args(arguments);
+    let output = print.output().unwrap();
+    println!("{output:?}");
+    assert!(output.status.success());
+    assert!(output.stderr.is_empty());
+    let output = text(&output.stdout);
+    let found = |name| {
+        output
+            .lines()
+            .filter_map(move |line| line.strip_prefix(name))
+    };
+    let expected = arguments.map(|argument| format!("{argument:?}"));
+    // After the program's name, the four of `run` and `--`.
+    let printed: Vec<_> = found("argument ").skip(6).collect();
+    assert_eq!(printed, expected);
+    let last = format!("{:?}", folder.file_name().unwrap());
+    let last = last.trim_start_matches('"');
+    assert!(found("folder ").all(|folder| folder.ends_with(last)));
+
+    // What can't be passed on.
+    for refused in [
+        command().arg("two\nlines"),
+        command().raw_arg("nul\0"),
+        command().current_dir("a\" & echo b"),
+        container.command("a\" & echo b"),
+        command().env("", "value"),
+        command().env("A=B", "value"),
+        command().env("A", "nul\0"),
+    ] {
+        assert_eq!(refused.status().unwrap_err().code(), codes::E_INVALIDARG);
+    }
+    container.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn kills_a_command_with_what_it_started() {
+    let (dir, container) = create("host-kill", HostProcessContainer::builder());
+    let ping = || {
+        let command = container.command("ping").args(["-t", "127.0.0.1"]);
+        let mut child = command.stdout(Stdio::Piped).spawn().unwrap();
+        // The cmd has started it once it writes something.
+        let stdout = child.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut [0; 8]).unwrap();
+        child
+    };
+    let wait_until_gone = |ids: &[u32]| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let runs = || container.process_ids().unwrap();
+        while runs().iter().any(|id| ids.contains(id)) {
+            assert!(Instant::now() < deadline, "{ids:?} still run");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let mut killed = ping();
+    let processes = container.process_ids().unwrap();
+    assert!(processes.len() >= 2, "{processes:?}");
+    let other = ping();
+    killed.kill().unwrap();
+    assert!(!killed.wait().unwrap().success());
+    wait_until_gone(&processes);
+    assert!(other.wait_timeout(Duration::ZERO).unwrap().is_none());
+
+    let processes = container.process_ids().unwrap();
+    other.kill().unwrap();
+    wait_until_gone(&processes);
+    // Nothing is left to stop.
+    other.kill().unwrap();
+    container.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

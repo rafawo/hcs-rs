@@ -199,7 +199,9 @@ impl GuestListener {
             let mut stream = listener.accept_async().await?;
             if let Some((_, mut log)) = self.log.take() {
                 // It ends when the VM does.
-                std::thread::spawn(move || io::copy(&mut stream, &mut log));
+                std::thread::Builder::new()
+                    .name("hcs-rs guest log".to_owned())
+                    .spawn(move || io::copy(&mut stream, &mut log))?;
             }
         }
         let stream = self.listener.accept_async().await?;
