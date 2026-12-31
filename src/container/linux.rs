@@ -23,7 +23,7 @@ use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
 use crate::json::to_json;
 use crate::schema;
-use crate::schema::responses::system::SystemExitStatus;
+use crate::schema::responses::system::{ProcessDetails, SystemExitStatus};
 use crate::utility_vm::{AssignedDevice, Guest, Resources, UtilityVm, oci_device};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
@@ -415,11 +415,7 @@ impl LinuxContainerBuilder {
         let document = to_json(&system);
         let system = ComputeSystem::create_async(&self.id, &document).await?;
         Ok(LinuxContainer {
-            container: Container {
-                id: self.id,
-                system: Some(system),
-                root: Some(Root::Vm(resources)),
-            },
+            container: Container::new(self.id, system, Root::Vm(resources)),
             env,
             stdin: self.stdin,
             stdout: self.stdout,
@@ -435,6 +431,10 @@ impl LinuxContainerBuilder {
 /// its disks, ignoring errors; call [`close`](Self::close) to see them. What
 /// the container changed stays on its scratch disk, which
 /// [`export_scratch`] makes into a layer.
+///
+/// How much processor time and memory it uses only the agent in the VM knows.
+/// HCS doesn't pass that on, but a program that talks with the agent itself
+/// gets it from [`GuestContainer::properties`].
 ///
 /// ```no_run
 /// # fn main() -> hcs_rs::Result<()> {
@@ -467,6 +467,7 @@ impl LinuxContainerBuilder {
 /// ```
 ///
 /// [`export_scratch`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/fn.export_scratch.html
+/// [`GuestContainer::properties`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/guest/struct.GuestContainer.html#method.properties
 pub struct LinuxContainer {
     container: Container,
     env: BTreeMap<String, String>,
@@ -535,6 +536,17 @@ impl LinuxContainer {
     /// starts in `/`.
     pub fn command(&self, program: &str) -> Command<'_> {
         Command::in_linux_container(self.system(), program, self.env.clone())
+    }
+
+    /// The processes in the container, also those that this program didn't
+    /// start. Only their IDs are known, which are those in the VM.
+    pub fn processes(&self) -> Result<Vec<ProcessDetails>> {
+        block_on(self.processes_async())
+    }
+
+    /// The processes, as [`processes`](Self::processes) returns.
+    pub async fn processes_async(&self) -> Result<Vec<ProcessDetails>> {
+        self.container.processes_async().await
     }
 
     /// The most memory the container can use from now on, in MiB.

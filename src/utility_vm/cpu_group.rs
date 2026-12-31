@@ -9,17 +9,16 @@
 //! [`CpuGroup`].
 
 use serde::Serialize;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
 use crate::Guid;
-use crate::computecore::{modify_service_settings, service_properties};
-use crate::json::{to_json, to_value};
+use crate::container::service;
+use crate::json::to_value;
 use crate::schema::processors::{
     CpuGroupConfig, CpuGroupConfigurations, CreateGroupOperation, DeleteGroupOperation,
     HostProcessorModificationRequest, ModifyServiceOperation, SetPropertyOperation,
 };
-use crate::schema::requests::service::{ModificationRequest, PropertyQuery, PropertyType};
-use crate::schema::responses::service::ServiceProperties;
+use crate::schema::requests::service::PropertyType;
 
 /// The codes hcsshim defines for `SetProperty`.
 const CAPACITY: u32 = 0x0001_0000;
@@ -48,12 +47,7 @@ fn modify(operation: ModifyServiceOperation, details: &impl Serialize) -> Result
         operation: Some(operation),
         operation_details: Some(to_value(details)),
     };
-    let request = ModificationRequest {
-        property_type: PropertyType::CpuGroup,
-        settings: to_value(&request),
-    };
-    let request = to_json(&request);
-    modify_service_settings(&request).map(drop)
+    service::modify(PropertyType::CpuGroup, &request)
 }
 
 impl CpuGroup {
@@ -87,21 +81,8 @@ impl CpuGroup {
 
     /// The host's groups.
     pub fn list() -> Result<Vec<CpuGroupConfig>> {
-        let query = PropertyQuery {
-            property_types: vec![PropertyType::CpuGroup],
-            ..PropertyQuery::default()
-        };
-        let query = to_json(&query);
-        let document = service_properties(Some(&query))?;
-        let parse = |document: &str| -> serde_json::Result<Vec<CpuGroupConfig>> {
-            let properties: ServiceProperties = serde_json::from_str(document)?;
-            let groups = properties.properties.into_iter().next();
-            let groups: CpuGroupConfigurations =
-                serde_json::from_value(groups.unwrap_or_else(|| serde_json::json!({})))?;
-            Ok(groups.cpu_groups)
-        };
-        parse(&document)
-            .map_err(|error| Error::with_detail(codes::E_FAIL, format!("{error} in {document}")))
+        let groups: CpuGroupConfigurations = service::property(PropertyType::CpuGroup)?;
+        Ok(groups.cpu_groups)
     }
 
     fn set_property(&self, code: u32, value: u32) -> Result<()> {

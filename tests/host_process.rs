@@ -11,40 +11,26 @@
 #![cfg(all(windows, feature = "containers", feature = "layers"))]
 
 mod common;
+#[path = "common/nano.rs"]
+mod nano;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use common::{nanoserver, temp_dir};
+use common::temp_dir;
 use hcs_rs::container::{
     Container, HostProcessContainer, HostProcessContainerBuilder, Output, Stdio,
 };
-use hcs_rs::layers::{LayerStore, StoredLayer};
 use hcs_rs::storage::MountedSandbox;
 use winerror_rs::codes;
 
-/// Nano Server, imported once for all tests.
-fn image() -> &'static StoredLayer {
-    static IMAGE: OnceLock<StoredLayer> = OnceLock::new();
-    IMAGE.get_or_init(|| {
-        let store = LayerStore::open(&temp_dir("host-layers")).unwrap();
-        let mut top = None;
-        for layer in nanoserver().layers() {
-            let diff_id = layer.diff_id().to_string();
-            let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
-            top = Some(imported.unwrap());
-        }
-        top.expect("Nano Server has layers")
-    })
-}
-
 fn mount(name: &str) -> (PathBuf, MountedSandbox) {
+    let (_, image) = nano::image();
     let dir = temp_dir(name);
-    let sandbox = image().create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
-    let mounted = sandbox.mount(&image().layer_data().unwrap()).unwrap();
+    let sandbox = image.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
+    let mounted = sandbox.mount(&image.layer_data().unwrap()).unwrap();
     (dir, mounted)
 }
 

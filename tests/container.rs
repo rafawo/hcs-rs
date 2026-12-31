@@ -11,42 +11,30 @@
 #![cfg(all(windows, feature = "containers", feature = "layers"))]
 
 mod common;
+#[path = "common/nano.rs"]
+mod nano;
 #[path = "common/nat.rs"]
 mod nat;
+#[cfg(feature = "sockets")]
+#[path = "common/socket.rs"]
+mod socket;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::time::Duration;
 
-use common::{nanoserver, temp_dir};
-use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
+use common::temp_dir;
+use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions, service_properties};
 use hcs_rs::container::{Container, ContainerBuilder, Stdio};
-use hcs_rs::layers::{LayerStore, StoredLayer};
 use hcs_rs::schema::containers::resources::Processor;
 use hcs_rs::storage::Sandbox;
 use nat::Nat;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Nano Server, imported once for all tests.
-fn image() -> &'static (LayerStore, StoredLayer) {
-    static IMAGE: OnceLock<(LayerStore, StoredLayer)> = OnceLock::new();
-    IMAGE.get_or_init(|| {
-        let store = LayerStore::open(&temp_dir("container-layers")).unwrap();
-        let mut top = None;
-        for layer in nanoserver().layers() {
-            let diff_id = layer.diff_id().to_string();
-            let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
-            top = Some(imported.unwrap());
-        }
-        (store, top.expect("Nano Server has layers"))
-    })
-}
-
 /// A running container, and what it runs on.
 fn start(name: &str, build: impl FnOnce(ContainerBuilder) -> ContainerBuilder) -> Running {
-    let (_, top) = image();
+    let (_, top) = nano::image();
     let dir = temp_dir(name);
     let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
     let mounted = sandbox.mount(&top.layer_data().unwrap()).unwrap();
@@ -118,6 +106,13 @@ fn runs_commands() {
     println!("{statistics:#?}");
     assert!(statistics.processor.total_runtime100ns > 0);
     assert!(statistics.memory.memory_usage_commit_bytes > 0);
+    let processes = container.processes().unwrap();
+    println!("{processes:#?}");
+    let started = |name: &str| {
+        let mut names = processes.iter().map(|process| &process.image_name);
+        names.any(|image| image.eq_ignore_ascii_case(name))
+    };
+    assert!(started("smss.exe"));
     container.set_memory_mb(768).unwrap();
     let half = Processor {
         maximum: Some(5000),
@@ -307,7 +302,7 @@ fn changes_become_a_layer() {
     running.container.close().unwrap();
     assert!(ComputeSystem::open(&id).is_err());
 
-    let (store, top) = image();
+    let (store, top) = nano::image();
     let layer = store.commit(&running.sandbox, top).unwrap();
     let made = std::fs::read(layer.path().join(r"Files\made.txt")).unwrap();
     assert_eq!(text(&made), "made in a container");
@@ -324,6 +319,65 @@ fn dropping_a_container_stops_it() {
     assert!(ComputeSystem::open(&id).is_err());
     // Nothing has the sandbox open any more.
     std::fs::remove_file(running.sandbox.vhd()).unwrap();
+}
+
+/// Windows takes the credentials of a service account, and forgets them with
+/// the container. Using them needs a domain, which this machine isn't in.
+#[test]
+fn has_credentials_while_it_lives() {
+    let domain = serde_json::json!({
+        "CmsPlugins": ["ActiveDirectory"],
+        "DomainJoinConfig": {
+            "Sid": "S-1-5-21-702590844-1001920913-2680819671",
+            "MachineAccountName": "webapp01",
+            "Guid": "56d9b66c-d746-4f87-bd26-26760cfdca2e",
+            "DnsTreeName": "contoso.com",
+            "DnsName": "contoso.com",
+            "NetBiosName": "CONTOSO",
+        },
+        "ActiveDirectoryConfig": {
+            "GroupManagedServiceAccounts": [
+                { "Name": "webapp01", "Scope": "contoso.com" },
+                { "Name": "webapp01", "Scope": "CONTOSO" },
+            ],
+        },
+    });
+    let running = start("credentials", |builder| {
+        builder.credential_spec(&domain.to_string())
+    });
+    let id = running.container.id().to_owned();
+    let known = || {
+        let query = r#"{"PropertyTypes":["ContainerCredentialGuard"]}"#;
+        service_properties(Some(query)).unwrap().contains(&id)
+    };
+    assert!(known());
+    let output = running.container.command("cmd").args(["/c", "ver"]);
+    assert!(output.output().unwrap().status.success());
+    running.container.close().unwrap();
+    assert!(!known());
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// A program on the host connects to one in a container.
+#[test]
+#[cfg(feature = "sockets")]
+fn answers_on_a_hyper_v_socket() {
+    use hcs_rs::schema::hvsocket::HvSocketSystemConfig;
+
+    let host = temp_dir("socket-program");
+    socket::copy_program(&host);
+    let running = start("socket", |builder| {
+        let builder = builder.map_directory(&host, r"C:\test", true);
+        builder.configure(|container| {
+            container.hvsocket.config = Some(HvSocketSystemConfig {
+                service_table: [(socket::SERVICE, socket::config())].into(),
+                ..HvSocketSystemConfig::default()
+            });
+        })
+    });
+    socket::check(&running.container);
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
 /// A program in a container and one on the host talk over a named pipe.

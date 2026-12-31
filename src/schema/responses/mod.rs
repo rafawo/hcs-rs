@@ -9,5 +9,6 @@
 //! What HCS returns.
 
 pub mod attribution;
+pub mod control_group;
 pub mod service;
 pub mod system;

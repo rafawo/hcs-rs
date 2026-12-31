@@ -118,12 +118,13 @@ Awaiting HCS calls needs neither `async` nor `tokio`: every call that takes time
 
 CI runs the crate on Windows Server 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested.
 
-A few features need hardware or a Windows version that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and only the documents they write are checked:
+A few features need hardware, a Windows version or a domain that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and only the documents they write are checked:
 
 - CPU groups (`CpuGroup`), and changing the processor limits of a running VM.
 - PCI devices in VMs (`UtilityVm::assign_device`).
 - Confidential VMs (`utility_vm::confidential`).
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
+- Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
 
 [docs/ARCHITECTURE.md](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md) says how the crate is built and tested.
 
@@ -183,12 +184,14 @@ Containers and VMs (feature `containers`):
 - `Container` runs Windows containers, process isolated or in a VM. Its commands work like `std::process::Command`, with pipes or a console.
 - `UtilityVm` runs Windows VMs from an image's files, and Linux VMs from a kernel and an initrd. Commands run in the VM itself too.
 - `LinuxContainer` runs Linux containers in a Linux VM.
-- `HostProcessContainer` runs programs of an image on the host, in a job object with limits. Needs Windows Server 2022.
-- Limits on memory, processors and storage, some of which can change while the container or VM runs, and statistics.
+- `HostProcessContainer` runs programs of an image on the host, in a job object with limits. Needs Windows Server 2022. `ContainerBuilder::host_process` does the same in a VM with Windows Server 2025.
+- Limits on memory, processors and storage, some of which can change while the container or VM runs, and statistics. Containers list their processes.
 - VMs can be paused, saved to a file and restored, cloned from a template, and moved to another host while they run.
 - Disks, persistent memory, shares and network adapters can be attached to a running VM by hand, with `UtilityVm::disk`, `pmem`, `share` and `network`. Containers use what is there, and attach the rest.
+- Programs on the host reach those in a VM or a Windows container over Hyper-V sockets: `socket_id` has the address, and `UtilityVm::set_socket_service` says who can use a service.
+- Windows containers can act as a group managed service account, with `ContainerBuilder::credential_spec`.
 - CPU groups, and PCI devices of the host in VMs. Not tested, see [What is tested](#what-is-tested).
-- New feature `guest`: runs commands and containers through the agent in a VM, without HCS in between.
+- New feature `guest`: runs commands and containers through the agent in a VM, without HCS in between. It also has the statistics of Linux containers, which HCS doesn't pass on.
 - New feature `confidential`: confidential VMs (AMD SEV-SNP) and their security policies. Not tested either.
 
 Images and layers:

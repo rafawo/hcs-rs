@@ -34,6 +34,8 @@
 //! # Ok::<(), std::io::Error>(())
 //! ```
 
+#[cfg(feature = "containers")]
+mod address_info;
 mod hvsocket;
 mod named_pipe;
 
@@ -48,6 +50,8 @@ use windows_sys::Win32::System::Threading::{
 
 use crate::sync::{Promise, lock};
 
+#[cfg(feature = "containers")]
+pub(crate) use address_info::ContainerAddress;
 pub use hvsocket::{HvSocketAddr, HvSocketListener, HvSocketStream, vm_id, vsock_service_id};
 pub use named_pipe::{NamedPipeListener, NamedPipeOptions, NamedPipeStream};
 

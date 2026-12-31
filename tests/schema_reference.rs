@@ -464,7 +464,19 @@ fn fields_that_only_hcsshim_has_round_trip() {
         "Id": "a container",
         "SystemType": "Container",
         "SystemGUID": id,
-        "LCOWMetrics": { "memory": { "usage": { "usage": 4096 } } },
+        "LCOWMetrics": {
+            "pids": { "current": 2, "limit": 100 },
+            "cpu": {
+                "usage": { "total": 30, "kernel": 10, "user": 20, "per_cpu": [10, 20] },
+                "throttling": { "periods": 3, "throttled_periods": 1, "throttled_time": 5 },
+            },
+            "memory": {
+                "rss": 4096,
+                "usage": { "limit": 65536, "usage": 8192, "max": 16384, "failcnt": 1 },
+            },
+            "memory_oom_control": { "oom_kill": 1 },
+            "hugetlb": [{ "pagesize": "2MB", "usage": 2097152 }],
+        },
     });
 
     let read = round_trip::<hcs_rs::schema::Container>(&container);
