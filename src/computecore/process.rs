@@ -30,6 +30,8 @@ use crate::handle::{Borrowed, RawHcsHandle};
 /// [`ComputeSystem::open_process`]: super::ComputeSystem::open_process
 pub struct Process {
     handle: HCS_PROCESS,
+    /// Whether to close the handle.
+    owned: bool,
     events: Events,
 }
 
@@ -71,20 +73,21 @@ impl Process {
     /// started with them.
     pub fn info(&self) -> Result<ProcessInfo> {
         let operation = Operation::new()?;
-        // SAFETY: both handles are open.
-        check(unsafe { ffi::HcsGetProcessInfo(self.handle, operation.start()?) }?)?;
+        self.info_with(&operation)?;
         Ok(operation.wait_with_process_info(None)?.0)
     }
 
     /// Resolves to what [`info`](Self::info) returns.
     pub async fn info_async(&self) -> Result<ProcessInfo> {
-        let info = OperationFuture::start(|operation| {
-            // SAFETY: both handles are open.
-            check(unsafe { ffi::HcsGetProcessInfo(self.handle, operation.start()?) }?)
-        })?
-        .with_process_info()
-        .await?;
-        Ok(info.0)
+        let info = OperationFuture::start(|operation| self.info_with(operation))?;
+        Ok(info.with_process_info().await?.0)
+    }
+
+    /// Starts asking for what [`info`](Self::info) returns on `operation`,
+    /// which has it in [`Operation::wait_with_process_info`].
+    pub fn info_with(&self, operation: &Operation) -> Result<()> {
+        // SAFETY: both handles are open.
+        operation.run(|operation| unsafe { ffi::HcsGetProcessInfo(self.handle, operation) })
     }
 
     /// The process's properties, as a `ProcessStatus` document. `query` is a
@@ -105,9 +108,9 @@ impl Process {
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::optional(query);
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
-        check(unsafe {
-            ffi::HcsGetProcessProperties(self.handle, operation.start()?, query.as_ptr())
-        }?)
+        operation.run(|operation| unsafe {
+            ffi::HcsGetProcessProperties(self.handle, operation, query.as_ptr())
+        })
     }
 
     /// Changes the process with a `ProcessModifyRequest` document, for
@@ -130,7 +133,9 @@ impl Process {
     pub fn modify_with(&self, operation: &Operation, settings: &str) -> Result<()> {
         let settings = WideArg::new(settings);
         // SAFETY: both handles are open and `settings` is NUL-terminated.
-        check(unsafe { ffi::HcsModifyProcess(self.handle, operation.start()?, settings.as_ptr()) }?)
+        operation.run(|operation| unsafe {
+            ffi::HcsModifyProcess(self.handle, operation, settings.as_ptr())
+        })
     }
 
     /// Waits for the process to exit, forever if `timeout` is `None`, and
@@ -187,12 +192,12 @@ impl Process {
     ///
     /// A callback set with [`set_callback`](Self::set_callback) keeps
     /// firing until then, and what it captures is never freed.
-    pub fn into_raw(self) -> RawHcsHandle {
-        let mut this = core::mem::ManuallyDrop::new(self);
+    pub fn into_raw(mut self) -> RawHcsHandle {
         // HCS may call back for as long as the handle is open, so the
         // callback stays registered on purpose.
-        this.events.keep();
-        this.handle
+        self.events.keep();
+        self.owned = false;
+        self.handle
     }
 
     /// Takes ownership of a process handle.
@@ -202,8 +207,13 @@ impl Process {
     /// `handle` must be an open `HCS_PROCESS` that nobody else owns. It is
     /// closed on drop.
     pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
+        Self::from_handle(handle, true)
+    }
+
+    fn from_handle(handle: HCS_PROCESS, owned: bool) -> Self {
         Self {
             handle,
+            owned,
             events: Events::default(),
         }
     }
@@ -216,19 +226,24 @@ impl Process {
 
     /// A view of a process handle the caller doesn't own.
     ///
+    /// Waiting for the exit with
+    /// [`wait_for_exit_async`](Self::wait_for_exit_async) uses up the one
+    /// callback that HCS allows for the handle, also for its owner and for
+    /// later views.
+    ///
     /// # Safety
     ///
     /// `handle` must be an open `HCS_PROCESS` that stays open for `'a`.
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
-        Borrowed::new(Self {
-            handle,
-            events: Events::default(),
-        })
+        Borrowed::new(Self::from_handle(handle, false))
     }
 }
 
 impl Drop for Process {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         // SAFETY: the handle is open and owned by `self`. HCS doesn't call a
         // handle's callback once `HcsCloseProcess` has returned.
         let closed = unsafe { ffi::HcsCloseProcess(self.handle) }.is_ok();

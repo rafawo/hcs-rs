@@ -22,7 +22,7 @@ use winutils_rs::wide;
 
 use super::operation::Operation;
 use crate::handle::Borrowed;
-use crate::sync::{Promise, Registry, lock};
+use crate::sync::{Promise, Registration, Registry, lock};
 
 /// What an [`Event`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,7 +117,7 @@ impl Event<'_> {
 type EventFn = Box<dyn FnMut(&Event<'_>) + Send + 'static>;
 
 /// A registered event callback.
-struct EventContext {
+pub(crate) struct EventContext {
     callback: Mutex<EventFn>,
     /// For an operation's notifications: unregister after the completion
     /// event, the last one the operation reports.
@@ -127,39 +127,18 @@ struct EventContext {
 /// Every live event callback.
 static LIVE: Registry<EventContext> = Registry::new();
 
-/// An event callback in [`LIVE`]. Dropping it unregisters the callback.
-pub(crate) struct Registration {
-    key: usize,
-}
-
-impl Registration {
-    pub(crate) fn new<F>(callback: F, release_on_completion: bool) -> Self
-    where
-        F: FnMut(&Event<'_>) + Send + 'static,
-    {
-        let key = LIVE.insert(EventContext {
-            callback: Mutex::new(Box::new(callback)),
-            release_on_completion,
-        });
-        Self { key }
-    }
-
-    /// The context value to give HCS with [`event_callback`].
-    pub(crate) fn context(&self) -> *const c_void {
-        self.key as *const c_void
-    }
-
-    /// Keeps the callback registered after this value is gone: until the
-    /// completion event for an operation's notifications, or for good.
-    pub(crate) fn keep(self) {
-        core::mem::forget(self);
-    }
-}
-
-impl Drop for Registration {
-    fn drop(&mut self) {
-        LIVE.remove(self.key);
-    }
+/// Registers `callback`. Its context goes to HCS with [`event_callback`].
+pub(crate) fn register_callback<F>(
+    callback: F,
+    release_on_completion: bool,
+) -> Registration<EventContext>
+where
+    F: FnMut(&Event<'_>) + Send + 'static,
+{
+    LIVE.register(EventContext {
+        callback: Mutex::new(Box::new(callback)),
+        release_on_completion,
+    })
 }
 
 /// The events of a compute system or process handle. HCS allows one callback
@@ -167,8 +146,11 @@ impl Drop for Registration {
 /// share it. It is registered when the first of them needs it.
 #[derive(Default)]
 pub(crate) struct Events {
-    registered: Mutex<Option<(Registration, EventOptions)>>,
+    registered: Mutex<Option<(Registration<EventContext>, EventOptions)>>,
     shared: Arc<SharedEvents>,
+    /// Whether the caller set a callback. Unlike the callback itself, this
+    /// can be read while the callback runs.
+    has_callback: bool,
 }
 
 struct SharedEvents {
@@ -227,7 +209,7 @@ impl Events {
             ));
         }
         let shared = Arc::clone(&self.shared);
-        let registration = Registration::new(move |event| shared.dispatch(event), false);
+        let registration = register_callback(move |event| shared.dispatch(event), false);
         register(options, registration.context())?;
         *registered = Some((registration, options));
         Ok(())
@@ -243,21 +225,22 @@ impl Events {
     where
         F: FnMut(&Event<'_>) + Send + 'static,
     {
-        if self.has_callback() {
+        if self.has_callback {
             return Err(Error::new(
                 codes::HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET,
             ));
         }
         *lock(&self.shared.callback) = Some(Box::new(callback));
         let result = self.register(options, register);
-        if result.is_err() {
+        self.has_callback = result.is_ok();
+        if !self.has_callback {
             *lock(&self.shared.callback) = None;
         }
         result
     }
 
     pub(crate) fn has_callback(&self) -> bool {
-        lock(&self.shared.callback).is_some()
+        self.has_callback
     }
 
     /// Waits for the exit event. The event may have come before HCS had a
@@ -332,9 +315,8 @@ pub(crate) unsafe extern "system" fn event_callback(
     if event.is_null() {
         return;
     }
-    let key = context as usize;
-    // An unknown key is a callback that was already unregistered.
-    let Some(entry) = LIVE.get(key) else {
+    // Nothing is found for a callback that was already unregistered.
+    let Some(entry) = LIVE.get(context) else {
         return;
     };
     // SAFETY: HCS passes a valid event for the duration of the call.
@@ -354,7 +336,7 @@ pub(crate) unsafe extern "system" fn event_callback(
         let _ = catch_unwind(AssertUnwindSafe(|| callback(&event)));
     }
     if entry.release_on_completion && kind == EventKind::OperationCallback {
-        LIVE.remove(key);
+        drop(LIVE.take(context));
     }
 }
 

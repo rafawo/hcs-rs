@@ -121,9 +121,9 @@ pub(crate) fn timeout_ms(timeout: Option<Duration>) -> u32 {
     const INFINITE: u32 = u32::MAX;
     match timeout {
         None => INFINITE,
-        Some(timeout) => {
-            u32::try_from(timeout.as_millis()).map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
-        }
+        // Rounded up, so that a short timeout still waits.
+        Some(timeout) => u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
+            .map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1)),
     }
 }
 
@@ -134,6 +134,10 @@ pub(crate) fn null_handle(function: &str) -> Error {
 
 /// The pointer to pass for a GUID; valid while `id` is.
 pub(crate) fn raw_guid(id: &Guid) -> *const GUID {
+    const {
+        assert!(size_of::<Guid>() == size_of::<GUID>());
+        assert!(align_of::<Guid>() == align_of::<GUID>());
+    }
     // `Guid` is `#[repr(C)]` with the same fields as `GUID`.
     (id as *const Guid).cast()
 }
@@ -149,5 +153,26 @@ pub(crate) fn check_bool(result: BOOL) -> Result<()> {
     match result {
         0 => Err(Error::from_last_error()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeouts_round_up() {
+        for (timeout, expected) in [
+            (None, u32::MAX),
+            (Some(Duration::ZERO), 0),
+            (Some(Duration::from_nanos(1)), 1),
+            (Some(Duration::from_millis(7)), 7),
+            (Some(Duration::from_micros(7001)), 8),
+            // Only `None` waits forever.
+            (Some(Duration::from_millis(u32::MAX.into())), u32::MAX - 1),
+            (Some(Duration::MAX), u32::MAX - 1),
+        ] {
+            assert_eq!(timeout_ms(timeout), expected, "{timeout:?}");
+        }
     }
 }

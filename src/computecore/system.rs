@@ -43,6 +43,8 @@ pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
 /// that field, a drop only closes the handle and the system keeps running.
 pub struct ComputeSystem {
     handle: HCS_SYSTEM,
+    /// Whether to close the handle.
+    owned: bool,
     events: Events,
 }
 
@@ -81,7 +83,9 @@ macro_rules! options_call {
             let options = WideArg::optional(options);
             // SAFETY: both handles are open and `options` is null or
             // NUL-terminated.
-            check(unsafe { ffi::$function(self.$handle, operation.start()?, options.as_ptr()) }?)
+            operation.run(|operation| unsafe {
+                ffi::$function(self.$handle, operation, options.as_ptr())
+            })
         }
 
         $(#[$doc])*
@@ -127,16 +131,16 @@ impl ComputeSystem {
         // SAFETY: the strings are NUL-terminated, the operation is open, a
         // null security descriptor means the default one, and `handle`
         // receives the new handle.
-        check(unsafe {
+        operation.run(|operation| unsafe {
             ffi::HcsCreateComputeSystem(
                 id.as_ptr(),
                 configuration.as_ptr(),
-                operation.start()?,
+                operation,
                 core::ptr::null(),
                 &mut handle,
             )
-        }?)?;
-        Ok(Self::owned(handle))
+        })?;
+        Ok(Self::from_handle(handle, true))
     }
 
     /// Starts creating a compute system in the namespace `namespace` on
@@ -152,17 +156,17 @@ impl ComputeSystem {
         let configuration = WideArg::new(configuration);
         let mut handle = core::ptr::null_mut();
         // SAFETY: as in `create_with`; null options mean the defaults.
-        check(unsafe {
+        operation.run(|operation| unsafe {
             ffi::HcsCreateComputeSystemInNamespace(
                 namespace.as_ptr(),
                 id.as_ptr(),
                 configuration.as_ptr(),
-                operation.start()?,
+                operation,
                 core::ptr::null(),
                 &mut handle,
             )
-        }?)?;
-        Ok(Self::owned(handle))
+        })?;
+        Ok(Self::from_handle(handle, true))
     }
 
     /// Opens the existing compute system `id`.
@@ -171,7 +175,7 @@ impl ComputeSystem {
         let mut handle = core::ptr::null_mut();
         // SAFETY: `id` is NUL-terminated and `handle` receives the handle.
         check(unsafe { ffi::HcsOpenComputeSystem(id.as_ptr(), GENERIC_ALL, &mut handle) }?)?;
-        Ok(Self::owned(handle))
+        Ok(Self::from_handle(handle, true))
     }
 
     /// Opens the existing compute system `id` in the namespace `namespace`.
@@ -189,7 +193,7 @@ impl ComputeSystem {
                 &mut handle,
             )
         }?)?;
-        Ok(Self::owned(handle))
+        Ok(Self::from_handle(handle, true))
     }
 
     /// Lists the compute systems the caller can see, as a JSON array of
@@ -212,7 +216,8 @@ impl ComputeSystem {
     pub fn enumerate_with(operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::new(query.unwrap_or("{}"));
         // SAFETY: `query` is NUL-terminated and the operation is open.
-        check(unsafe { ffi::HcsEnumerateComputeSystems(query.as_ptr(), operation.start()?) }?)
+        operation
+            .run(|operation| unsafe { ffi::HcsEnumerateComputeSystems(query.as_ptr(), operation) })
     }
 
     /// Lists the compute systems in the namespace `namespace`, as
@@ -222,13 +227,13 @@ impl ComputeSystem {
         let namespace = WideArg::new(namespace);
         let query = WideArg::new(query.unwrap_or("{}"));
         // SAFETY: the strings are NUL-terminated and the operation is open.
-        check(unsafe {
+        operation.run(|operation| unsafe {
             ffi::HcsEnumerateComputeSystemsInNamespace(
                 namespace.as_ptr(),
                 query.as_ptr(),
-                operation.start()?,
+                operation,
             )
-        }?)?;
+        })?;
         operation.wait(None)
     }
 
@@ -365,9 +370,9 @@ impl ComputeSystem {
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::optional(query);
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
-        check(unsafe {
-            ffi::HcsGetComputeSystemProperties(self.handle, operation.start()?, query.as_ptr())
-        }?)
+        operation.run(|operation| unsafe {
+            ffi::HcsGetComputeSystemProperties(self.handle, operation, query.as_ptr())
+        })
     }
 
     /// Changes the running compute system with a `ModifySettingRequest`
@@ -398,14 +403,9 @@ impl ComputeSystem {
         let identity = identity.map_or(core::ptr::null_mut(), |handle| handle.as_raw_handle());
         // SAFETY: the handles are open (or the identity is null) and the
         // configuration is NUL-terminated.
-        check(unsafe {
-            ffi::HcsModifyComputeSystem(
-                self.handle,
-                operation.start()?,
-                configuration.as_ptr(),
-                identity,
-            )
-        }?)
+        operation.run(|operation| unsafe {
+            ffi::HcsModifyComputeSystem(self.handle, operation, configuration.as_ptr(), identity)
+        })
     }
 
     /// Waits for the compute system to stop, forever if `timeout` is
@@ -494,15 +494,15 @@ impl ComputeSystem {
         // SAFETY: both handles are open, the parameters are NUL-terminated,
         // a null security descriptor means the default, and `process`
         // receives the handle.
-        check(unsafe {
+        operation.run(|operation| unsafe {
             ffi::HcsCreateProcess(
                 self.handle,
                 parameters.as_ptr(),
-                operation.start()?,
+                operation,
                 core::ptr::null(),
                 &mut process,
             )
-        }?)?;
+        })?;
         // SAFETY: HCS returned a new process handle the caller owns.
         Ok(unsafe { Process::from_raw(process) })
     }
@@ -516,9 +516,10 @@ impl ComputeSystem {
         Ok(unsafe { Process::from_raw(process) })
     }
 
-    fn owned(handle: HCS_SYSTEM) -> Self {
+    fn from_handle(handle: HCS_SYSTEM, owned: bool) -> Self {
         Self {
             handle,
+            owned,
             events: Events::default(),
         }
     }
@@ -528,12 +529,12 @@ impl ComputeSystem {
     ///
     /// A callback set with [`set_callback`](Self::set_callback) keeps
     /// firing until then, and what it captures is never freed.
-    pub fn into_raw(self) -> RawHcsHandle {
-        let mut this = core::mem::ManuallyDrop::new(self);
+    pub fn into_raw(mut self) -> RawHcsHandle {
         // HCS may call back for as long as the handle is open, so the
         // callback stays registered on purpose.
-        this.events.keep();
-        this.handle
+        self.events.keep();
+        self.owned = false;
+        self.handle
     }
 
     /// Takes ownership of a compute system handle.
@@ -543,7 +544,7 @@ impl ComputeSystem {
     /// `handle` must be an open `HCS_SYSTEM` that nobody else owns. It is
     /// closed on drop.
     pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
-        Self::owned(handle)
+        Self::from_handle(handle, true)
     }
 
     /// The raw handle, for a call this crate doesn't wrap. `self` keeps
@@ -554,17 +555,25 @@ impl ComputeSystem {
 
     /// A view of a compute system handle the caller doesn't own.
     ///
+    /// Waiting for the exit with
+    /// [`wait_for_exit_async`](Self::wait_for_exit_async) uses up the one
+    /// callback that HCS allows for the handle, also for its owner and for
+    /// later views.
+    ///
     /// # Safety
     ///
     /// `handle` must be an open `HCS_SYSTEM` that stays open for `'a`.
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
-        Borrowed::new(Self::owned(handle))
+        Borrowed::new(Self::from_handle(handle, false))
     }
 }
 
 impl Drop for ComputeSystem {
     /// Closes the handle. See [Closing the last handle](ComputeSystem#closing-the-last-handle).
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         // SAFETY: the handle is open and owned by `self`. HCS doesn't call
         // a handle's callback once `HcsCloseComputeSystem` has returned.
         let closed = unsafe { ffi::HcsCloseComputeSystem(self.handle) }.is_ok();

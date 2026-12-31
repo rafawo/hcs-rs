@@ -190,16 +190,14 @@ impl Output {
     pub(super) fn write(&mut self, bytes: &[u8], what: &str) -> Result<()> {
         match self {
             Self::Restore(stream) => stream.write(bytes, what),
-            Self::Raw(file) => file
-                .write_all(bytes)
-                .map_err(|error| io_error(&error, what)),
+            Self::Raw(file) => file.write_all(bytes).map_err(|error| io_error(error, what)),
             #[cfg(feature = "cimfs")]
             Self::Image { image, name, copy } => {
                 let mut written = image.borrow_mut().write_all(bytes);
                 if let Some(copy) = copy {
                     written = written.and_then(|()| copy.write_all(bytes));
                 }
-                written.map_err(|error| io_error(&error, name))
+                written.map_err(|error| io_error(error, name))
             }
         }
     }
@@ -320,7 +318,7 @@ pub(super) trait Target {
 }
 
 pub(super) fn archive_error(error: io::Error) -> Error {
-    io_error(&error, "could not read the layer archive")
+    io_error(error, "could not read the layer archive")
 }
 
 pub(super) fn format_error(name: &str, error: FormatError) -> Error {

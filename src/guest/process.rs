@@ -8,8 +8,8 @@
 
 //! Processes that a guest's agent runs.
 
-use core::future::poll_fn;
-use core::pin::pin;
+use core::future::{Future, poll_fn};
+use core::pin::{Pin, pin};
 use core::task::Poll;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -94,6 +94,7 @@ impl GuestProcess {
         settings[relay_name] = relay;
         let request = json!({ "Settings": settings });
         let reply = guest.bridge.send(Call::Execute, container, request)?;
+        let mut reply = reply.wait();
 
         // The guest connects before or after it answers. A process that
         // doesn't start may leave some unconnected, so a failure ends this.
@@ -105,7 +106,7 @@ impl GuestProcess {
         let mut response = None;
         poll_fn(|context| {
             if response.is_none() {
-                if let Poll::Ready(reply) = reply.poll(context) {
+                if let Poll::Ready(reply) = Pin::new(&mut reply).poll(context) {
                     response = Some(reply?);
                 }
             }

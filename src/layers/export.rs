@@ -398,7 +398,7 @@ impl<W: Write> Export<W> {
 }
 
 fn archive_error(error: io::Error) -> Error {
-    crate::error::io_error(&error, "could not write the layer archive")
+    crate::error::io_error(error, "could not write the layer archive")
 }
 
 /// Copies as much of `name` as fits. A PAX record has the whole name when

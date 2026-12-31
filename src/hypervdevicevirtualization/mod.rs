@@ -80,6 +80,7 @@
 mod device;
 mod instance;
 
+use core::any::Any;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
@@ -198,10 +199,12 @@ bitflags::bitflags! {
 /// [`DeviceInstance`]s they get, can be used from any thread.
 pub struct DeviceHost {
     handle: RawHcsHandle,
+    /// Whether to tear the host down.
+    owned: bool,
     state: Arc<instance::HostState>,
     /// The devices' contexts. HDV calls into them until the host is torn
     /// down, so they are freed only after that.
-    devices: RefCell<Vec<Box<dyn device::AnySlot>>>,
+    devices: RefCell<Vec<Arc<dyn Any>>>,
     _same_thread: PhantomData<*const ()>,
 }
 
@@ -213,7 +216,7 @@ impl DeviceHost {
         // SAFETY: the system handle is open while `system` lives, and
         // `handle` is a valid out pointer.
         check(unsafe { HdvInitializeDeviceHost(system.as_raw(), &mut handle) }?)?;
-        Ok(Self::owned(handle))
+        Ok(Self::from_handle(handle, true))
     }
 
     /// [`initialize`](Self::initialize) with options
@@ -223,7 +226,7 @@ impl DeviceHost {
         let mut handle = core::ptr::null_mut();
         // SAFETY: as in `initialize`.
         check(unsafe { HdvInitializeDeviceHostEx(system.as_raw(), flags.bits(), &mut handle) }?)?;
-        Ok(Self::owned(handle))
+        Ok(Self::from_handle(handle, true))
     }
 
     /// Starts a device host that a proxy in another process associates with
@@ -240,12 +243,13 @@ impl DeviceHost {
         check(unsafe {
             proxy::HdvInitializeDeviceHostForProxy(raw_guid(vm_id), proxy, &mut handle)
         }?)?;
-        Ok(Self::owned(handle))
+        Ok(Self::from_handle(handle, true))
     }
 
-    fn owned(handle: RawHcsHandle) -> Self {
+    fn from_handle(handle: RawHcsHandle, owned: bool) -> Self {
         Self {
             handle,
+            owned,
             state: Arc::new(instance::HostState::default()),
             devices: RefCell::new(Vec::new()),
             _same_thread: PhantomData,
@@ -266,8 +270,8 @@ impl DeviceHost {
         let slot = device::Slot::new(device);
         let mut handle = core::ptr::null_mut();
         // SAFETY: the interface table and the context live in `slot`, which
-        // is boxed and kept until after the host is torn down. The IDs and
-        // the out pointer are valid for the call.
+        // stays in place and is kept until after the host is torn down. The
+        // IDs and the out pointer are valid for the call.
         check(unsafe {
             HdvCreateDeviceInstance(
                 self.handle,
@@ -280,7 +284,7 @@ impl DeviceHost {
             )
         }?)?;
         let instance = DeviceInstance::new(handle, self.state.clone());
-        device::AnySlot::set_instance(&*slot, instance.clone());
+        slot.set_instance(instance.clone());
         self.devices.borrow_mut().push(slot);
         Ok(instance)
     }
@@ -289,13 +293,11 @@ impl DeviceHost {
     /// down later with `HdvTeardownDeviceHost`, on this thread.
     ///
     /// The devices created through `self` are never freed, since HDV can
-    /// call them for as long as the host exists.
-    pub fn into_raw(self) -> RawHcsHandle {
-        let this = core::mem::ManuallyDrop::new(self);
-        for device in this.devices.take() {
-            Box::leak(device);
-        }
-        this.handle
+    /// call them for as long as the host exists. Don't use their
+    /// [`DeviceInstance`]s once it is torn down.
+    pub fn into_raw(mut self) -> RawHcsHandle {
+        self.owned = false;
+        self.handle
     }
 
     /// Takes ownership of a device host handle.
@@ -304,9 +306,10 @@ impl DeviceHost {
     ///
     /// `handle` must be an `HDV_HOST` that nobody else owns, initialized on
     /// this thread. It is torn down on drop. Devices created on it before
-    /// are not owned by the returned value.
+    /// are not owned by the returned value, and a [`DeviceInstance`] of one
+    /// must not be used after the drop.
     pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
-        Self::owned(handle)
+        Self::from_handle(handle, true)
     }
 
     /// The raw handle, for a call this crate doesn't wrap. `self` keeps
@@ -320,9 +323,10 @@ impl DeviceHost {
     ///
     /// # Safety
     ///
-    /// `handle` must be an `HDV_HOST` that stays initialized for `'a`.
+    /// `handle` must be an `HDV_HOST` that stays initialized for `'a`, and
+    /// for as long as a [`DeviceInstance`] from the view is used.
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
-        Borrowed::new(Self::owned(handle))
+        Borrowed::new(Self::from_handle(handle, false))
     }
 }
 
@@ -337,17 +341,17 @@ impl core::fmt::Debug for DeviceHost {
 
 impl Drop for DeviceHost {
     fn drop(&mut self) {
-        // Calls through a `DeviceInstance` fail from here on, before the
-        // instance handles stop being valid.
-        self.state.close();
-        // SAFETY: the host handle is owned by `self`.
-        let torn_down = unsafe { HdvTeardownDeviceHost(self.handle) }.is_ok_and(|hr| hr >= 0);
-        let devices = self.devices.take();
+        let mut torn_down = false;
+        if self.owned {
+            // Calls through a `DeviceInstance` fail from here on, before the
+            // instance handles stop being valid.
+            self.state.close();
+            // SAFETY: the host handle is owned by `self`.
+            torn_down = unsafe { HdvTeardownDeviceHost(self.handle) }.is_ok_and(|hr| hr >= 0);
+        }
         if !torn_down {
             // HDV may still call the devices: keep them alive.
-            for device in devices {
-                Box::leak(device);
-            }
+            self.devices.take().into_iter().for_each(core::mem::forget);
         }
     }
 }

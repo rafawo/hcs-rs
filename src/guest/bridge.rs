@@ -8,7 +8,8 @@
 
 //! The messages to and from a guest agent: a header of 16 bytes, then JSON.
 
-use core::future::poll_fn;
+use core::future::{Future, poll_fn};
+use core::pin::Pin;
 use core::task::Poll;
 use std::collections::HashMap;
 use std::io::Write;
@@ -20,7 +21,7 @@ use winutils_rs::guid::Guid;
 
 use crate::computecore::{PipeReader, PipeWriter, block_on};
 use crate::error::unexpected;
-use crate::sync::{Promise, lock};
+use crate::sync::{Promise, Wait, lock};
 
 /// The ID that stands for the VM itself.
 pub(super) const VM: &str = "00000000-0000-0000-0000-000000000000";
@@ -121,12 +122,12 @@ fn parse_response(body: &[u8]) -> Result<Value> {
 /// Fills `buffer`, or returns why it can't.
 async fn read(
     reader: &mut PipeReader,
-    dropped: &Promise<()>,
+    dropped: &mut Wait<()>,
     mut buffer: &mut [u8],
 ) -> core::result::Result<(), String> {
     while !buffer.is_empty() {
         let len = poll_fn(|context| {
-            if dropped.poll(context).is_ready() {
+            if Pin::new(&mut *dropped).poll(context).is_ready() {
                 return Poll::Ready(Err("it was dropped".to_owned()));
             }
             reader
@@ -144,15 +145,15 @@ async fn read(
 
 async fn receive(
     mut reader: PipeReader,
-    dropped: &Promise<()>,
+    mut dropped: Wait<()>,
     state: &Mutex<State>,
 ) -> core::result::Result<core::convert::Infallible, String> {
     loop {
         let mut header = [0; HEADER_LEN];
-        read(&mut reader, dropped, &mut header).await?;
+        read(&mut reader, &mut dropped, &mut header).await?;
         let (kind, len, id) = parse_header(&header)?;
         let mut body = vec![0; len];
-        read(&mut reader, dropped, &mut body).await?;
+        read(&mut reader, &mut dropped, &mut body).await?;
         match kind & KIND_MASK {
             RESPONSE => {
                 // After a live migration, one can be to a request of the
@@ -180,11 +181,11 @@ impl Bridge {
     pub(super) fn new(reader: PipeReader, writer: PipeWriter) -> Result<Self> {
         let state = Arc::<Mutex<State>>::default();
         let dropped = Promise::new();
-        let (receiving, stop) = (Arc::clone(&state), dropped.clone());
+        let (receiving, stop) = (Arc::clone(&state), dropped.wait());
         std::thread::Builder::new()
             .name("hcs-rs guest connection".to_owned())
             .spawn(move || {
-                let Err(why) = block_on(receive(reader, &stop, &receiving));
+                let Err(why) = block_on(receive(reader, stop, &receiving));
                 let error = closed(&why);
                 let (calls, containers) = {
                     let mut state = lock(&receiving);

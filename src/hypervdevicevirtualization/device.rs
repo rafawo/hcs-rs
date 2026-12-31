@@ -10,7 +10,7 @@
 
 use core::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use windows_sys::Win32::System::Hypervisor::{
     HDV_PCI_BAR_COUNT, HDV_PCI_BAR_SELECTOR, HDV_PCI_DEVICE_INTERFACE, HDV_PCI_PNP_ID,
@@ -180,8 +180,8 @@ pub trait PciDevice: Send + Sync + 'static {
     }
 }
 
-/// A device's callback table and context, boxed so their addresses stay
-/// put while HDV holds them.
+/// A device's callback table and context. It is only made in an `Arc`, so
+/// that their addresses stay put while HDV holds them.
 pub(super) struct Slot<D> {
     interface: HDV_PCI_DEVICE_INTERFACE,
     device: D,
@@ -189,8 +189,8 @@ pub(super) struct Slot<D> {
 }
 
 impl<D: PciDevice> Slot<D> {
-    pub(super) fn new(device: D) -> Box<Self> {
-        Box::new(Self {
+    pub(super) fn new(device: D) -> Arc<Self> {
+        Arc::new(Self {
             interface: HDV_PCI_DEVICE_INTERFACE {
                 Version: HdvPciDeviceInterfaceVersion1,
                 Initialize: Some(initialize::<D>),
@@ -216,15 +216,9 @@ impl<D: PciDevice> Slot<D> {
     pub(super) fn context(&self) -> *const c_void {
         (self as *const Self).cast()
     }
-}
 
-/// The parts of a slot the host needs without knowing `D`.
-pub(super) trait AnySlot {
-    fn set_instance(&self, instance: DeviceInstance);
-}
-
-impl<D: PciDevice> AnySlot for Slot<D> {
-    fn set_instance(&self, instance: DeviceInstance) {
+    /// Gives the device the way back into its VM, for `initialize`.
+    pub(super) fn set_instance(&self, instance: DeviceInstance) {
         let _ = self.instance.set(instance);
     }
 }
@@ -513,11 +507,11 @@ mod tests {
         }
     }
 
-    fn slot() -> Box<Slot<Recorder>> {
+    fn slot() -> Arc<Slot<Recorder>> {
         let slot = Slot::new(Recorder::default());
         let instance =
             DeviceInstance::new(core::ptr::dangling_mut(), Arc::new(HostState::default()));
-        AnySlot::set_instance(&*slot, instance);
+        slot.set_instance(instance);
         slot
     }
 

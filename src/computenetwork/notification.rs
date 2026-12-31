@@ -21,7 +21,7 @@ use winerror_rs::{HResult, Result};
 use winutils_rs::wide;
 
 use super::{HcnRegisterServiceCallback, HcnUnregisterServiceCallback};
-use crate::sync::Registry;
+use crate::sync::{Registration, Registry};
 
 /// What a [`Notification`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -117,8 +117,9 @@ pub(super) type Unregister = unsafe fn(*const c_void) -> Result<HRESULT>;
 /// the callback.
 pub struct NotificationCallback {
     handle: *mut c_void,
-    key: usize,
     unregister: Unregister,
+    /// Goes after `unregister` was called.
+    _callback: Registration<NotificationFn>,
 }
 
 // SAFETY: the callback handle can be unregistered from any thread, and the
@@ -144,21 +145,14 @@ impl NotificationCallback {
     where
         F: FnMut(&Notification) + Send + 'static,
     {
-        let key = LIVE.insert(Mutex::new(Box::new(callback)));
+        let callback = LIVE.register(Mutex::new(Box::new(callback)));
         let mut handle = core::ptr::null_mut();
-        let registered =
-            register(key as *const c_void, &mut handle).and_then(|hresult| HResult(hresult).ok());
-        match registered {
-            Ok(()) => Ok(Self {
-                handle,
-                key,
-                unregister,
-            }),
-            Err(error) => {
-                LIVE.remove(key);
-                Err(error)
-            }
-        }
+        HResult(register(callback.context(), &mut handle)?).ok()?;
+        Ok(Self {
+            handle,
+            unregister,
+            _callback: callback,
+        })
     }
 }
 
@@ -167,7 +161,6 @@ impl Drop for NotificationCallback {
         // SAFETY: the callback handle came from the matching register call
         // and is unregistered once.
         let _ = unsafe { (self.unregister)(self.handle) };
-        LIVE.remove(self.key);
     }
 }
 
@@ -191,7 +184,7 @@ pub(super) unsafe extern "system" fn notification_callback(
     status: HRESULT,
     data: PCWSTR,
 ) {
-    let Some(callback) = LIVE.get(context as usize) else {
+    let Some(callback) = LIVE.get(context) else {
         return;
     };
     let notification = Notification {

@@ -26,11 +26,10 @@ pub(crate) fn unexpected(detail: impl Into<String>) -> Error {
 }
 
 /// Says what failed with `error`, such as the path of the file.
-pub(crate) fn io_error(error: &io::Error, what: impl Display) -> Error {
-    let code = error
-        .raw_os_error()
-        .map_or(codes::E_FAIL, |code| HResult::from_win32(code as u32));
-    Error::with_detail(code, format!("{what}: {error}"))
+pub(crate) fn io_error(error: io::Error, what: impl Display) -> Error {
+    // The alternate form has the detail of an `Error` inside.
+    let detail = format!("{what}: {error:#}");
+    Error::from(error).set_detail(detail)
 }
 
 /// The result of a function that returns a Win32 error code. `what` says what

@@ -219,7 +219,7 @@ pub(super) fn split(name: &str) -> Vec<&str> {
 }
 
 pub(super) fn io_error(error: io::Error, path: &Path) -> Error {
-    crate::error::io_error(&error, path.display())
+    crate::error::io_error(error, path.display())
 }
 
 /// Sets the times of folders again, innermost first: they change as the

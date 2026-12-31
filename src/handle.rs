@@ -16,7 +16,6 @@
 use core::ffi::c_void;
 use core::fmt;
 use core::marker::PhantomData;
-use core::mem::ManuallyDrop;
 use core::ops::Deref;
 
 /// A raw HCS handle, such as an `HCS_SYSTEM`, `HCS_PROCESS` or
@@ -31,15 +30,15 @@ pub type RawHcsHandle = *mut c_void;
 /// the compute system an operation was started on. Make one yourself with
 /// `T::borrow_raw`.
 pub struct Borrowed<'a, T> {
-    inner: ManuallyDrop<T>,
+    inner: T,
     _owner: PhantomData<&'a T>,
 }
 
 impl<T> Borrowed<'_, T> {
-    /// Wraps a value whose handle must never be closed by this view.
+    /// Wraps a value that doesn't close its handle on drop.
     pub(crate) fn new(inner: T) -> Self {
         Self {
-            inner: ManuallyDrop::new(inner),
+            inner,
             _owner: PhantomData,
         }
     }
@@ -55,6 +54,20 @@ impl<T> Deref for Borrowed<'_, T> {
 
 impl<T: fmt::Debug> fmt::Debug for Borrowed<'_, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Borrowed").field(&*self.inner).finish()
+        f.debug_tuple("Borrowed").field(&self.inner).finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+
+    #[test]
+    fn a_view_frees_what_it_holds() {
+        let held = Arc::new(());
+        drop(Borrowed::new(Arc::clone(&held)));
+        assert_eq!(Arc::strong_count(&held), 1);
     }
 }

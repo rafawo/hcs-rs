@@ -299,7 +299,7 @@ impl Collect {
                     Poll::Ready(Ok(0)) => *reader = None,
                     Poll::Ready(Ok(len)) => data.extend_from_slice(&buffer[..len]),
                     Poll::Ready(Err(error)) => {
-                        return Poll::Ready(Err(io_error(&error, "could not read the output")));
+                        return Poll::Ready(Err(io_error(error, "could not read the output")));
                     }
                 }
             }

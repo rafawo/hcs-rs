@@ -10,8 +10,10 @@
 
 #![allow(dead_code, reason = "not every feature needs all of them")]
 
+use core::ffi::c_void;
 use core::fmt;
-use core::future::poll_fn;
+use core::future::Future;
+use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -39,27 +41,57 @@ impl<T> Registry<T> {
         }
     }
 
-    /// Adds a callback, and returns its key.
-    pub(crate) fn insert(&self, callback: T) -> usize {
+    /// Adds a callback, until the returned value is dropped.
+    pub(crate) fn register(&'static self, callback: T) -> Registration<T> {
         let key = self.next.fetch_add(1, Ordering::Relaxed);
         lock(&self.live).insert(key, Arc::new(callback));
-        key
+        Registration {
+            registry: self,
+            key,
+        }
     }
 
-    pub(crate) fn get(&self, key: usize) -> Option<Arc<T>> {
-        lock(&self.live).get(&key).cloned()
+    /// The callback for which Windows passed `context`.
+    pub(crate) fn get(&self, context: *const c_void) -> Option<Arc<T>> {
+        lock(&self.live).get(&(context as usize)).cloned()
     }
 
-    pub(crate) fn remove(&self, key: usize) {
-        let removed = lock(&self.live).remove(&key);
-        // Only now that the lock is released: the callback may own something
-        // that removes another callback when it is dropped.
-        drop(removed);
+    /// Removes the callback for which Windows passed `context`, because this
+    /// was its last call.
+    pub(crate) fn take(&self, context: *const c_void) -> Option<Arc<T>> {
+        // The caller drops it after the lock is released: a callback may own
+        // something that removes another one when it is dropped.
+        lock(&self.live).remove(&(context as usize))
+    }
+}
+
+/// A callback in a [`Registry`]. Dropping this removes it.
+pub(crate) struct Registration<T: 'static> {
+    registry: &'static Registry<T>,
+    key: usize,
+}
+
+impl<T> Registration<T> {
+    /// The context to give Windows with the callback.
+    pub(crate) fn context(&self) -> *const c_void {
+        self.key as *const c_void
+    }
+
+    /// Leaves the callback in the registry, until its last call takes it out.
+    pub(crate) fn keep(self) {
+        core::mem::forget(self);
+    }
+}
+
+impl<T> Drop for Registration<T> {
+    fn drop(&mut self) {
+        drop(self.registry.take(self.context()));
     }
 }
 
 enum State<T> {
-    Waiting(Vec<Waker>),
+    /// The tasks to wake, by the key of their [`Wait`].
+    Waiting(BTreeMap<usize, Waker>, usize),
     Done(T),
 }
 
@@ -81,7 +113,7 @@ impl<T> fmt::Debug for Promise<T> {
 
 impl<T> Promise<T> {
     pub(crate) fn new() -> Self {
-        Self(Arc::new(Mutex::new(State::Waiting(Vec::new()))))
+        Self(Arc::new(Mutex::new(State::Waiting(BTreeMap::new(), 0))))
     }
 
     /// Wakes every task that waits. Only the first value counts.
@@ -90,68 +122,152 @@ impl<T> Promise<T> {
             let mut state = lock(&self.0);
             match &mut *state {
                 State::Done(_) => return,
-                State::Waiting(wakers) => {
+                State::Waiting(wakers, _) => {
                     let wakers = core::mem::take(wakers);
                     *state = State::Done(value);
                     wakers
                 }
             }
         };
-        wakers.into_iter().for_each(Waker::wake);
+        wakers.into_values().for_each(Waker::wake);
     }
 
     pub(crate) fn is_set(&self) -> bool {
         matches!(*lock(&self.0), State::Done(_))
     }
+
+    /// Resolves to the value. Each task that waits needs its own.
+    pub(crate) fn wait(&self) -> Wait<T> {
+        Wait {
+            promise: self.clone(),
+            key: None,
+        }
+    }
 }
 
-impl<T: Clone> Promise<T> {
-    pub(crate) fn poll(&self, context: &mut Context<'_>) -> Poll<T> {
-        let mut state = lock(&self.0);
+/// Resolves to the value of a [`Promise`]. Dropping it stops waiting.
+pub(crate) struct Wait<T> {
+    promise: Promise<T>,
+    /// Finds the waker, once there is one.
+    key: Option<usize>,
+}
+
+impl<T> Wait<T> {
+    pub(crate) fn is_ready(&self) -> bool {
+        self.promise.is_set()
+    }
+}
+
+impl<T: Clone> Future for Wait<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<T> {
+        let this = self.get_mut();
+        // Dropped after the lock is released: a waker may own a task that
+        // waits here too.
+        let _replaced;
+        let mut state = lock(&this.promise.0);
         match &mut *state {
             State::Done(value) => Poll::Ready(value.clone()),
-            State::Waiting(wakers) => {
-                if !wakers.iter().any(|waker| waker.will_wake(context.waker())) {
-                    wakers.push(context.waker().clone());
-                }
+            State::Waiting(wakers, next) => {
+                let key = *this.key.get_or_insert_with(|| {
+                    *next += 1;
+                    *next
+                });
+                _replaced = wakers.insert(key, context.waker().clone());
                 Poll::Pending
             }
         }
     }
+}
 
-    pub(crate) async fn wait(&self) -> T {
-        poll_fn(|context| self.poll(context)).await
+impl<T> Drop for Wait<T> {
+    fn drop(&mut self) {
+        let Some(key) = self.key else { return };
+        let waker = match &mut *lock(&self.promise.0) {
+            State::Waiting(wakers, _) => wakers.remove(&key),
+            State::Done(_) => None,
+        };
+        // Only now that the lock is released, as in `poll`.
+        drop(waker);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::pin::pin;
+    use std::task::Wake;
+
     use super::*;
 
     #[test]
     fn dropping_a_callback_may_remove_another() {
-        static REGISTRY: Registry<Option<Owner>> = Registry::new();
-        struct Owner(usize);
-        impl Drop for Owner {
-            fn drop(&mut self) {
-                REGISTRY.remove(self.0);
-            }
-        }
-        let inner = REGISTRY.insert(None);
-        let outer = REGISTRY.insert(Some(Owner(inner)));
-        assert!(REGISTRY.get(inner).is_some());
-        REGISTRY.remove(outer);
-        assert!(REGISTRY.get(inner).is_none());
+        struct Callback(#[allow(dead_code)] Option<Registration<Callback>>);
+        static REGISTRY: Registry<Callback> = Registry::new();
+        let inner = REGISTRY.register(Callback(None));
+        let context = inner.context();
+        let outer = REGISTRY.register(Callback(Some(inner)));
+        assert!(REGISTRY.get(context).is_some());
+        drop(outer);
+        assert!(REGISTRY.get(context).is_none());
+    }
+
+    #[test]
+    fn a_kept_callback_goes_with_its_last_call() {
+        static REGISTRY: Registry<Arc<()>> = Registry::new();
+        let captured = Arc::new(());
+        let registration = REGISTRY.register(Arc::clone(&captured));
+        let context = registration.context();
+        registration.keep();
+        assert!(REGISTRY.get(context).is_some());
+        drop(REGISTRY.take(context));
+        assert!(REGISTRY.take(context).is_none());
+        assert_eq!(Arc::strong_count(&captured), 1);
     }
 
     #[test]
     fn a_promise_keeps_the_first_value() {
         let promise = Promise::new();
         let mut task = Context::from_waker(Waker::noop());
-        assert!(promise.poll(&mut task).is_pending());
+        let mut wait = pin!(promise.wait());
+        assert!(wait.as_mut().poll(&mut task).is_pending());
         promise.set(1);
         promise.set(2);
         assert!(promise.is_set());
-        assert_eq!(promise.clone().poll(&mut task), Poll::Ready(1));
+        assert_eq!(wait.poll(&mut task), Poll::Ready(1));
+        assert_eq!(pin!(promise.wait()).poll(&mut task), Poll::Ready(1));
+    }
+
+    /// Counts how often it was woken.
+    #[derive(Default)]
+    struct Task(AtomicUsize);
+
+    impl Wake for Task {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn a_promise_wakes_whoever_still_waits() {
+        let promise = Promise::new();
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let mut context = Context::from_waker(&waker);
+        let idle = Arc::strong_count(&task);
+        let mut waits = [promise.wait(), promise.wait()];
+        for wait in &mut waits {
+            for _ in 0..2 {
+                assert!(Pin::new(&mut *wait).poll(&mut context).is_pending());
+            }
+        }
+        assert_eq!(Arc::strong_count(&task), idle + 2);
+        let [left, stopped] = waits;
+        drop(stopped);
+        assert_eq!(Arc::strong_count(&task), idle + 1);
+        promise.set(());
+        assert_eq!(task.0.load(Ordering::Relaxed), 1);
+        assert_eq!(Arc::strong_count(&task), idle);
+        assert!(left.is_ready());
     }
 }
