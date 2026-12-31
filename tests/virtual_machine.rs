@@ -376,3 +376,120 @@ fn runs_linux_containers() {
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Commands and a container through the agent's own protocol.
+#[cfg(feature = "guest")]
+#[test]
+fn talks_to_the_agent_without_hcs() {
+    use hcs_rs::container::Stdio;
+    use hcs_rs::guest::GuestListener;
+
+    let Some(folder) = linux_guest() else { return };
+    let id = format!("hcs-rs-test-agent-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+        .external_guest_connection()
+        .create()
+        .unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    println!("{guest:?}");
+
+    let output = guest
+        .command("sh")
+        .args(["-c", "echo \"$GREETING from $PWD\"; echo oops >&2; exit 7"])
+        .env("GREETING", "hello")
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(output.status.code(), 7);
+    assert_eq!(text(&output.stdout), "hello from /");
+    assert_eq!(text(&output.stderr), "oops");
+
+    let mut child = guest
+        .command("cat")
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(b"through cat").unwrap();
+    child.stdin = Some(stdin);
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(text(&output.stdout), "through cat");
+
+    let output = guest
+        .command("sh")
+        .args(["-c", "test -t 0 && echo a terminal"])
+        .console(100, 30)
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "a terminal");
+
+    let sleep = guest.command("sleep").arg("1000").spawn().unwrap();
+    let again = guest.open_process(sleep.id()).unwrap();
+    let short = Duration::from_millis(200);
+    assert!(again.wait_timeout(short).unwrap().is_none());
+    // Its agent can't stop a process outside a container.
+    assert!(sleep.kill().is_err());
+    let id = sleep.id().to_string();
+    let killed = guest.command("kill").arg("-9").arg(&id).status().unwrap();
+    assert!(killed.success());
+    assert!(!again.wait_timeout(TIMEOUT).unwrap().unwrap().success());
+
+    let error = guest.command("no-such-program").spawn().unwrap_err();
+    println!("{error:?}");
+    let missing = guest.open_container("missing").unwrap();
+    let error = missing.properties(&["Statistics"]).unwrap_err();
+    println!("{error:?}");
+    println!("{} bytes of stacks", guest.dump_stacks().unwrap().len());
+
+    // Without the VM, everything that waits ends.
+    let sleep = guest.command("sleep").arg("1000").spawn().unwrap();
+    vm.close().unwrap();
+    let error = sleep.wait_timeout(TIMEOUT).unwrap_err();
+    println!("{error:?}");
+    assert!(guest.command("true").spawn().is_err());
+}
+
+/// The same with a Windows VM.
+#[cfg(feature = "guest")]
+#[test]
+fn talks_to_a_windows_agent_without_hcs() {
+    use hcs_rs::guest::GuestListener;
+
+    let dir = temp_dir("agent-vm");
+    let store = LayerStore::open(&dir.join("layers")).unwrap();
+    let mut top = None;
+    for layer in nanoserver().layers() {
+        let diff_id = layer.diff_id().to_string();
+        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
+        top = Some(imported.unwrap());
+    }
+    let top = top.unwrap();
+    let files = top.utility_vm().unwrap();
+    let scratch = dir.join("vm.vhdx");
+    hcs_rs::storage::create_utility_vm_scratch(&scratch, &files).unwrap();
+    let id = format!("hcs-rs-test-wagent-{}", std::process::id());
+    let vm = UtilityVm::windows(&id, &files, &scratch)
+        .external_guest_connection()
+        .create()
+        .unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    println!("{guest:?}");
+    let output = guest
+        .command("cmd")
+        .raw_arg("/c echo hello& echo oops 1>&2& exit 7")
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(output.status.code(), 7);
+    assert_eq!(text(&output.stdout), "hello");
+    assert_eq!(text(&output.stderr), "oops");
+    vm.close().unwrap();
+    store.remove(&top).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}

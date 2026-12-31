@@ -40,6 +40,9 @@ pub mod schema;
 #[cfg(all(windows, feature = "containers"))]
 pub mod container;
 
+#[cfg(all(windows, feature = "guest"))]
+pub mod guest;
+
 #[cfg(all(windows, feature = "sockets"))]
 pub mod sockets;
 
