@@ -6,19 +6,25 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! The job object that a process-isolated container's processes are in.
+//! Job objects, which hold the processes of process-isolated and host-process
+//! containers.
+
+// The missing constants are named like windows-sys's.
+#![allow(non_upper_case_globals)]
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Win32::Foundation::{HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING};
-use windows_sys::Win32::System::JobObjects::{
-    JobObjectGroupInformationEx, SetInformationJobObject,
+use windows_sys::Win32::Foundation::{
+    ERROR_MORE_DATA, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
 };
+use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+use windows_sys::core::BOOL;
 use winerror_rs::{Error, Result};
 
 use crate::dll::{Dll, dll_functions};
+use crate::schema::responses::system::{MemoryStats, ProcessorStats, Statistics, StorageStats};
 
 const JOB_OBJECT_QUERY: u32 = 4;
 const JOB_OBJECT_SET_ATTRIBUTES: u32 = 2;
@@ -31,12 +37,13 @@ dll_functions! {
     fn NtOpenJobObject(handle: *mut HANDLE, access: u32, attributes: *const OBJECT_ATTRIBUTES) -> NTSTATUS;
 }
 
-pub(super) struct ContainerJob(OwnedHandle);
+#[derive(Debug)]
+pub(super) struct Job(OwnedHandle);
 
-impl ContainerJob {
+impl Job {
     /// Opens the job object HCS made for the container `id`. Only the system
     /// account can.
-    pub(super) fn open(id: &str) -> Result<Self> {
+    pub(super) fn open_container(id: &str) -> Result<Self> {
         let mut name: Vec<u16> = format!(r"\Container_{id}").encode_utf16().collect();
         let bytes = size_of_val(name.as_slice());
         let name = UNICODE_STRING {
@@ -76,19 +83,208 @@ impl ContainerJob {
                 ..GROUP_AFFINITY::default()
             })
             .collect();
+        self.set(JobObjectGroupInformationEx, affinities.as_slice())
+    }
+
+    /// Sets the information `class` of the job, which `T` must be for.
+    fn set<T: ?Sized>(&self, class: JOBOBJECTINFOCLASS, information: &T) -> Result<()> {
+        let size = size_of_val(information) as u32;
+        let information = match size {
+            0 => core::ptr::null(),
+            _ => core::ptr::from_ref(information).cast(),
+        };
         // SAFETY: the handle is open, and the buffer has the size that is
         // passed with it.
-        let done = unsafe {
-            SetInformationJobObject(
-                self.0.as_raw_handle(),
-                JobObjectGroupInformationEx,
-                affinities.as_ptr().cast(),
-                size_of_val(affinities.as_slice()) as u32,
-            )
-        };
-        if done == 0 {
-            return Err(std::io::Error::last_os_error().into());
+        succeeded(unsafe {
+            SetInformationJobObject(self.0.as_raw_handle(), class, information, size)
+        })
+    }
+
+    /// Creates a silo without a name: a job with its own view of the file
+    /// system. Its processes stop when it is closed.
+    pub(super) fn new_silo(memory_mb: Option<u64>) -> Result<Self> {
+        // SAFETY: both parameters are optional.
+        let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
+        if handle.is_null() {
+            return Err(Error::from_last_error());
         }
-        Ok(())
+        // SAFETY: the handle is new, and nothing else owns it.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        job.set_memory(memory_mb)?;
+        let track = IoAttribution {
+            control_flags: IO_ATTRIBUTION_ENABLE,
+            ..IoAttribution::default()
+        };
+        job.set(JobObjectIoAttribution, &track)?;
+        job.set(JobObjectCreateSilo, &())
+            .map_err(|error| error.set_detail("could not create a silo"))?;
+        Ok(job)
+    }
+
+    pub(super) fn raw(&self) -> HANDLE {
+        self.0.as_raw_handle()
+    }
+
+    /// Limits the memory of all of the processes together.
+    pub(super) fn set_memory(&self, megabytes: Option<u64>) -> Result<()> {
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        if let Some(megabytes) = megabytes {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.JobMemoryLimit = (megabytes << 20) as usize;
+        }
+        self.set(JobObjectExtendedLimitInformation, &limits)
+    }
+
+    /// Limits the processor time to a share of the host's, in hundredths of a
+    /// percent.
+    pub(super) fn set_processor_maximum(&self, maximum: u32) -> Result<()> {
+        let limits = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
+            ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
+            Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: maximum },
+        };
+        self.set(JobObjectCpuRateControlInformation, &limits)
+    }
+
+    /// Limits storage operations and bytes per second. 0 is no limit.
+    pub(super) fn set_storage(&self, operations: u64, bytes: u64) -> Result<()> {
+        let limits = JOBOBJECT_IO_RATE_CONTROL_INFORMATION {
+            MaxIops: operations as i64,
+            MaxBandwidth: bytes as i64,
+            ControlFlags: JOB_OBJECT_IO_RATE_CONTROL_ENABLE as u32,
+            ..JOBOBJECT_IO_RATE_CONTROL_INFORMATION::default()
+        };
+        // SAFETY: the handle is open, and the call only reads `limits`.
+        match unsafe { SetIoRateControlInformationJobObject(self.raw(), &limits) } {
+            0 => Err(Error::from_last_error()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Reads the information `class`, which `T` must be for.
+    fn query<T: Default>(&self, class: JOBOBJECTINFOCLASS, mut information: T) -> Result<T> {
+        // SAFETY: the handle is open, and the buffer is writable for the size
+        // that is passed with it.
+        succeeded(unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                class,
+                (&raw mut information).cast(),
+                size_of::<T>() as u32,
+                core::ptr::null_mut(),
+            )
+        })?;
+        Ok(information)
+    }
+
+    /// The IDs of the job's processes.
+    pub(super) fn process_ids(&self) -> Result<Vec<u32>> {
+        let mut capacity = 64;
+        loop {
+            // The counts, two `u32`s, are followed by the IDs.
+            let mut buffer = vec![0u64; 1 + capacity];
+            // SAFETY: the handle is open, and the buffer is writable for the
+            // size that is passed with it.
+            let done = unsafe {
+                QueryInformationJobObject(
+                    self.raw(),
+                    JobObjectBasicProcessIdList,
+                    buffer.as_mut_ptr().cast(),
+                    size_of_val(buffer.as_slice()) as u32,
+                    core::ptr::null_mut(),
+                )
+            };
+            if done == 0 {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error() == Some(ERROR_MORE_DATA as i32) {
+                    capacity *= 4;
+                    continue;
+                }
+                return Err(error.into());
+            }
+            let count = (buffer[0] >> 32) as usize;
+            return Ok(buffer[1..]
+                .iter()
+                .take(count)
+                .map(|&id| id as u32)
+                .collect());
+        }
+    }
+
+    /// What the job's processes used so far.
+    pub(super) fn statistics(&self) -> Result<Statistics> {
+        let accounting = JOBOBJECT_BASIC_ACCOUNTING_INFORMATION::default();
+        let processor = self.query(JobObjectBasicAccountingInformation, accounting)?;
+        let memory = self.query(JobObjectMemoryUsageInformation, MemoryUsage::default())?;
+        let storage = IoAttribution {
+            control_flags: IO_ATTRIBUTION_ENABLE,
+            ..IoAttribution::default()
+        };
+        let storage = self.query(JobObjectIoAttribution, storage)?;
+        let (user, kernel) = (processor.TotalUserTime, processor.TotalKernelTime);
+        Ok(Statistics {
+            processor: ProcessorStats {
+                total_runtime100ns: (user + kernel) as u64,
+                runtime_user100ns: user as u64,
+                runtime_kernel100ns: kernel as u64,
+            },
+            memory: MemoryStats {
+                memory_usage_commit_bytes: memory.job_memory,
+                memory_usage_commit_peak_bytes: memory.peak_job_memory,
+                ..MemoryStats::default()
+            },
+            storage: StorageStats {
+                read_count_normalized: storage.read.count as u64,
+                read_size_bytes: storage.read.size,
+                write_count_normalized: storage.write.count as u64,
+                write_size_bytes: storage.write.size,
+            },
+            ..Statistics::default()
+        })
+    }
+
+    /// Stops all of the job's processes.
+    pub(super) fn terminate(&self) -> Result<()> {
+        // SAFETY: the handle is open.
+        succeeded(unsafe { TerminateJobObject(self.raw(), 1) })
+    }
+}
+
+/// `JOBOBJECT_MEMORY_USAGE_INFORMATION`, which windows-sys doesn't have, as
+/// the rest below.
+#[repr(C)]
+#[derive(Default)]
+struct MemoryUsage {
+    job_memory: u64,
+    peak_job_memory: u64,
+}
+
+/// `JOBOBJECT_IO_ATTRIBUTION_STATS`.
+#[repr(C)]
+#[derive(Default)]
+struct IoStats {
+    count: usize,
+    non_overlapped_queue_time: u64,
+    non_overlapped_service_time: u64,
+    size: u64,
+}
+
+/// `JOBOBJECT_IO_ATTRIBUTION_INFORMATION`.
+#[repr(C)]
+#[derive(Default)]
+struct IoAttribution {
+    control_flags: u32,
+    read: IoStats,
+    write: IoStats,
+}
+
+const IO_ATTRIBUTION_ENABLE: u32 = 1;
+const JobObjectMemoryUsageInformation: JOBOBJECTINFOCLASS = 28;
+const JobObjectIoAttribution: JOBOBJECTINFOCLASS = 42;
+
+fn succeeded(result: BOOL) -> Result<()> {
+    match result {
+        0 => Err(Error::from_last_error()),
+        _ => Ok(()),
     }
 }
