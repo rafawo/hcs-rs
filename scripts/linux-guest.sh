@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
-# Builds the Linux guest that tests/virtual_machine.rs boots: `kernel` and
-# `initrd.img`, in the folder given as the only argument. Runs on Linux, and
-# needs Docker, Go, a C compiler, make, cpio and unzip.
+# Builds the Linux guest that tests/virtual_machine.rs boots, in the folder
+# given as the only argument: `kernel`, `initrd.img`, and `alpine.tar.gz`, an
+# image layer to run containers with. Runs on Linux, and needs Docker, Go, a C
+# compiler, make, cpio and unzip.
 #
 # On Windows, set HCS_RS_LINUX_GUEST to the folder to run the Linux tests.
 set -euo pipefail
@@ -34,6 +35,10 @@ RUN apk add --no-cache runc e2fsprogs
 EOF
 container=$(docker create hcs-rs-linux-guest)
 docker export "$container" | gzip > base.tar.gz
+docker rm "$container" > /dev/null
+# The image's own layer, to run containers with.
+container=$(docker create "$alpine")
+docker export "$container" | gzip > "$out/alpine.tar.gz"
 docker rm "$container" > /dev/null
 
 git init -q hcsshim

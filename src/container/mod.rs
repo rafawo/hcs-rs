@@ -6,7 +6,7 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Running Windows containers, and commands in them.
+//! Running containers, and commands in them.
 //!
 //! ```no_run
 //! # fn main() -> winerror_rs::Result<()> {
@@ -46,10 +46,13 @@
 //! [`UtilityVm`]. Everything here needs
 //! administrator rights.
 //!
+//! A [`LinuxContainer`] runs in a Linux VM.
+//!
 //! Calls that wait have a blocking and an `*_async` form. The async ones
 //! work with any runtime.
 
 mod command;
+mod linux;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -69,6 +72,7 @@ use crate::storage::{MountedSandbox, Sandbox};
 use crate::utility_vm::{Guest, Resources, UtilityVm};
 
 pub use command::{Child, Command, ExitStatus, Output, Stdio};
+pub use linux::{LinuxContainer, LinuxContainerBuilder};
 
 /// How long [`Container::close`] waits for the container to stop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -275,7 +279,7 @@ enum Root {
     Vm(Resources),
 }
 
-/// A Windows container.
+/// A Windows container. For Linux, see [`LinuxContainer`].
 ///
 /// Dropping it stops the container and unmounts its sandbox, ignoring
 /// errors; call [`close`](Self::close) to see them. What the container
