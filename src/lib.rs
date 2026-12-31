@@ -47,6 +47,9 @@ pub mod storage;
 #[cfg(feature = "layers")]
 pub mod layers;
 
+#[cfg(all(windows, feature = "containers"))]
+pub mod utility_vm;
+
 /// The result of an HCS call. Errors are [`winerror_rs::Error`], which
 /// carries the `HRESULT` and, where HCS returns one, the result document as
 /// its detail.

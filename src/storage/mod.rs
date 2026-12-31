@@ -228,6 +228,18 @@ pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
     clean_up_on_error(result, &[&scratch, &base])
 }
 
+/// Creates the disk a utility VM boots with, at `vhd`: an empty
+/// differencing VHD on top of the image in `utility_vm`, which
+/// [`prepare_utility_vm_image`] set up. Each VM needs its own.
+pub fn create_utility_vm_scratch(vhd: &Path, utility_vm: &Path) -> Result<()> {
+    VirtualDisk::create(vhd)
+        .parent(utility_vm.join(UTILITY_VM_BASE_VHD))
+        .block_size(BLOCK_SIZE)
+        .open_flags(OpenFlags::CACHED_IO)
+        .create()
+        .map(drop)
+}
+
 /// Deletes the layer or image at `path` and everything in it
 /// (`HcsDestroyLayer`), including files that only the backup and restore
 /// privileges can remove.

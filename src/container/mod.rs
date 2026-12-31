@@ -6,7 +6,7 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Running process-isolated Windows containers, and commands in them.
+//! Running Windows containers, and commands in them.
 //!
 //! ```no_run
 //! # fn main() -> winerror_rs::Result<()> {
@@ -39,8 +39,12 @@
 //! [`LayerStore`](crate::layers::LayerStore) holds the image's layers and
 //! creates sandboxes on them.
 //!
-//! The image's Windows build must match the host's, which process isolation
-//! needs. Everything here needs administrator rights.
+//! A container like this one is process isolated: it shares the host's
+//! kernel, so the image's Windows build must match the host's. For Hyper-V
+//! isolation, which needs no match,
+//! [`create_in`](ContainerBuilder::create_in) puts it in a
+//! [`UtilityVm`]. Everything here needs
+//! administrator rights.
 //!
 //! Calls that wait have a blocking and an `*_async` form. The async ones
 //! work with any runtime.
@@ -48,6 +52,7 @@
 mod command;
 
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use winerror_rs::{Error, Result, codes};
@@ -57,9 +62,11 @@ use crate::schema;
 use crate::schema::containers::resources::{
     MappedDirectory, MappedPipe, Memory, Processor, Storage,
 };
+use crate::schema::layer_management::LayerData;
 use crate::schema::responses::system::SystemExitStatus;
 use crate::schema::utils::Guid;
-use crate::storage::MountedSandbox;
+use crate::storage::{MountedSandbox, Sandbox};
+use crate::utility_vm::{Resources, UtilityVm};
 
 pub use command::{Child, Command, ExitStatus, Output, Stdio};
 
@@ -193,12 +200,76 @@ impl ContainerBuilder {
         Ok(Container {
             id,
             system: Some(system),
-            sandbox: Some(sandbox),
+            root: Some(Root::Host(sandbox)),
+        })
+    }
+
+    /// Creates the container in `vm`, which must be running, on `sandbox`
+    /// and the read-only `layers` under it. Don't mount the sandbox: the VM
+    /// does. Paths given to [`map_directory`](Self::map_directory) and
+    /// [`map_pipe`](Self::map_pipe) are the host's, as for other containers.
+    ///
+    /// Containers in the same VM can share a
+    /// [`network_namespace`](Self::network_namespace). Create the first of
+    /// them before the others, not at the same time.
+    ///
+    /// It isn't running yet: call [`Container::start`]. It keeps the VM
+    /// running, even if `vm` is dropped, until it is closed.
+    pub fn create_in(
+        self,
+        vm: &UtilityVm,
+        sandbox: &Sandbox,
+        layers: &LayerData,
+    ) -> Result<Container> {
+        block_on(self.create_in_async(vm, sandbox, layers))
+    }
+
+    /// Creates the container in `vm` as [`create_in`](Self::create_in) does.
+    pub async fn create_in_async(
+        mut self,
+        vm: &UtilityVm,
+        sandbox: &Sandbox,
+        layers: &LayerData,
+    ) -> Result<Container> {
+        // Removes what it added if something fails.
+        let mut resources = Resources::new(Arc::clone(&vm.machine));
+        let qos = self.container.storage.qos.take();
+        self.container.storage = resources.storage(sandbox, layers).await?;
+        self.container.storage.qos = qos;
+        resources.mappings(&mut self.container).await?;
+        let namespace = &self.container.networking.namespace;
+        if !namespace.is_empty() {
+            resources.network(namespace).await?;
+        }
+        let hosted = schema::HostedSystem {
+            schema_version: schema::Version::default(),
+            container: self.container,
+        };
+        let system = schema::ComputeSystem {
+            owner: self.owner,
+            hosting_system_id: resources.machine().id.clone(),
+            hosted_system: serde_json::to_value(&hosted).expect("HostedSystem serializes"),
+            should_terminate_on_last_handle_closed: true,
+            ..schema::ComputeSystem::default()
+        };
+        let document = serde_json::to_string(&system).expect("ComputeSystem serializes");
+        let system = ComputeSystem::create_async(&self.id, &document).await?;
+        Ok(Container {
+            id: self.id,
+            system: Some(system),
+            root: Some(Root::Vm(resources)),
         })
     }
 }
 
-/// A process-isolated Windows container.
+/// What a container's file system is on.
+#[derive(Debug)]
+enum Root {
+    Host(MountedSandbox),
+    Vm(Resources),
+}
+
+/// A Windows container.
 ///
 /// Dropping it stops the container and unmounts its sandbox, ignoring
 /// errors; call [`close`](Self::close) to see them. What the container
@@ -208,7 +279,7 @@ pub struct Container {
     id: String,
     /// `None` once closed.
     system: Option<ComputeSystem>,
-    sandbox: Option<MountedSandbox>,
+    root: Option<Root>,
 }
 
 impl Container {
@@ -299,7 +370,11 @@ impl Container {
             .terminate()
             .and_then(|()| self.wait(Some(CLOSE_TIMEOUT)).map(drop));
         self.system = None;
-        let unmounted = self.sandbox.take().map_or(Ok(()), MountedSandbox::unmount);
+        let unmounted = match self.root.take() {
+            Some(Root::Host(sandbox)) => sandbox.unmount(),
+            Some(Root::Vm(mut resources)) => block_on(resources.release()),
+            None => Ok(()),
+        };
         stopped.and(unmounted)
     }
 }
@@ -311,7 +386,7 @@ impl Drop for Container {
 }
 
 /// Stopping a container that has already stopped is fine.
-fn stopping(result: Result<()>) -> Result<()> {
+pub(crate) fn stopping(result: Result<()>) -> Result<()> {
     match result {
         Err(error) if error.code() == codes::HCS_E_SYSTEM_ALREADY_STOPPED => Ok(()),
         result => result,
