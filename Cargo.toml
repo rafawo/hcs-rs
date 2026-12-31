@@ -34,7 +34,13 @@ cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
 pull = ["layers", "dep:dkreg"]
 # Windows containers, process isolated or in utility VMs, and the commands run
 # in them. Windows only.
-containers = ["storage"]
+containers = [
+    "storage",
+    "windows-sys/Win32_NetworkManagement_NetManagement",
+    "windows-sys/Win32_System_Console",
+    "windows-sys/Win32_System_Environment",
+    "windows-sys/Win32_System_Pipes",
+]
 # WIM images: reading, applying and capturing them, and installing one as a
 # utility VM image. Windows only; adds no dependency.
 images = ["storage"]

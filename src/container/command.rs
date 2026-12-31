@@ -116,7 +116,7 @@ impl OciProcess {
 
 /// Adds `arg` to `line`, quoted so that the C runtime's parser, which most
 /// programs use, gets it back unchanged.
-fn push_arg(line: &mut String, arg: &str) {
+pub(super) fn push_arg(line: &mut String, arg: &str) {
     if !line.is_empty() {
         line.push(' ');
     }
@@ -424,6 +424,10 @@ pub struct ExitStatus {
 }
 
 impl ExitStatus {
+    pub(super) fn new(code: u32) -> Self {
+        Self { code }
+    }
+
     /// Whether the exit code is 0.
     pub fn success(self) -> bool {
         self.code == 0
@@ -672,21 +676,21 @@ impl Child {
 }
 
 /// A stream being read to its end.
-struct Collect {
+pub(super) struct Collect {
     /// `None` at the end.
     reader: Option<PipeReader>,
-    data: Vec<u8>,
+    pub(super) data: Vec<u8>,
 }
 
 impl Collect {
-    fn new(reader: Option<PipeReader>) -> Self {
+    pub(super) fn new(reader: Option<PipeReader>) -> Self {
         Self {
             reader,
             data: Vec::new(),
         }
     }
 
-    fn poll(&mut self, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+    pub(super) fn poll(&mut self, context: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let mut buffer = [0; 4096];
         while let Some(reader) = &mut self.reader {
             match reader.poll_read_into(context, &mut buffer) {

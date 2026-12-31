@@ -52,6 +52,7 @@
 //! work with any runtime.
 
 mod command;
+mod host_process;
 mod job;
 pub(crate) mod limits;
 mod linux;
@@ -75,6 +76,7 @@ use crate::storage::{MountedSandbox, Sandbox};
 use crate::utility_vm::{Guest, Resources, UtilityVm};
 
 pub use command::{Child, Command, ExitStatus, Output, Stdio};
+pub use host_process::{HostChild, HostCommand, HostProcessContainer, HostProcessContainerBuilder};
 pub use linux::{LinuxContainer, LinuxContainerBuilder};
 
 /// How long [`Container::close`] waits for the container to stop.
@@ -377,7 +379,7 @@ impl Container {
                 "only a process-isolated container has processor affinity",
             ));
         }
-        job::ContainerJob::open(&self.id)?.set_affinity(processors)
+        job::Job::open_container(&self.id)?.set_affinity(processors)
     }
 
     /// Asks the container to shut down, so that its processes and services
