@@ -48,6 +48,8 @@
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
 
+#[cfg(feature = "confidential")]
+pub mod confidential;
 mod cpu_group;
 mod migration;
 mod pci;
@@ -114,6 +116,8 @@ pub struct UtilityVmBuilder {
     /// The files the VM opens.
     files: Vec<PathBuf>,
     template: Option<Arc<Machine>>,
+    version: schema::Version,
+    confidential: bool,
     machine: schema::VirtualMachine,
 }
 
@@ -201,13 +205,15 @@ impl UtilityVmBuilder {
         for file in &self.files {
             grant_vm_access(&self.id, file)?;
         }
-        let disks = match self.guest {
-            Guest::Windows => BTreeSet::from([0]),
-            Guest::Linux => BTreeSet::new(),
-        };
+        // The numbers that the VM's own disks have.
+        let controller = self.machine.devices.scsi.get(SCSI_CONTROLLER);
+        let disks = controller
+            .map(|controller| controller.attachments.keys().copied().collect())
+            .unwrap_or_default();
         let destination = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
             owner: self.owner,
+            schema_version: self.version,
             virtual_machine: Some(self.machine),
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
@@ -219,8 +225,8 @@ impl UtilityVmBuilder {
                 id: self.id,
                 system,
                 _template: self.template,
-
                 destination,
+                confidential: self.confidential,
                 shares: AtomicU32::new(0),
                 guest: self.guest,
                 disks: Mutex::new(disks),
@@ -245,13 +251,14 @@ pub(crate) struct Machine {
     pub(crate) system: ComputeSystem,
     /// The VM that this one was cloned from, which must outlive it.
     _template: Option<Arc<Machine>>,
-
     /// Whether it started as the destination of a live migration.
     destination: bool,
+    /// Whether its agent expects a security policy.
+    #[cfg_attr(not(feature = "guest"), allow(dead_code))]
+    pub(crate) confidential: bool,
     /// How many shares were added, to name the next one.
     shares: AtomicU32,
-    /// The numbers (LUNs) in use on the SCSI controller. 0 is a Windows
-    /// VM's own disk.
+    /// The numbers (LUNs) in use on the SCSI controller.
     disks: Mutex<BTreeSet<u32>>,
     /// What several containers use.
     shared: Mutex<HashMap<resources::Key, resources::Shared>>,
@@ -272,6 +279,21 @@ fn default_topology() -> Topology {
         },
         ..Topology::default()
     }
+}
+
+/// Containers in a Windows VM get network compartments of their own.
+fn enable_compartments(machine: &mut schema::VirtualMachine) {
+    machine.registry_changes.add_values.push(RegistryValue {
+        key: RegistryKey {
+            hive: RegistryHive::System,
+            name: r"CurrentControlSet\Services\gns".to_owned(),
+            volatile: false,
+        },
+        name: "EnableCompartmentNamespace".to_owned(),
+        value_type: RegistryValueType::DWord,
+        value_data: Some(RegistryValueData::DWordValue(1)),
+        custom_type: None,
+    });
 }
 
 fn default_sockets() -> HvSocket {
@@ -375,24 +397,15 @@ impl UtilityVm {
             guest_connection: Some(GuestConnection::default()),
             ..schema::VirtualMachine::default()
         };
-        // Containers in the VM get network compartments of their own.
-        machine.registry_changes.add_values.push(RegistryValue {
-            key: RegistryKey {
-                hive: RegistryHive::System,
-                name: r"CurrentControlSet\Services\gns".to_owned(),
-                volatile: false,
-            },
-            name: "EnableCompartmentNamespace".to_owned(),
-            value_type: RegistryValueType::DWord,
-            value_data: Some(RegistryValueData::DWordValue(1)),
-            custom_type: None,
-        });
+        enable_compartments(&mut machine);
         UtilityVmBuilder {
             id: id.to_owned(),
             owner: "hcs-rs".to_owned(),
             guest: Guest::Windows,
             files: vec![scratch.to_owned()],
             template: None,
+            version: schema::Version::default(),
+            confidential: false,
             machine,
         }
     }
@@ -440,6 +453,8 @@ impl UtilityVm {
             guest: Guest::Linux,
             files: vec![kernel.to_owned(), initrd.to_owned()],
             template: None,
+            version: schema::Version::default(),
+            confidential: false,
             machine,
         }
     }

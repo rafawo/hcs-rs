@@ -594,6 +594,76 @@ fn talks_to_a_windows_agent_without_hcs() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// What a confidential VM's agent is told, with an ordinary VM: this machine
+/// can't run a confidential one.
+#[cfg(feature = "confidential")]
+#[test]
+fn gives_the_agent_a_security_policy() {
+    use hcs_rs::guest::GuestListener;
+    use hcs_rs::utility_vm::confidential::SecurityPolicy;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+    impl Write for Log {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().write(bytes)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let Some(folder) = linux_guest() else { return };
+    let id = format!("hcs-rs-test-policy-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+        .external_guest_connection()
+        .configure(|machine| {
+            let kernel = machine.chipset.linux_kernel_direct.as_mut().unwrap();
+            let line = &mut kernel.kernel_cmd_line;
+            *line = line.replace("-- /bin/gcs", "-- -e 1 /bin/vsockexec -e 109 /bin/gcs");
+        })
+        .create()
+        .unwrap();
+    let log = Log::default();
+    let mut listener = GuestListener::bind_with_log(&vm, log.clone()).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+
+    // hcsshim's agent only knows Rego if it is built with it.
+    let rego = SecurityPolicy::new(b"package policy").unwrap();
+    println!("Rego: {:?}", guest.set_security_policy(&rego));
+    let unknown = SecurityPolicy::new(b"").unwrap().enforcer("no-such-one");
+    let error = guest.set_security_policy(&unknown).unwrap_err();
+    println!("{error:?}");
+    assert!(format!("{error:?}").contains("no-such-one"));
+    let open = SecurityPolicy::new(b"").unwrap().enforcer("open_door");
+    guest.set_security_policy(&open).unwrap();
+    let error = guest.set_security_policy(&open).unwrap_err();
+    assert!(format!("{error:?}").contains("already"), "{error:?}");
+    assert!(guest.command("true").status().unwrap().success());
+
+    vm.close().unwrap();
+    let log = log.0.lock().unwrap();
+    println!("{}", String::from_utf8_lossy(&log));
+    assert!(!log.is_empty());
+}
+
+#[cfg(feature = "confidential")]
+#[test]
+fn marks_the_scratch_disk_of_a_confidential_vm() {
+    let dir = temp_dir("confidential");
+    let path = dir.join("scratch.vhdx");
+    hcs_rs::utility_vm::confidential::create_windows_scratch(&path, 1 << 30).unwrap();
+    let disk = virtdisk_rs::VirtualDisk::open(&path).open().unwrap();
+    assert_eq!(
+        disk.virtual_disk_id().unwrap().to_string(),
+        "a7b3c5d1-4e2f-4a8b-9c6d-1e3f5a7b9c2d"
+    );
+    drop(disk);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A program that counts in the VM, to see whether it kept running.
 #[cfg(feature = "guest")]
 const COUNTER: &str =

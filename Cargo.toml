@@ -47,6 +47,9 @@ images = ["storage"]
 # The protocol of the agent in a utility VM, without HCS in between. Windows
 # only; adds no dependency.
 guest = ["containers", "sockets"]
+# Confidential utility VMs (AMD SEV-SNP), and the security policy of their
+# agent. Windows only. Not tested on real hardware.
+confidential = ["guest"]
 # Named pipes and Hyper-V sockets. Windows only; adds no dependency.
 sockets = ["windows-sys/Win32_Networking_WinSock", "windows-sys/Win32_System_Pipes"]
 # futures-io's AsyncRead and AsyncWrite for process pipes and sockets.
