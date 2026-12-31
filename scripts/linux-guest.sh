@@ -8,6 +8,7 @@ set -euo pipefail
 
 # The kernel that WSL 2 uses, from the feed that WSL's own build uses.
 kernel=6.18.64.2-1
+sha256=14b26cde6ad4aa55b8fb1746197d91180b965326ffdd784b4876f4899213c9fe
 feed=https://pkgs.dev.azure.com/shine-oss/wsl/_packaging/WslDependencies/nuget/v3/flat2
 # Microsoft's guest agent for Linux is part of hcsshim.
 hcsshim=59f2424f25284ce444e9d04e6751781b8a33caa9
@@ -21,9 +22,10 @@ cd "$work"
 
 curl -fsSL --retry 3 -o kernel.zip \
     "$feed/microsoft.wsl.kernel/$kernel/microsoft.wsl.kernel.$kernel.nupkg"
-sha256sum kernel.zip
+echo "$sha256  kernel.zip" | sha256sum -c
 unzip -q kernel.zip -d package
-find package -type f -exec ls -l {} +
+# The package has no permissions for its files.
+chmod -R u+rwX package
 cp "$(find package -type f -path '*x64*' -name kernel)" "$out/kernel"
 
 docker build -q -t hcs-rs-linux-guest - <<EOF
