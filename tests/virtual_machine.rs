@@ -20,14 +20,15 @@ mod common;
 mod nat;
 
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use common::{nanoserver, temp_dir};
 use hcs_rs::computecore::ComputeSystem;
-use hcs_rs::container::{Container, Stdio};
-use hcs_rs::layers::LayerStore;
+use hcs_rs::container::{Container, LinuxContainer, Stdio};
+use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
+use hcs_rs::storage;
 use hcs_rs::utility_vm::UtilityVm;
 use nat::Nat;
 
@@ -193,17 +194,14 @@ fn linux_guest() -> Option<PathBuf> {
     folder
 }
 
-#[test]
-fn runs_commands_in_a_linux_vm() {
-    let Some(guest) = linux_guest() else { return };
-    let id = format!("hcs-rs-test-linux-{}", std::process::id());
+/// Boots a Linux VM, and prints its boot messages, in case it doesn't start.
+fn start_linux_vm(id: &str, guest: &Path) -> UtilityVm {
     let pipe = format!(r"\\.\pipe\{id}");
-    let vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"))
+    let vm = UtilityVm::linux(id, &guest.join("kernel"), &guest.join("initrd.img"))
         .console_pipe(&pipe)
         .create()
         .unwrap();
-    // Its boot messages, in case it doesn't start.
-    let console = std::thread::spawn(move || {
+    std::thread::spawn(move || {
         let mut stream = match NamedPipeStream::connect(&pipe, TIMEOUT) {
             Ok(stream) => stream,
             Err(error) => return println!("no console: {error}"),
@@ -216,6 +214,14 @@ fn runs_commands_in_a_linux_vm() {
     let started = std::time::Instant::now();
     vm.start().unwrap();
     println!("the VM started in {:?}", started.elapsed());
+    vm
+}
+
+#[test]
+fn runs_commands_in_a_linux_vm() {
+    let Some(guest) = linux_guest() else { return };
+    let id = format!("hcs-rs-test-linux-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
 
     let output = vm.command("uname").arg("-a").output().unwrap();
     println!("{output:?}");
@@ -246,5 +252,116 @@ fn runs_commands_in_a_linux_vm() {
     assert_eq!(text(&output.stdout), "one\ntwo");
 
     vm.close().unwrap();
-    console.join().unwrap();
+}
+
+/// A small image of one layer.
+fn linux_layer(guest: &Path) -> Vec<u8> {
+    std::fs::read(guest.join("alpine.tar.gz")).unwrap()
+}
+
+#[test]
+fn runs_linux_containers() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-containers");
+    let base = dir.join("alpine.vhd");
+    let imported = linux::import_layer(&base, linux_layer(&guest).as_slice()).unwrap();
+    println!("{imported:?}");
+
+    let id = format!("hcs-rs-test-lcow-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    std::fs::write(shared.join("from-host.txt"), "from the host").unwrap();
+    let nat = Nat::new();
+    let scratch = dir.join("one.vhdx");
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let one = LinuxContainer::builder(&format!("{id}-one"))
+        .hostname("one")
+        .command([
+            "sh",
+            "-c",
+            "read line; echo \"init got $line\"; exec sleep 600",
+        ])
+        .env("GREETING", "hello")
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .memory_mb(256)
+        .map_path(&shared, "/shared", false)
+        .map_path(&shared.join("from-host.txt"), "/one.txt", true)
+        .network_namespace(nat.namespace)
+        .create_in(&vm, &scratch, &[&base])
+        .unwrap();
+    let mut init = one.start().unwrap();
+    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    let mut line = [0; 14];
+    init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
+    assert_eq!(&line, b"init got this\n");
+
+    let run = |container: &LinuxContainer, line: &str| {
+        let output = container.command("sh").args(["-c", line]).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    assert_eq!(
+        run(&one, "echo $GREETING from $(hostname)"),
+        "hello from one"
+    );
+    assert_eq!(run(&one, "cat /etc/alpine-release | cut -c1-2"), "3.");
+    assert_eq!(run(&one, "cat /shared/from-host.txt"), "from the host");
+    assert_eq!(run(&one, "cat /one.txt"), "from the host");
+    run(&one, "echo from the container > /shared/new.txt");
+    let new = std::fs::read(shared.join("new.txt")).unwrap();
+    assert_eq!(text(&new), "from the container");
+    let output = one.command("id").arg("-u").user("nobody").output().unwrap();
+    assert_eq!(text(&output.stdout), "65534");
+    let output = one
+        .command("sh")
+        .args(["-c", "test -t 0 && stty size"])
+        .console(100, 30)
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert_eq!(text(&output.stdout), "30 100");
+    nat.check_with(|url| run(&one, &format!("ip address; wget -T 20 -qO- {url}")));
+
+    // What it changes becomes a layer.
+    run(
+        &one,
+        "echo made > /made.txt; chown 1:2 /made.txt; rm /etc/motd; rm -r /srv; sync",
+    );
+    one.close().unwrap();
+    nat.delete();
+    let mut archive = Vec::new();
+    let exported = linux::export_scratch(&scratch, &mut archive).unwrap();
+    println!("{exported:?}");
+    assert!(exported.deleted >= 2, "{exported:?}");
+    let layer = dir.join("changes.vhd");
+    linux::import_layer(&layer, archive.as_slice()).unwrap();
+
+    // Two containers at once, which share the base layer.
+    let start = |name: &str, layers: &[&Path]| {
+        let scratch = dir.join(format!("{name}.vhdx"));
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let container = LinuxContainer::builder(&format!("{id}-{name}"))
+            .command(["sleep", "600"])
+            .create_in(&vm, &scratch, layers)
+            .unwrap();
+        container.start().unwrap();
+        container
+    };
+    let two = start("two", &[&base, &layer]);
+    let three = start("three", &[&base]);
+    let look = "cat /made.txt; stat -c %u:%g /made.txt; ls -d /etc/motd /srv";
+    assert_eq!(run(&two, look), "made\n1:2");
+    assert_eq!(run(&three, look), "/etc/motd\n/srv");
+    two.close().unwrap();
+    assert_eq!(run(&three, "ls /etc/alpine-release"), "/etc/alpine-release");
+
+    // The container ends with its first process.
+    three.terminate().unwrap();
+    three.wait(Some(TIMEOUT)).unwrap();
+    three.close().unwrap();
+    vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }

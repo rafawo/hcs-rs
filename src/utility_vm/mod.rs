@@ -42,8 +42,8 @@
 //! # }
 //! ```
 //!
-//! [`UtilityVm::linux`] boots a Linux kernel instead, and runs commands in
-//! it. Containers can't be created in one yet.
+//! [`UtilityVm::linux`] boots a Linux kernel instead, for commands in the VM
+//! itself and for a [`LinuxContainer`](crate::container::LinuxContainer).
 //!
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
@@ -66,10 +66,9 @@ use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
 };
 use crate::schema::responses::system::SystemExitStatus;
-use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
-    Attachment, Scsi, VirtualSmb, VirtualSmbShare,
+    Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare,
 };
 use crate::schema::virtual_machines::resources::{
     Chipset, ComPort, HvSocket, LinuxKernelDirect, Uefi, UefiBootDevice, UefiBootEntry,
@@ -181,7 +180,7 @@ impl UtilityVmBuilder {
                 shares: AtomicU32::new(0),
                 guest: self.guest,
                 disks: Mutex::new(disks),
-                namespaces: Mutex::default(),
+                shared: Mutex::default(),
             }),
         })
     }
@@ -205,8 +204,8 @@ pub(crate) struct Machine {
     /// The numbers (LUNs) in use on the SCSI controller. 0 is a Windows
     /// VM's own disk.
     disks: Mutex<BTreeSet<u32>>,
-    /// The network namespaces that containers use.
-    namespaces: Mutex<HashMap<Guid, resources::Namespace>>,
+    /// What several containers use.
+    shared: Mutex<HashMap<resources::Key, resources::Shared>>,
 }
 
 fn default_topology() -> Topology {
@@ -260,8 +259,10 @@ impl Drop for Machine {
 
 /// A virtual machine that runs containers.
 ///
-/// Run containers in it with
-/// [`ContainerBuilder::create_in`](crate::container::ContainerBuilder::create_in).
+/// Run Windows containers in it with
+/// [`ContainerBuilder::create_in`](crate::container::ContainerBuilder::create_in),
+/// and Linux ones with
+/// [`LinuxContainerBuilder::create_in`](crate::container::LinuxContainerBuilder::create_in).
 /// It stops when it and every container in it is dropped, which waits until
 /// its files are free, or at once with [`close`](Self::close).
 #[derive(Debug)]
@@ -373,6 +374,7 @@ impl UtilityVm {
             devices: Devices {
                 scsi: HashMap::from([(SCSI_CONTROLLER.to_owned(), Scsi::default())]),
                 hvsocket: Some(default_sockets()),
+                plan9: Some(Plan9::default()),
                 ..Devices::default()
             },
             guest_connection: Some(GuestConnection {

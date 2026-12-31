@@ -10,6 +10,7 @@
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use hcs_rs::computenetwork::{Endpoint, Namespace, Network};
 use hcs_rs::container::Container;
@@ -34,10 +35,15 @@ pub struct Nat {
     address: String,
     pub namespace: Guid,
     _rule: FirewallRule,
+    _only: MutexGuard<'static, ()>,
 }
+
+/// Tests that run at the same time can't use the same subnet.
+static ONLY: Mutex<()> = Mutex::new(());
 
 impl Nat {
     pub fn new() -> Self {
+        let only = ONLY.lock().unwrap_or_else(PoisonError::into_inner);
         let name = format!("hcs-rs-nat-{}", std::process::id());
         let network = Network::create_from(&HostComputeNetwork::nat(&name, SUBNET, HOST))
             .unwrap_or_else(|error| {
@@ -60,15 +66,26 @@ impl Nat {
             address,
             namespace: namespace.id().unwrap(),
             _rule: FirewallRule::new(&name),
+            _only: only,
         }
     }
 
     /// The container has the endpoint's address and reaches the host.
     pub fn check(&self, container: &Container) {
-        let output = container.command("ipconfig").output().unwrap();
-        println!("{}", text(&output.stdout));
-        assert!(text(&output.stdout).contains(&self.address));
+        self.check_with(|url| {
+            let run = |program: &str, args: &[&str]| {
+                let output = container.command(program).args(args).output().unwrap();
+                println!("{output:?}");
+                text(&output.stdout)
+            };
+            let addresses = run("ipconfig", &[]);
+            let options = ["--silent", "--show-error", "--max-time", "20", url];
+            format!("{addresses}\n{}", run("curl", &options))
+        });
+    }
 
+    /// `fetch` returns the container's addresses and what is at a URL.
+    pub fn check_with(&self, fetch: impl FnOnce(&str) -> String) {
         let listener = TcpListener::bind((HOST, 0)).unwrap();
         let url = format!("http://{}/", listener.local_addr().unwrap());
         let server = std::thread::spawn(move || {
@@ -79,13 +96,10 @@ impl Nat {
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello";
             stream.write_all(reply).unwrap();
         });
-        let output = container
-            .command("curl")
-            .args(["--silent", "--show-error", "--max-time", "20", &url])
-            .output()
-            .unwrap();
-        println!("{output:?}");
-        assert_eq!(text(&output.stdout), "hello");
+        let output = fetch(&url);
+        println!("{output}");
+        assert!(output.contains(&self.address));
+        assert!(output.ends_with("hello"));
         server.join().unwrap();
     }
 

@@ -35,6 +35,8 @@
 //! ```
 
 mod ext4;
+#[cfg(windows)]
+mod scratch;
 mod vhd;
 
 use std::collections::{HashMap, HashSet};
@@ -55,6 +57,9 @@ const OPAQUE_WHITEOUT: &[u8] = b".wh..wh..opq";
 const OVERLAY_PREFIX: &[u8] = b"trusted.overlay.";
 const OPAQUE_XATTR: &[u8] = b"trusted.overlay.opaque";
 const PAX_XATTR_PREFIX: &str = "SCHILY.xattr.";
+
+#[cfg(windows)]
+pub use scratch::export_scratch;
 
 /// What [`import_layer`] wrote.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]

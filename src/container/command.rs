@@ -11,10 +11,13 @@
 use core::fmt;
 use core::future::poll_fn;
 use core::task::{Context, Poll};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+use serde_json::{Value, json};
 use winerror_rs::{Error, HResult, Result, codes};
 
+use super::linux;
 use crate::computecore::{
     ComputeSystem, PipeReader, PipeWriter, Process, block_on, block_on_until,
 };
@@ -44,6 +47,8 @@ pub enum Stdio {
 pub struct Command<'a> {
     system: &'a ComputeSystem,
     parameters: ProcessParameters,
+    /// What a process in a Linux container gets instead.
+    oci: Option<OciProcess>,
     /// `None` is the default of the method that starts it.
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
@@ -56,6 +61,44 @@ impl fmt::Debug for Command<'_> {
             .field("command_line", &self.parameters.command_line)
             .field("working_directory", &self.parameters.working_directory)
             .finish_non_exhaustive()
+    }
+}
+
+/// How a process in a Linux container is described.
+#[derive(Debug, Clone)]
+enum OciProcess {
+    /// By the container's own document.
+    Init,
+    Exec {
+        /// The container's environment.
+        env: BTreeMap<String, String>,
+    },
+}
+
+impl OciProcess {
+    fn document(&self, parameters: &ProcessParameters) -> Option<Value> {
+        let Self::Exec { env } = self else {
+            return None;
+        };
+        let mut env = env.clone();
+        env.extend(
+            parameters
+                .environment
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone())),
+        );
+        let mut process = linux::process(
+            &parameters.command_args,
+            &env,
+            &parameters.working_directory,
+        );
+        if !parameters.user.is_empty() {
+            process["user"]["username"] = parameters.user.as_str().into();
+        }
+        if parameters.emulate_console {
+            linux::set_console(&mut process, parameters.console_size);
+        }
+        Some(process)
     }
 }
 
@@ -99,6 +142,7 @@ impl<'a> Command<'a> {
         Self {
             system,
             parameters,
+            oci: None,
             stdout: None,
             stderr: None,
         }
@@ -113,6 +157,29 @@ impl<'a> Command<'a> {
                 working_directory: "/".to_owned(),
                 ..ProcessParameters::default()
             },
+            oci: None,
+            stdout: None,
+            stderr: None,
+        }
+    }
+
+    /// A command in a Linux container, with the environment `env`.
+    pub(crate) fn in_linux_container(
+        system: &'a ComputeSystem,
+        program: &str,
+        env: BTreeMap<String, String>,
+    ) -> Self {
+        let mut command = Self::linux(system, program);
+        command.oci = Some(OciProcess::Exec { env });
+        command
+    }
+
+    /// The process that a Linux container's document already describes.
+    pub(crate) fn linux_init(system: &'a ComputeSystem) -> Self {
+        Self {
+            system,
+            parameters: ProcessParameters::default(),
+            oci: Some(OciProcess::Init),
             stdout: None,
             stderr: None,
         }
@@ -160,7 +227,9 @@ impl<'a> Command<'a> {
         self
     }
 
-    /// The container's user to run as, such as `ContainerAdministrator`.
+    /// The container's user to run as, such as `ContainerAdministrator`. In a
+    /// Linux container, a name or a number, and optionally a group after a
+    /// colon.
     pub fn user(mut self, name: &str) -> Self {
         name.clone_into(&mut self.parameters.user);
         self
@@ -235,13 +304,29 @@ impl<'a> Command<'a> {
             .await
     }
 
+    fn document(&self) -> String {
+        let parameters = &self.parameters;
+        let document = match &self.oci {
+            None => serde_json::to_value(parameters),
+            // Only a process that isn't the first has an `OciProcess`.
+            Some(oci) => Ok(json!({
+                "CreateStdInPipe": parameters.create_std_in_pipe,
+                "CreateStdOutPipe": parameters.create_std_out_pipe,
+                "CreateStdErrPipe": parameters.create_std_err_pipe,
+                "EmulateConsole": parameters.emulate_console,
+                "ConsoleSize": parameters.console_size,
+                "OciProcess": oci.document(parameters),
+            })),
+        };
+        document.expect("ProcessParameters serializes").to_string()
+    }
+
     /// `default` is for the output streams that weren't set.
     async fn start(mut self, default: Stdio) -> Result<Child> {
         self.parameters.create_std_out_pipe = self.stdout.unwrap_or(default) == Stdio::Piped;
         self.parameters.create_std_err_pipe =
             self.stderr.unwrap_or(default) == Stdio::Piped && !self.parameters.emulate_console;
-        let document =
-            serde_json::to_string(&self.parameters).expect("ProcessParameters serializes");
+        let document = self.document();
         let (process, info) = self.system.create_process_async(&document).await?;
         Ok(Child {
             id: info.process_id,

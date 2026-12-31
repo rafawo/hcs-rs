@@ -240,6 +240,16 @@ pub fn create_utility_vm_scratch(vhd: &Path, utility_vm: &Path) -> Result<()> {
         .map(drop)
 }
 
+/// Creates the disk that a Linux container writes to, at `vhd`: an empty VHD
+/// of up to `size` bytes, which the VM formats. Each container needs its own.
+pub fn create_linux_scratch(vhd: &Path, size: u64) -> Result<()> {
+    VirtualDisk::create(vhd)
+        .size(size)
+        .block_size(BLOCK_SIZE)
+        .create()
+        .map(drop)
+}
+
 /// Deletes the layer or image at `path` and everything in it
 /// (`HcsDestroyLayer`), including files that only the backup and restore
 /// privileges can remove.
@@ -374,8 +384,9 @@ pub struct MountedSandbox {
 }
 
 impl MountedSandbox {
-    /// The sandbox's volume, such as `\\?\Volume{...}\`: the root of the
-    /// container's merged file system.
+    /// The sandbox's volume, such as `\\?\Volume{...}`, which has the
+    /// container's merged file system. To list its root, end the path with a
+    /// backslash.
     pub fn path(&self) -> &Path {
         &self.path
     }

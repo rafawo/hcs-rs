@@ -19,9 +19,10 @@ use serde_json::{Value, json};
 use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
 use winerror_rs::{Error, Result, codes};
 
-use super::{Machine, SCSI_CONTROLLER};
+use super::{Guest, Machine, SCSI_CONTROLLER};
 use crate::computecore::{block_on, grant_vm_access, revoke_vm_access};
 use crate::computenetwork;
+use crate::netschema::HostComputeEndpoint;
 use crate::schema;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::containers::resources::{MappedDirectory, MappedPipe, Storage};
@@ -31,7 +32,7 @@ use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceTy
 use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
-    Attachment, VirtualSmbShare, VirtualSmbShareOptions,
+    Attachment, Plan9Share, VirtualSmbShare, VirtualSmbShareOptions,
 };
 use crate::storage::Sandbox;
 
@@ -39,6 +40,14 @@ use crate::storage::Sandbox;
 const SHARES: &str = r"\\?\VMSMB\VSMB-{dcc079ae-60ba-4d07-847c-3493609c0870}\";
 const SHARES_PATH: &str = "VirtualMachine/Devices/VirtualSmb/Shares";
 const PIPE_PREFIX: &str = r"\\.\pipe\";
+const PLAN9_SHARES_PATH: &str = "VirtualMachine/Devices/Plan9/Shares";
+/// Where hcsshim's agent expects the host's shares.
+const PLAN9_PORT: u32 = 564;
+/// Where a Linux guest mounts layers, containers' disks and shares. A number
+/// follows.
+const LINUX_LAYERS: &str = "/run/hcs-rs/layer";
+const LINUX_SCRATCH: &str = "/run/hcs-rs/scratch";
+const LINUX_SHARES: &str = "/run/hcs-rs/share";
 /// How many disks a SCSI controller takes.
 const DISKS: u32 = 64;
 
@@ -97,20 +106,30 @@ fn disk_path(disk: u32) -> String {
 #[derive(Debug)]
 enum Undo {
     Request(ModifySettingRequest),
-    /// Leaves a network namespace, which the last container removes.
-    Namespace(Guid),
+    /// Stops using what containers share, which the last one removes.
+    Shared(Key),
     /// Frees the number on the SCSI controller.
     Disk(u32),
     Access(PathBuf),
 }
 
-/// A network namespace that was added to a VM.
+/// What several containers in a VM can use at once.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) enum Key {
+    /// A network namespace and its adapters.
+    Namespace(Guid),
+    /// A Linux layer's disk.
+    Layer(PathBuf),
+}
+
 #[derive(Debug, Default)]
-pub(super) struct Namespace {
+pub(super) struct Shared {
     /// How many containers use it.
     users: u32,
-    /// Removes it and its network adapters, last first.
-    removals: Vec<ModifySettingRequest>,
+    /// Removes it, last first.
+    undo: Vec<Undo>,
+    /// Where a layer is in the guest.
+    path: String,
 }
 
 /// Everything a container added to its VM. Dropping it removes it all,
@@ -199,7 +218,7 @@ impl Resources {
     }
 
     /// Attaches the VHD at `path`. Returns its number on the controller.
-    async fn attach_disk(&mut self, path: &Path) -> Result<u32> {
+    async fn attach_disk(&mut self, path: &Path, read_only: bool) -> Result<u32> {
         let disk = {
             let mut disks = self.machine.disks();
             let free = (0..DISKS).find(|disk| !disks.contains(disk));
@@ -215,6 +234,7 @@ impl Resources {
         self.undo.push(Undo::Access(path.to_owned()));
         let attachment = Attachment {
             path: path.display().to_string(),
+            read_only,
             ..Attachment::default()
         };
         self.add(disk_path(disk), value(&attachment), Value::Null)
@@ -238,7 +258,7 @@ impl Resources {
                 cache: None,
             });
         }
-        let disk = self.attach_disk(sandbox.vhd()).await?;
+        let disk = self.attach_disk(sandbox.vhd(), false).await?;
         let root = format!(r"C:\mounts\scsi\m{disk}");
         let mount = json!({ "ContainerPath": root, "Lun": disk });
         self.add_in_guest(ModifyResourceType::MappedVirtualDisk, mount.clone(), mount)
@@ -286,6 +306,27 @@ impl Resources {
         Ok(())
     }
 
+    /// Starts using something shared. The first user, who gets `true`, has to
+    /// add it and pass what removes it to [`finish_sharing`](Self::finish_sharing).
+    fn start_sharing(&mut self, key: &Key) -> bool {
+        let mut shared = self.machine.shared();
+        let users = &mut shared.entry(key.clone()).or_default().users;
+        *users += 1;
+        let first = *users == 1;
+        drop(shared);
+        self.undo.push(Undo::Shared(key.clone()));
+        first
+    }
+
+    /// Everything since `first` in what this container has to undo belongs to
+    /// `key` from now on.
+    fn finish_sharing(&mut self, key: &Key, first: usize, path: String) {
+        if let Some(shared) = self.machine.shared().get_mut(key) {
+            shared.undo = self.undo.split_off(first);
+            shared.path = path;
+        }
+    }
+
     /// Adds an HCN namespace and an adapter for each endpoint in it, unless
     /// another container already did.
     pub(crate) async fn network(&mut self, namespace: &str) -> Result<()> {
@@ -295,88 +336,187 @@ impl Resources {
                 format!("{namespace:?} is not a namespace ID"),
             )
         })?;
-        let first = {
-            let mut namespaces = self.machine.namespaces();
-            let namespace = namespaces.entry(id).or_default();
-            namespace.users += 1;
-            namespace.users == 1
-        };
-        self.undo.push(Undo::Namespace(id));
-        if !first {
+        let key = Key::Namespace(id);
+        if !self.start_sharing(&key) {
             return Ok(());
         }
-        let removable = |request| {
-            if let Some(namespace) = self.machine.namespaces().get_mut(&id) {
-                namespace.removals.push(request);
-            }
-        };
-
+        let first = self.undo.len();
         let namespace = computenetwork::Namespace::open(&id)?.document()?;
-        let resource = ModifyResourceType::NetworkNamespace;
-        let settings = value(&namespace);
-        self.modify(&in_guest(
-            ModifyRequestType::Add,
-            resource.clone(),
-            settings.clone(),
-        ))
-        .await?;
-        removable(in_guest(ModifyRequestType::Remove, resource, settings));
-
+        if self.machine.guest == Guest::Windows {
+            let settings = value(&namespace);
+            let resource = ModifyResourceType::NetworkNamespace;
+            self.add_in_guest(resource, settings.clone(), settings)
+                .await?;
+        }
         for endpoint in namespace.endpoint_ids() {
             let endpoint = computenetwork::Endpoint::open(&endpoint)?.document()?;
             let adapter = Guid::new()?;
-            let in_guest_too = |request_type, change: &str, settings| {
-                let settings = json!({
-                    "AdapterId": adapter,
-                    "RequestType": change,
-                    "Settings": settings,
-                });
-                guest_request(request_type, ModifyResourceType::Network, settings)
-            };
-            // The guest learns the addresses before the adapter shows up.
-            self.modify(&ModifySettingRequest {
-                guest_request: in_guest_too(ModifyRequestType::Add, "PreAdd", value(&endpoint)),
-                ..ModifySettingRequest::default()
-            })
-            .await?;
-            let mut request = ModifySettingRequest {
-                resource_path: format!("VirtualMachine/Devices/NetworkAdapters/{adapter}"),
-                settings: json!({
-                    "EndpointId": endpoint.id,
-                    "MacAddress": endpoint.mac_address,
-                }),
-                guest_request: in_guest_too(ModifyRequestType::Add, "Add", Value::Null),
-                ..ModifySettingRequest::default()
-            };
-            self.modify(&request).await?;
-            request.request_type = ModifyRequestType::Remove;
-            request.guest_request = in_guest_too(ModifyRequestType::Remove, "Remove", Value::Null);
-            removable(request);
+            match self.machine.guest {
+                Guest::Windows => self.windows_adapter(&adapter, &endpoint).await?,
+                Guest::Linux => {
+                    let settings = linux_adapter(&id, &adapter, &endpoint);
+                    let network = ModifyResourceType::Network;
+                    self.adapter(
+                        &adapter,
+                        &endpoint,
+                        guest_request(ModifyRequestType::Add, network.clone(), settings.clone()),
+                        guest_request(ModifyRequestType::Remove, network, settings),
+                    )
+                    .await?;
+                }
+            }
         }
+        self.finish_sharing(&key, first, String::new());
         Ok(())
     }
 
-    /// Leaves a namespace, and removes it if no other container uses it.
-    async fn leave_network(&self, id: Guid) -> Result<()> {
-        let unused = {
-            let mut namespaces = self.machine.namespaces();
-            let Some(namespace) = namespaces.get_mut(&id) else {
-                return Ok(());
-            };
-            namespace.users -= 1;
-            if namespace.users > 0 {
-                return Ok(());
-            }
-            namespaces.remove(&id)
+    async fn windows_adapter(
+        &mut self,
+        adapter: &Guid,
+        endpoint: &HostComputeEndpoint,
+    ) -> Result<()> {
+        let in_guest = |request_type, change: &str, settings| {
+            let settings = json!({
+                "AdapterId": adapter,
+                "RequestType": change,
+                "Settings": settings,
+            });
+            guest_request(request_type, ModifyResourceType::Network, settings)
         };
-        let mut result = Ok(());
-        for request in unused
-            .iter()
-            .flat_map(|unused| unused.removals.iter().rev())
-        {
-            result = result.and(self.modify(request).await);
+        // The guest learns the addresses before the adapter shows up.
+        self.modify(&ModifySettingRequest {
+            guest_request: in_guest(ModifyRequestType::Add, "PreAdd", value(endpoint)),
+            ..ModifySettingRequest::default()
+        })
+        .await?;
+        self.adapter(
+            adapter,
+            endpoint,
+            in_guest(ModifyRequestType::Add, "Add", Value::Null),
+            in_guest(ModifyRequestType::Remove, "Remove", Value::Null),
+        )
+        .await
+    }
+
+    /// Adds a network adapter to the VM, and has the guest use it.
+    async fn adapter(
+        &mut self,
+        adapter: &Guid,
+        endpoint: &HostComputeEndpoint,
+        add_in_guest: Value,
+        remove_in_guest: Value,
+    ) -> Result<()> {
+        let mut request = ModifySettingRequest {
+            resource_path: format!("VirtualMachine/Devices/NetworkAdapters/{adapter}"),
+            settings: json!({
+                "EndpointId": endpoint.id,
+                "MacAddress": endpoint.mac_address,
+            }),
+            guest_request: add_in_guest,
+            ..ModifySettingRequest::default()
+        };
+        self.modify(&request).await?;
+        request.request_type = ModifyRequestType::Remove;
+        request.guest_request = remove_in_guest;
+        self.undo.push(Undo::Request(request));
+        Ok(())
+    }
+
+    /// Mounts a disk in a Linux guest.
+    async fn mount_disk(&mut self, path: &Path, read_only: bool, folder: &str) -> Result<String> {
+        let disk = self.attach_disk(path, read_only).await?;
+        let mount = format!("{folder}{disk}");
+        let mut settings = json!({ "MountPath": mount, "Lun": disk, "ReadOnly": read_only });
+        let removal = settings.clone();
+        if !read_only {
+            // Formats a new disk.
+            settings["EnsureFilesystem"] = true.into();
+            settings["Filesystem"] = "ext4".into();
         }
-        result
+        self.add_in_guest(ModifyResourceType::MappedVirtualDisk, settings, removal)
+            .await?;
+        Ok(mount)
+    }
+
+    /// Makes `layers`, base first, and the disk `scratch` the file system of
+    /// a container in a Linux guest. Returns its path there.
+    pub(crate) async fn linux_storage(
+        &mut self,
+        id: &str,
+        scratch: &Path,
+        layers: &[PathBuf],
+    ) -> Result<String> {
+        let mut mounted = Vec::new();
+        // The guest wants the top layer first.
+        for layer in layers.iter().rev() {
+            let key = Key::Layer(layer.clone());
+            if self.start_sharing(&key) {
+                let first = self.undo.len();
+                let path = self.mount_disk(layer, true, LINUX_LAYERS).await?;
+                self.finish_sharing(&key, first, path);
+            }
+            let shared = self.machine.shared();
+            let path = shared.get(&key).map(|shared| shared.path.clone());
+            mounted.push(json!({ "Path": path.unwrap_or_default() }));
+        }
+        let scratch = self.mount_disk(scratch, false, LINUX_SCRATCH).await?;
+        // The agent deletes a container's bundle, with what is in it, so the
+        // root and the disk with the changes are not there.
+        let root = format!("{scratch}/rootfs");
+        self.add_in_guest(
+            ModifyResourceType::CombinedLayers,
+            json!({
+                "ContainerID": id,
+                "ContainerRootPath": root,
+                "Layers": mounted,
+                "ScratchPath": scratch,
+            }),
+            json!({ "ContainerRootPath": root }),
+        )
+        .await?;
+        Ok(root)
+    }
+
+    /// Shares a folder or a file of the host with a Linux guest. Returns its
+    /// path there.
+    pub(crate) async fn linux_share(&mut self, host: &Path, read_only: bool) -> Result<String> {
+        let number = self.machine.shares.fetch_add(1, Ordering::Relaxed);
+        let name = format!("s{number:x}");
+        let mount = format!("{LINUX_SHARES}{number:x}");
+        let mut guest = mount.clone();
+        let mut flags = Plan9Share::LINUX_METADATA;
+        if read_only {
+            flags |= Plan9Share::READ_ONLY;
+        }
+        let mut share = Plan9Share {
+            name: name.clone(),
+            access_name: name.clone(),
+            path: host.display().to_string(),
+            port: PLAN9_PORT,
+            ..Plan9Share::default()
+        };
+        // As for Windows guests, a file is the only one in its folder.
+        if let (true, Some(folder), Some(file)) = (host.is_file(), host.parent(), host.file_name())
+        {
+            let file = file.to_string_lossy();
+            guest = format!("{guest}/{file}");
+            share.path = folder.display().to_string();
+            share.allowed_files = vec![file.into_owned()];
+            flags |= Plan9Share::RESTRICT_FILE_ACCESS;
+        }
+        share.flags = Some(flags);
+        let removal = json!({ "Name": name, "AccessName": name, "Port": PLAN9_PORT });
+        self.add(PLAN9_SHARES_PATH.to_owned(), value(&share), removal)
+            .await?;
+        let mount = json!({
+            "MountPath": mount,
+            "ShareName": name,
+            "Port": PLAN9_PORT,
+            "ReadOnly": read_only,
+        });
+        self.add_in_guest(ModifyResourceType::MappedDirectory, mount.clone(), mount)
+            .await?;
+        Ok(guest)
     }
 
     /// Removes everything, last first, even if something fails. Returns the
@@ -385,8 +525,12 @@ impl Resources {
         let mut result = Ok(());
         while let Some(undo) = self.undo.pop() {
             let undone = match undo {
+                Undo::Shared(key) => {
+                    let unused = self.machine.stop_using(&key);
+                    self.undo.extend(unused);
+                    Ok(())
+                }
                 Undo::Request(request) => self.modify(&request).await,
-                Undo::Namespace(id) => self.leave_network(id).await,
                 Undo::Disk(disk) => {
                     self.machine.disks().remove(&disk);
                     Ok(())
@@ -413,9 +557,50 @@ impl Machine {
         self.disks.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn namespaces(&self) -> MutexGuard<'_, HashMap<Guid, Namespace>> {
-        self.namespaces
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+    fn shared(&self) -> MutexGuard<'_, HashMap<Key, Shared>> {
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// Returns what removes `key`, if this was its last user.
+    fn stop_using(&self, key: &Key) -> Vec<Undo> {
+        let mut all = self.shared();
+        let Some(shared) = all.get_mut(key) else {
+            return Vec::new();
+        };
+        shared.users -= 1;
+        if shared.users > 0 {
+            return Vec::new();
+        }
+        all.remove(key)
+            .map(|shared| shared.undo)
+            .unwrap_or_default()
+    }
+}
+
+/// How the Linux agent wants to hear about an endpoint.
+fn linux_adapter(namespace: &Guid, adapter: &Guid, endpoint: &HostComputeEndpoint) -> Value {
+    let addresses = endpoint.ip_configurations.iter().map(
+        |address| json!({ "IPAddress": address.ip_address, "PrefixLength": address.prefix_length }),
+    );
+    let routes = endpoint.routes.iter().map(|route| {
+        json!({
+            "NextHop": route.next_hop,
+            "DestinationPrefix": route.destination_prefix,
+            "Metric": route.metric,
+        })
+    });
+    let dns = &endpoint.dns;
+    let mut searches: Vec<&str> = dns.search.iter().map(String::as_str).collect();
+    if !dns.domain.is_empty() {
+        searches.insert(0, &dns.domain);
+    }
+    json!({
+        "NamespaceID": namespace,
+        "ID": adapter,
+        "MacAddress": endpoint.mac_address,
+        "DNSSuffix": searches.join(","),
+        "DNSServerList": dns.server_list.join(","),
+        "IPConfigs": addresses.collect::<Vec<_>>(),
+        "Routes": routes.collect::<Vec<_>>(),
+    })
 }
