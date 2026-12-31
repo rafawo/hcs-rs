@@ -105,8 +105,6 @@ fn runs_a_hyper_v_isolated_container() {
         .network_namespace(nat.namespace)
         .create_in(&vm, &sandbox, &top.layer_data().unwrap())
         .unwrap();
-    // The container keeps the VM.
-    drop(vm);
     container.start().unwrap();
     let run = |line: &str| {
         let output = container.command("cmd").raw_arg(line).output().unwrap();
@@ -135,7 +133,18 @@ fn runs_a_hyper_v_isolated_container() {
 
     nat.check(&container);
 
+    // Another container in the same VM and network outlives the first.
+    let second_sandbox = top.create_sandbox(&dir.join("second.vhdx")).unwrap();
+    let second = Container::builder(&format!("{id}-second"))
+        .network_namespace(nat.namespace)
+        .create_in(&vm, &second_sandbox, &top.layer_data().unwrap())
+        .unwrap();
+    second.start().unwrap();
     container.close().unwrap();
+    // It keeps the VM running.
+    drop(vm);
+    nat.check(&second);
+    second.close().unwrap();
     nat.delete();
     assert!(ComputeSystem::open(&id).is_err());
     store.remove(&top).unwrap();
