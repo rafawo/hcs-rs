@@ -774,3 +774,71 @@ fn saves_and_restores_a_windows_vm() {
     store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+/// Moves a Linux VM to another one, on the same host.
+#[cfg(feature = "guest")]
+#[test]
+fn migrates_a_running_vm() {
+    use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::migration::MigrationFinalOperation;
+    use std::net::{TcpListener, TcpStream};
+
+    let Some(folder) = linux_guest() else { return };
+    let describe = |side: &str| {
+        let id = format!("hcs-rs-test-{side}-{}", std::process::id());
+        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+            .memory_mb(512)
+            .external_guest_connection()
+            .migratable()
+    };
+    let source = describe("source").create().unwrap();
+    let mut listener = GuestListener::bind(&source).unwrap();
+    source.start().unwrap();
+    let guest = listener.accept(TIMEOUT).unwrap();
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    let before = count(&guest);
+
+    // On another host, this and the connection would go over the network.
+    let info = source.prepare_migration().unwrap();
+    let info = serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
+    let destination = describe("destination")
+        .migrated_from(info)
+        .create()
+        .unwrap();
+    let mut listener = GuestListener::bind(&destination).unwrap();
+    let network = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
+    let (far, _) = network.accept().unwrap();
+    let started = std::time::Instant::now();
+    std::thread::scope(|scope| {
+        let receiving = scope.spawn(|| destination.receive(&far));
+        source.send(&near).unwrap();
+        receiving.join().unwrap().unwrap();
+    });
+    source
+        .finish_migration(MigrationFinalOperation::Stop)
+        .unwrap();
+    destination
+        .finish_migration(MigrationFinalOperation::Resume)
+        .unwrap();
+    println!("moved in {:?}", started.elapsed());
+    source.close().unwrap();
+
+    // The same programs still run.
+    let guest = listener.accept_again(TIMEOUT).unwrap();
+    let output = guest.command("cat").arg("/marker").output().unwrap();
+    assert_eq!(text(&output.stdout), "was here");
+    let after = count(&guest);
+    println!("counted to {before}, then {after}");
+    assert!(after >= before);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(count(&guest) > after);
+    let counter = guest.open_process(counter.id()).unwrap();
+    let short = Duration::from_millis(200);
+    assert!(counter.wait_timeout(short).unwrap().is_none());
+    let id = counter.id().to_string();
+    guest.command("kill").arg("-9").arg(&id).status().unwrap();
+    assert!(counter.wait_timeout(TIMEOUT).unwrap().is_some());
+    destination.close().unwrap();
+}
