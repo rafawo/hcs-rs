@@ -61,7 +61,7 @@ jobs:
         with:
           name: linux-guest
           path: linux-guest
-      - run: cargo test $PATCH --all-features --all-targets -- --nocapture
+      - run: cargo test $PATCH --all-features --all-targets --no-fail-fast -- --nocapture
         env:
           HCS_RS_LINUX_GUEST: ${{ github.workspace }}\linux-guest
       - run: cargo test $PATCH --all-features --doc
