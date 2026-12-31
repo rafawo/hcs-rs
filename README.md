@@ -30,6 +30,7 @@ All of them are served by the Host Compute Service (vmcompute.exe). The C declar
 | `cimfs` | no | CimFS images (cimfs.dll), and Windows image layers in them. Windows only; turns on `layers`. |
 | `containers` | no | Windows containers, process isolated or in utility VMs (Hyper-V isolation), Linux containers in Linux VMs, and the commands run in them. Windows only; turns on `storage`. |
 | `guest` | no | The protocol of the agent in a utility VM, to run commands and containers in it without HCS in between, as hcsshim does. Windows only; turns on `containers` and `sockets`. |
+| `confidential` | no | Confidential VMs, Linux and Windows, and the security policy of their agent. Not tested on real hardware. Windows only; turns on `guest`. |
 | `images` | no | WIM images: reading, applying and capturing them, and installing one as a utility VM image. Windows only; turns on `storage`. |
 | `pull` | no | Pulling Windows and Linux images from registries and unpacking them. Adds dkreg, and turns on `layers`. |
 | `sockets` | no | Named pipes and Hyper-V sockets, to talk with programs in containers and VMs. Windows only; adds no dependency. |
@@ -71,6 +72,7 @@ CI runs the crate on Windows Server 2025, with real containers, Windows and Linu
 
 - CPU groups (`utility_vm::cpu_group`), and changing the processor limits of a running VM.
 - PCI devices in VMs (`utility_vm::pci`).
+- Confidential VMs (`utility_vm::confidential`).
 
 ## Status
 
@@ -134,6 +136,7 @@ Other changes:
 - `netschema` has the HCN documents: networks, endpoints, namespaces, load balancers, their policies, queries and changes. With the `schema` feature, `computenetwork`'s types take and return them: `create_from`, `list`, `find`, `document`, `Network::add_endpoint`, `Namespace::add_endpoint` and `change_policies`. `HostComputeNetwork::nat` describes a NAT network in one call, and a container joins one with `ContainerBuilder::network_namespace`. Policies and values this crate doesn't know are kept as they are.
 - New `utility_vm::cpu_group`: `CpuGroup` creates, lists, changes and deletes the hypervisor's CPU groups, and `UtilityVmBuilder::cpu_group` and `UtilityVm::set_cpu_group` put VMs in them. `UtilityVm::set_processor_limits` changes the limits of a running VM. Not tested on a host that allows them.
 - New `utility_vm::pci`: `UtilityVmBuilder::pci_devices` and `UtilityVm::assign_device` give a VM devices of the host, `UtilityVm::install_drivers` installs their drivers, and `LinuxContainerBuilder::device` passes one on to a container. Not tested with a device.
+- New `confidential` feature (Windows): `UtilityVm::confidential_linux` and `confidential_windows` describe confidential VMs, whose memory the host can't read, and `SecurityPolicy` says what their agent allows. Not tested on a host with the hardware.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

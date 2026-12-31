@@ -42,13 +42,17 @@ mod process;
 mod promise;
 
 use core::fmt;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU32;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use winerror_rs::{Error, Result, codes};
+use windows_sys::Win32::Security::Cryptography::{
+    BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
+};
+use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
 
 use self::bridge::{Bridge, Call, VM};
@@ -57,6 +61,8 @@ use crate::computecore::{block_on, block_on_until};
 use crate::container::{Child, Command};
 use crate::schema::responses::system::Properties;
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream};
+#[cfg(feature = "confidential")]
+use crate::utility_vm::confidential::{SecurityPolicy, fragment_request};
 use crate::utility_vm::{Guest, UtilityVm};
 
 pub(crate) use process::GuestProcess;
@@ -70,20 +76,85 @@ const WINDOWS_HOST: Guid = Guid::from_u128(0x894cc2d6_9d79_424f_93fe_42969ae6d8d
 /// The service that a Windows guest's agent connects to.
 const WINDOWS_SERVICE: Guid = Guid::from_u128(0xacef5661_84a1_4e44_856b_6245e69f4620);
 
+/// The service that a confidential Windows guest's agent connects to.
+const CONFIDENTIAL_WINDOWS_SERVICE: Guid = Guid::from_u128(0xae8da506_a019_4553_a52b_902bc0fa0411);
+
+/// The port where a Linux guest's `init -e 1` reads random data.
+const ENTROPY_PORT: u32 = 1;
+const ENTROPY_LEN: usize = 512;
+
+/// The port where a Linux guest's `vsockexec -e 109` writes the agent's log.
+const LOG_PORT: u32 = 109;
+
 fn timed_out(what: &str) -> Error {
     Error::with_detail(codes::HCS_E_OPERATION_TIMEOUT, what)
 }
 
 /// Waits for the agent in a VM to connect.
-#[derive(Debug)]
 pub struct GuestListener {
     listener: HvSocketListener,
+    /// What the guest connects to before its agent runs.
+    entropy: Option<HvSocketListener>,
+    log: Option<(HvSocketListener, Box<dyn io::Write + Send>)>,
     os: Guest,
+}
+
+impl fmt::Debug for GuestListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GuestListener")
+            .field("addr", &self.listener.addr())
+            .field("os", &self.os)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Random data from Windows.
+fn random(buffer: &mut [u8]) -> Result<()> {
+    // SAFETY: the buffer has the length passed. The system's own generator
+    // needs no handle.
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            buffer.as_mut_ptr(),
+            buffer.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status < 0 {
+        return Err(HResult::from_nt(status).into());
+    }
+    Ok(())
 }
 
 impl GuestListener {
     /// Listens for the agent in `vm`. Call it before the VM starts.
+    ///
+    /// For a confidential Linux VM it does what
+    /// [`bind_with_log`](Self::bind_with_log) does, without keeping the log.
     pub fn bind(vm: &UtilityVm) -> Result<Self> {
+        if vm.machine.confidential && vm.machine.guest == Guest::Linux {
+            return Self::bind_with_log(vm, io::sink());
+        }
+        Self::listen(vm)
+    }
+
+    /// Listens for the agent in a Linux `vm`, and writes the agent's log to
+    /// `log` from a thread of its own. It also gives the VM random data
+    /// while it starts.
+    ///
+    /// The VM has to ask for both: its kernel's command line ends with
+    /// `-- -e 1 /bin/vsockexec -e 109 /bin/gcs` and the agent's options.
+    /// That's always so for a confidential VM.
+    pub fn bind_with_log(vm: &UtilityVm, log: impl io::Write + Send + 'static) -> Result<Self> {
+        let mut listener = Self::listen(vm)?;
+        let id = listener.listener.addr().vm_id;
+        let listen = |port| HvSocketListener::bind(HvSocketAddr::vsock(id, port));
+        listener.entropy = Some(listen(ENTROPY_PORT)?);
+        listener.log = Some((listen(LOG_PORT)?, Box::new(log)));
+        Ok(listener)
+    }
+
+    fn listen(vm: &UtilityVm) -> Result<Self> {
         let properties = vm.system().properties(None)?;
         let properties: Properties = serde_json::from_str(&properties).map_err(|error| {
             let detail = format!("HCS returned invalid properties: {error}: {properties}");
@@ -93,10 +164,18 @@ impl GuestListener {
         let os = vm.machine.guest;
         let addr = match os {
             Guest::Linux => HvSocketAddr::vsock(id, LINUX_PORT),
+            Guest::Windows if vm.machine.confidential => {
+                HvSocketAddr::new(id, CONFIDENTIAL_WINDOWS_SERVICE)
+            }
             Guest::Windows => HvSocketAddr::new(id, WINDOWS_SERVICE),
         };
         let listener = HvSocketListener::bind(addr)?;
-        Ok(Self { listener, os })
+        Ok(Self {
+            listener,
+            entropy: None,
+            log: None,
+            os,
+        })
     }
 
     /// Waits for the VM to start and its agent to connect.
@@ -108,6 +187,23 @@ impl GuestListener {
 
     /// Resolves when the VM's agent has connected.
     pub async fn accept_async(&mut self) -> Result<GuestConnection> {
+        // The guest connects to each in turn. What is done isn't repeated if
+        // the caller gives up and tries again.
+        if let Some(listener) = &mut self.entropy {
+            let mut stream = listener.accept_async().await?;
+            let mut data = [0; ENTROPY_LEN];
+            random(&mut data)?;
+            io::Write::write_all(&mut stream, &data)?;
+            stream.close_write()?;
+            self.entropy = None;
+        }
+        if let Some((listener, _)) = &mut self.log {
+            let mut stream = listener.accept_async().await?;
+            if let Some((_, mut log)) = self.log.take() {
+                // It ends when the VM does.
+                std::thread::spawn(move || io::copy(&mut stream, &mut log));
+            }
+        }
         let stream = self.listener.accept_async().await?;
         GuestConnection::new(stream, self.os, true).await
     }
@@ -252,6 +348,28 @@ impl GuestConnection {
     /// Asks for a change as [`modify`](Self::modify) does.
     pub async fn modify_async(&self, request: &Value) -> Result<()> {
         self.inner.modify(VM, request).await
+    }
+
+    /// Gives the agent of a confidential VM the policy that the VM was
+    /// created with. Call it before anything else. The agent takes only one,
+    /// and refuses it if the processor vouches for another one.
+    ///
+    /// An ordinary VM's agent takes one too, without any proof that the
+    /// policy is the right one.
+    #[cfg(feature = "confidential")]
+    pub fn set_security_policy(&self, policy: &SecurityPolicy) -> Result<()> {
+        self.modify(&policy.request())
+    }
+
+    /// Gives the agent of a confidential VM an addition to its policy: a
+    /// signed file (COSE_Sign1) from someone whom the policy trusts.
+    /// `media_type` says what it is, such as `application/cose-x509+rego`
+    /// for a policy fragment.
+    ///
+    /// **Not tested**, see [`confidential`](crate::utility_vm::confidential).
+    #[cfg(feature = "confidential")]
+    pub fn add_policy_fragment(&self, fragment: &[u8], media_type: &str) -> Result<()> {
+        self.modify(&fragment_request(fragment, media_type))
     }
 
     /// Creates the container `id` from a document: hcsshim's
