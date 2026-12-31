@@ -70,6 +70,7 @@ The `schema` module builds anywhere, so code that writes HCS documents can be te
 CI runs the crate on Windows Server 2025, with real containers, Windows and Linux VMs, networks and images from registries. A few features need hardware or a Windows version that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and are checked only as far as the documents they write:
 
 - CPU groups (`utility_vm::cpu_group`), and changing the processor limits of a running VM.
+- PCI devices in VMs (`utility_vm::pci`).
 
 ## Status
 
@@ -132,6 +133,7 @@ Other changes:
 - Reading HCS's answers no longer fails when it leaves a field out. `OsType` and `State` have `Unknown`, which is `OsType`'s default, and `CacheMode` has `Unspecified`, its default. `TimeZoneInformation`'s fields are public.
 - `netschema` has the HCN documents: networks, endpoints, namespaces, load balancers, their policies, queries and changes. With the `schema` feature, `computenetwork`'s types take and return them: `create_from`, `list`, `find`, `document`, `Network::add_endpoint`, `Namespace::add_endpoint` and `change_policies`. `HostComputeNetwork::nat` describes a NAT network in one call, and a container joins one with `ContainerBuilder::network_namespace`. Policies and values this crate doesn't know are kept as they are.
 - New `utility_vm::cpu_group`: `CpuGroup` creates, lists, changes and deletes the hypervisor's CPU groups, and `UtilityVmBuilder::cpu_group` and `UtilityVm::set_cpu_group` put VMs in them. `UtilityVm::set_processor_limits` changes the limits of a running VM. Not tested on a host that allows them.
+- New `utility_vm::pci`: `UtilityVmBuilder::pci_devices` and `UtilityVm::assign_device` give a VM devices of the host, `UtilityVm::install_drivers` installs their drivers, and `LinuxContainerBuilder::device` passes one on to a container. Not tested with a device.
 - Schema fixes: `Container::assigned_devices` is a list, and `Processor::maximum` and `RegistryFlushState::enabled` are public.
 - Tests of the read-only HCS calls run on GitHub's Windows runners.
 

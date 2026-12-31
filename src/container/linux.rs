@@ -21,7 +21,7 @@ use crate::computecore::{ComputeSystem, block_on};
 use crate::schema;
 use crate::schema::responses::system::SystemExitStatus;
 use crate::schema::utils::Guid;
-use crate::utility_vm::{Guest, Resources, UtilityVm};
+use crate::utility_vm::{AssignedDevice, Guest, Resources, UtilityVm, oci_device};
 
 const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 
@@ -247,6 +247,19 @@ impl LinuxContainerBuilder {
             container: container.to_owned(),
             read_only,
         });
+        self
+    }
+
+    /// Lets the container use the device files of a PCI device that the VM
+    /// has. **Not tested**, see [`AssignedDevice`].
+    pub fn device(mut self, device: &AssignedDevice) -> Self {
+        let devices = &mut self.spec["windows"]["devices"];
+        if !devices.is_array() {
+            *devices = json!([]);
+        }
+        if let Some(devices) = devices.as_array_mut() {
+            devices.push(oci_device(device));
+        }
         self
     }
 

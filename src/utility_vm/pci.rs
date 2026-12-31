@@ -1,0 +1,223 @@
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
+// Licensed under the Apache License, Version 2.0
+// <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
+// <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
+// All files in the project carrying such notice may not be copied, modified, or distributed
+// except according to those terms.
+// THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
+
+//! Giving a VM the host's PCI devices.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use serde_json::Value;
+use winerror_rs::{Error, Result, codes};
+
+use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
+use crate::computecore::block_on;
+use crate::schema::utils::Guid;
+use crate::schema::virtual_machines::resources::vpci::{VirtualPciDevice, VirtualPciFunction};
+
+/// What pnputil exits with when it had nothing better to install.
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+/// The kind of VMBus channel that PCI devices are on.
+const PCI_CHANNEL: &str = "{44c4f61d-4444-4400-9d52-802e27ede19f}";
+
+fn vpci_device(instance_path: &str, function: u16) -> VirtualPciDevice {
+    VirtualPciDevice {
+        functions: vec![VirtualPciFunction {
+            device_instance_path: Some(instance_path.to_owned()),
+            virtual_function: Some(function),
+            ..VirtualPciFunction::default()
+        }],
+        ..VirtualPciDevice::default()
+    }
+}
+
+impl UtilityVmBuilder {
+    /// Prepares the VM for [`UtilityVm::assign_device`]: the host reserves
+    /// all of its memory, which devices access directly, and a Linux kernel
+    /// looks for PCI devices. **Not tested**, see [`AssignedDevice`].
+    pub fn pci_devices(mut self) -> Self {
+        let memory = &mut self.machine.compute_topology.memory;
+        memory.allow_overcommit = false;
+        memory.enable_hot_hint = false;
+        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
+            kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(NO_PCI, " ");
+        }
+        self
+    }
+}
+
+/// A PCI device of the host that a VM uses, from
+/// [`UtilityVm::assign_device`]. The VM gives it back when this is dropped,
+/// or with [`remove`](Self::remove), which returns errors.
+///
+/// **Not tested:** the machines that run this crate's tests have no device
+/// to assign. This follows what
+/// [hcsshim](https://github.com/microsoft/hcsshim) does.
+///
+/// ```no_run
+/// # fn main() -> winerror_rs::Result<()> {
+/// # fn vm() -> hcs_rs::utility_vm::UtilityVm { todo!() }
+/// // A running VM whose builder had `pci_devices`.
+/// let vm = vm();
+/// // Dismounted from the host before, with PowerShell's
+/// // Dismount-VMHostAssignableDevice.
+/// let device = vm.assign_device(r"PCIP\VEN_10DE&DEV_1EB8&SUBSYS_12A210DE&REV_A1\4&1&0&0008", 0)?;
+/// let drivers = vm.install_drivers(std::path::Path::new(r"C:\drivers\gpu"))?;
+/// println!("{}", device.guest_instance_id());
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct AssignedDevice {
+    id: Guid,
+    resources: Resources,
+}
+
+impl AssignedDevice {
+    /// The ID of the device's VMBus channel, which is how a Linux guest
+    /// finds it.
+    pub fn id(&self) -> Guid {
+        self.id
+    }
+
+    /// The instance ID that a Windows guest gives the device's VMBus
+    /// channel. The device itself is its child.
+    pub fn guest_instance_id(&self) -> String {
+        format!(r"VMBUS\{PCI_CHANNEL}\{{{}}}", self.id)
+    }
+
+    /// Takes the device from the VM.
+    pub fn remove(mut self) -> Result<()> {
+        block_on(self.resources.release())
+    }
+}
+
+/// Drivers from [`UtilityVm::install_drivers`]. Keep it for as long as the
+/// VM uses them: dropping it takes their files away.
+#[derive(Debug)]
+pub struct InstalledDrivers {
+    _resources: Resources,
+}
+
+impl UtilityVm {
+    /// Gives the running VM a PCI device of the host.
+    ///
+    /// `instance_path` is the device's instance path, and `function` the
+    /// index of its virtual function, or 0. Nothing on the host can use the
+    /// device meanwhile, so it has to be dismounted first. Create the VM
+    /// with [`UtilityVmBuilder::pci_devices`].
+    ///
+    /// **Not tested**, see [`AssignedDevice`].
+    pub fn assign_device(&self, instance_path: &str, function: u16) -> Result<AssignedDevice> {
+        block_on(self.assign_device_async(instance_path, function))
+    }
+
+    /// Gives the VM a device as [`assign_device`](Self::assign_device) does.
+    pub async fn assign_device_async(
+        &self,
+        instance_path: &str,
+        function: u16,
+    ) -> Result<AssignedDevice> {
+        let id = Guid::new()?;
+        let mut resources = Resources::new(Arc::clone(&self.machine));
+        resources
+            .pci_device(&id, &vpci_device(instance_path, function))
+            .await?;
+        Ok(AssignedDevice { id, resources })
+    }
+
+    /// Installs drivers of the host in the running VM, such as an assigned
+    /// device's.
+    ///
+    /// For a Windows VM, `drivers` is a folder with the .inf files and what
+    /// belongs to them, in subfolders too. For a Linux VM it is a VHD with
+    /// an ext4 file system that has the modules in `/lib/modules/<release>`,
+    /// for the VM's own kernel.
+    ///
+    /// **Not tested**, see [`AssignedDevice`].
+    pub fn install_drivers(&self, drivers: &Path) -> Result<InstalledDrivers> {
+        block_on(self.install_drivers_async(drivers))
+    }
+
+    /// Installs drivers as [`install_drivers`](Self::install_drivers) does.
+    pub async fn install_drivers_async(&self, drivers: &Path) -> Result<InstalledDrivers> {
+        let mut resources = Resources::new(Arc::clone(&self.machine));
+        let command = match self.machine.guest {
+            Guest::Windows => {
+                let folder = resources.read_only_folder(drivers).await?;
+                self.command(r"C:\Windows\System32\pnputil.exe").args([
+                    "/add-driver",
+                    &format!(r"{folder}\*.inf"),
+                    "/subdirs",
+                    "/install",
+                ])
+            }
+            Guest::Linux => {
+                let disk = resources.linux_drivers(drivers).await?;
+                // The agent's tool writes next to the read-only disk.
+                let writable = format!("/run/drivers/{}", Guid::new()?);
+                self.command("/bin/install-drivers").args([writable, disk])
+            }
+        };
+        let output = command.output_async().await?;
+        let code = output.status.code();
+        let nothing_newer = self.machine.guest == Guest::Windows && code == ERROR_NO_MORE_ITEMS;
+        if code != 0 && !nothing_newer {
+            let text = [output.stdout, output.stderr].concat();
+            let text = String::from_utf8_lossy(&text);
+            return Err(Error::with_detail(
+                codes::E_FAIL,
+                format!("installing drivers exited with {code}: {}", text.trim()),
+            ));
+        }
+        Ok(InstalledDrivers {
+            _resources: resources,
+        })
+    }
+}
+
+/// How a Linux container's OCI specification names an assigned device.
+pub(crate) fn oci_device(device: &AssignedDevice) -> Value {
+    serde_json::json!({ "id": device.id, "idType": "vpci-instance-id" })
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn describes_a_device() {
+        let device = vpci_device(r"PCIP\VEN_1&DEV_2\3", 1);
+        assert_eq!(
+            serde_json::to_value(&device).unwrap(),
+            json!({
+                "Functions": [{
+                    "DeviceInstancePath": r"PCIP\VEN_1&DEV_2\3",
+                    "VirtualFunction": 1,
+                }],
+            })
+        );
+    }
+
+    #[test]
+    fn prepares_a_vm() {
+        let builder = UtilityVm::linux("vm", Path::new("kernel"), Path::new("initrd"));
+        let before = builder.machine.clone();
+        let after = builder.pci_devices().machine;
+        assert!(after.compute_topology.memory != before.compute_topology.memory);
+        assert!(!after.compute_topology.memory.allow_overcommit);
+        let line = |machine: &crate::schema::VirtualMachine| {
+            let kernel = machine.chipset.linux_kernel_direct.clone().unwrap();
+            kernel.kernel_cmd_line
+        };
+        assert!(line(&before).contains(" pci=off "));
+        assert_eq!(line(&after), line(&before).replace("pci=off ", ""));
+    }
+}
