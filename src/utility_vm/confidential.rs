@@ -24,6 +24,10 @@
 //! digest as part of the VM's attestation report. The agent in the VM refuses
 //! any other policy, and whatever the policy doesn't allow.
 //!
+//! A policy names the layers of Linux containers by their dm-verity root
+//! hashes, and the agent mounts no others. [`LinuxLayerImport::dm_verity`]
+//! makes disks that have such a hash.
+//!
 //! HCS doesn't talk to the agent of a confidential VM. This program does,
 //! with a [`GuestListener`](crate::guest::GuestListener):
 //!
@@ -58,6 +62,8 @@
 //! [`Container`](crate::container::Container) or
 //! [`LinuxContainer`](crate::container::LinuxContainer) in them. Use
 //! [`GuestConnection`](crate::guest::GuestConnection)'s functions.
+//!
+//! [`LinuxLayerImport::dm_verity`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/struct.LinuxLayerImport.html#method.dm_verity
 
 use std::collections::BTreeMap;
 use std::path::Path;

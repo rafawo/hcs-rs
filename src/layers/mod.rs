@@ -27,6 +27,9 @@
 //! changed, which is how a container becomes a new layer. A [`LayerStore`]
 //! keeps imported layers so that images share them.
 //!
+//! An archive may be compressed with gzip, but not with zstd. Sparse files as
+//! `tar --sparse --format=pax` writes them are refused.
+//!
 //! With the `cimfs` feature, `layers::cim` keeps layers in CimFS images. With
 //! the `pull` feature, `LayerStore::pull` and `pull_linux` download images
 //! from a registry.
@@ -59,7 +62,7 @@
 // Most of what the text above links to is only there on Windows.
 #![cfg_attr(not(windows), allow(rustdoc::broken_intra_doc_links))]
 
-use std::io::{self, BufRead, BufReader, Read};
+use std::io::{self, BufReader, Cursor, Read};
 
 mod archive;
 mod backup;
@@ -105,17 +108,19 @@ pub use self::{
 };
 
 /// Wraps `archive` in a gzip decoder if it starts with the gzip magic.
-fn decompressed<'a>(archive: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
-    let mut reader = BufReader::with_capacity(1 << 20, archive);
-    let start = reader.fill_buf()?;
-    if start.starts_with(&[0x1F, 0x8B]) {
-        return Ok(Box::new(flate2::read::MultiGzDecoder::new(reader)));
-    }
-    if start.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
+fn decompressed<'a>(mut archive: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
+    // One read can give less than that.
+    let mut start = Vec::new();
+    archive.by_ref().take(4).read_to_end(&mut start)?;
+    if start == [0x28, 0xB5, 0x2F, 0xFD] {
+        return Err(archive::unsupported(
             "the layer is compressed with zstd, which is not supported",
         ));
+    }
+    let is_gzip = start.starts_with(&[0x1F, 0x8B]);
+    let reader = BufReader::with_capacity(1 << 20, Cursor::new(start).chain(archive));
+    if is_gzip {
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(reader)));
     }
     Ok(Box::new(reader))
 }

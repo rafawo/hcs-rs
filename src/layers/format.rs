@@ -202,9 +202,9 @@ impl BasicInfo {
     /// The basic info of an entry whose header says it was last modified at
     /// `header_mtime`. Missing times default to the modification time, and
     /// missing attributes to those of a plain file or directory.
-    pub(crate) fn new(meta: &WindowsMetadata, header_mtime: u64, is_dir: bool) -> Self {
+    pub(crate) fn new(meta: &WindowsMetadata, header_mtime: i64, is_dir: bool) -> Self {
         let modified = meta.modification_time.unwrap_or(UnixTime {
-            seconds: header_mtime.min(i64::MAX as u64) as i64,
+            seconds: header_mtime,
             nanoseconds: 0,
         });
         let attributes = match meta.attributes {

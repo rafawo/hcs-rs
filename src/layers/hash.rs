@@ -63,12 +63,16 @@ mod system {
 
         /// The digest as `sha256:<hex>`.
         pub(in crate::layers) fn finish(self) -> Result<String> {
+            Ok(format!("sha256:{}", hex::encode(self.digest()?)))
+        }
+
+        pub(in crate::layers) fn digest(self) -> Result<[u8; 32]> {
             let mut digest = [0u8; 32];
             // SAFETY: the hash is open and the buffer has the length passed.
             check(unsafe {
                 BCryptFinishHash(self.0, digest.as_mut_ptr(), digest.len() as u32, 0)
             })?;
-            Ok(format!("sha256:{}", hex::encode(digest)))
+            Ok(digest)
         }
     }
 
@@ -100,6 +104,13 @@ mod system {
         /// The digest as `sha256:<hex>`.
         pub(in crate::layers) fn finish(self) -> Result<String> {
             Ok(self.0.finish().to_string())
+        }
+
+        pub(in crate::layers) fn digest(self) -> Result<[u8; 32]> {
+            let mut digest = [0; 32];
+            // dkreg only gives its digits.
+            hex::decode_to_slice(self.0.finish().hex(), &mut digest).expect("they are 64");
+            Ok(digest)
         }
     }
 }

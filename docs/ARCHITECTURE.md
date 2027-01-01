@@ -47,7 +47,10 @@ The code has comments where Windows is surprising. These concern more than one p
 - A Linux guest finds new disks in its own time, and doesn't always notice that one is gone. So before HCS detaches a disk, `utility_vm::resources` lets the guest's agent wait for it and then unplug it.
 - The agent of a Linux guest reports a process's exit only after the host has closed its end of the output pipes. `PipeReader` closes when it reads the end.
 - The agent of a Windows guest only finds disks on the first SCSI controller.
-- The tar crate ends a PAX record at its first newline, also in the middle of a file capability. It only writes archives here, and `layers::archive` reads them.
+- The tar crate ends a PAX record at its first newline, also in the middle of a file capability, and only writes keys that are text. So `layers::archive` reads archives, and writes the PAX headers of Linux layers.
+- An image can have the same layer twice: every build step that changes nothing adds the same empty one. overlayfs refuses that, so only the upper one is used.
+- overlayfs ignores the mark of a folder that hides what is below it if the folder is the root of a layer. So `layers::linux` reports such a layer, and `pull_linux` leaves out the ones below.
+- An ext4 disk without a journal, such as the ones that hcsshim makes, only says in its superblock's state that it is mounted or wasn't unmounted cleanly.
 - A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it.
 
 ## Tests
@@ -63,6 +66,8 @@ Each `dll_functions!` has a unit test that compares what the documentation says 
 GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on Windows Server 2022 and 2025. Where the two differ, the tests ask `common::windows_build()` and check both. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
 
 The Linux VMs need a kernel and an initrd. `scripts/linux-guest.sh <folder>` builds them with Docker, on Linux: WSL 2's kernel, and Alpine with the guest agent from hcsshim. Set `HCS_RS_LINUX_GUEST` to the folder. Without it those tests do nothing, as in the job for the minimum Rust version.
+
+`tests/data/ext4-disks.tar.gz` has small disks that Linux wrote, which the unit tests of `layers::linux` read. `scripts/ext4-disks.py` makes them, on Linux and as root.
 
 ```sh
 # On any OS:

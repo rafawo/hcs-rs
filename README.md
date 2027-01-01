@@ -123,7 +123,7 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 
 - CPU groups (`CpuGroup`), and changing the processor limits of a running VM.
 - PCI devices in VMs (`UtilityVm::assign_device`).
-- Confidential VMs (`utility_vm::confidential`).
+- Confidential VMs (`utility_vm::confidential`), and the dm-verity hashes that `LinuxLayerImport` adds to layers for them. A test compares the hashes with those of hcsshim.
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
 - Networks other than NAT and private ones, most policies of networks and endpoints, load balancers (`computenetwork::LoadBalancer`) and routes (`computenetwork::SdnRoute`).
@@ -215,7 +215,7 @@ Containers and VMs (feature `containers`):
 Images and layers:
 
 - New feature `layers`: imports and exports Windows image layers as tar archives, without other tools. Metadata, links and streams are kept, and an archive can't write outside the layer's folder. `LayerStore` shares unpacked layers between images.
-- `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS.
+- `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS. `LinuxLayerImport` limits how large such a disk gets, and adds the dm-verity hashes that confidential VMs need.
 - New feature `pull`: pulls Windows and Linux images from registries, and checks what is in their layers against the images' digests.
 - New feature `storage`: sets up base images, and the disks that containers and VMs write to.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.

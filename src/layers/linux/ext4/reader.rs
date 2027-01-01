@@ -12,14 +12,24 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 
 use super::*;
 
+/// The features that this can read, or that don't matter for it.
+const KNOWN_FEATURES: u32 = INCOMPAT_FILETYPE
+    | INCOMPAT_EXTENTS
+    | INCOMPAT_64BIT
+    | INCOMPAT_MMP
+    | INCOMPAT_FLEX_BG
+    | INCOMPAT_CSUM_SEED
+    | INCOMPAT_LARGEDIR;
+
 pub(crate) struct Reader<R> {
     disk: R,
     block_size: u64,
+    /// Blocks of the file system.
+    blocks: u64,
     inode_size: usize,
     inodes: u32,
     inodes_per_group: u32,
     descriptor_size: u64,
-    first_data_block: u64,
 }
 
 /// An inode as it is on the disk.
@@ -32,9 +42,10 @@ pub(crate) struct Inode {
     pub(crate) metadata: Metadata,
     flags: u32,
     block: [u8; 60],
-    blocks: u64,
-    xattr_blocks: u64,
 }
+
+/// A name in a directory, and the number of its inode.
+type Name = (Vec<u8>, u32);
 
 struct Extent {
     logical: u64,
@@ -44,16 +55,8 @@ struct Extent {
     unwritten: bool,
 }
 
-fn corrupt(what: impl Into<String>) -> io::Error {
-    let what = what.into();
-    io::Error::new(
-        io::ErrorKind::InvalidData,
-        format!("the ext4 file system is damaged: {what}"),
-    )
-}
-
-fn unsupported(what: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::Unsupported, what.into())
+fn corrupt(what: impl core::fmt::Display) -> io::Error {
+    invalid(format!("the ext4 file system is damaged: {what}"))
 }
 
 impl<R: Read + Seek> Reader<R> {
@@ -68,36 +71,36 @@ impl<R: Read + Seek> Reader<R> {
             return Err(unsupported("the disk has no ext4 file system"));
         }
         let incompat = u32_at(sb, 96);
-        if incompat & INCOMPAT_RECOVER != 0 {
+        // While it's mounted, Linux sets the feature if there is a journal, and
+        // otherwise clears the first bit of the state. The second one stands for
+        // errors.
+        if incompat & INCOMPAT_RECOVER != 0 || u16_at(sb, 58) & 3 != 1 {
             return Err(unsupported(
-                "the ext4 file system is in use, or was not unmounted cleanly",
+                "the ext4 file system is in use, was not unmounted cleanly, or has errors \
+                 (e2fsck can repair it)",
             ));
         }
-        let known = INCOMPAT_FILETYPE
-            | INCOMPAT_EXTENTS
-            | INCOMPAT_64BIT
-            | INCOMPAT_MMP
-            | INCOMPAT_FLEX_BG
-            | INCOMPAT_CSUM_SEED
-            | INCOMPAT_LARGEDIR;
-        if incompat & !known != 0 || incompat & INCOMPAT_FILETYPE == 0 {
-            return Err(unsupported(format!(
-                "ext4 features {incompat:#x} are not supported"
-            )));
+        let unknown = incompat & !KNOWN_FEATURES;
+        if unknown != 0 {
+            let error = format!("ext4 features {unknown:#x} are not supported");
+            return Err(unsupported(error));
         }
+        let is_64bit = incompat & INCOMPAT_64BIT != 0;
+        let high_blocks = if is_64bit { u32_at(sb, 336) } else { 0 };
+        let descriptor_size = if is_64bit { u16_at(sb, 254) } else { 32 };
         let reader = Self {
             disk,
             block_size: 1024u64 << u32_at(sb, 24).min(6),
+            blocks: u64::from(u32_at(sb, 4)) | u64::from(high_blocks) << 32,
             inode_size: usize::from(u16_at(sb, 88)),
             inodes: u32_at(sb, 0),
             inodes_per_group: u32_at(sb, 40),
-            descriptor_size: match incompat & INCOMPAT_64BIT {
-                0 => 32,
-                _ => u64::from(u16_at(sb, 254)),
-            },
-            first_data_block: u64::from(u32_at(sb, 20)),
+            descriptor_size: u64::from(descriptor_size),
         };
-        if reader.inodes_per_group == 0
+        // Blocks have up to 64 KiB.
+        if u32_at(sb, 24) > 6
+            || reader.blocks.checked_mul(reader.block_size).is_none()
+            || reader.inodes_per_group == 0
             || reader.inode_size < 128
             || reader.inode_size as u64 > reader.block_size
             || !reader.inode_size.is_power_of_two()
@@ -109,12 +112,18 @@ impl<R: Read + Seek> Reader<R> {
         Ok(reader)
     }
 
+    /// The size of the file system, which the disk can be larger than.
+    #[cfg(any(windows, feature = "pull"))]
+    pub(crate) fn size(&self) -> u64 {
+        self.blocks * self.block_size
+    }
+
     fn block(&mut self, block: u64) -> io::Result<Vec<u8>> {
+        if block >= self.blocks {
+            return Err(corrupt(format!("block number {block}")));
+        }
         let mut bytes = vec![0; self.block_size as usize];
-        let at = block
-            .checked_mul(self.block_size)
-            .ok_or_else(|| corrupt("block number"))?;
-        self.disk.seek(SeekFrom::Start(at))?;
+        self.disk.seek(SeekFrom::Start(block * self.block_size))?;
         self.disk.read_exact(&mut bytes)?;
         Ok(bytes)
     }
@@ -130,7 +139,10 @@ impl<R: Read + Seek> Reader<R> {
         let group = u64::from((number - 1) / self.inodes_per_group);
         let index = u64::from((number - 1) % self.inodes_per_group);
         let at = group * self.descriptor_size;
-        let block = self.block(self.first_data_block + 1 + at / self.block_size)?;
+        // They follow the block with the superblock, which is always 1 KiB from
+        // the start.
+        let first = 1024 / self.block_size + 1;
+        let block = self.block(first + at / self.block_size)?;
         let descriptor = &block[(at % self.block_size) as usize..];
         let mut table = u64::from(u32_at(descriptor, 8));
         if self.descriptor_size >= 64 {
@@ -194,30 +206,33 @@ impl<R: Read + Seek> Reader<R> {
             metadata,
             flags: u32_at(bytes, 32),
             block,
-            blocks: u64::from(u32_at(bytes, 28)),
-            xattr_blocks: u64::from(xattr_block != 0) * self.block_size / 512,
         })
     }
 
-    /// Where the contents of an inode are, from its beginning to its end.
-    fn extents(&mut self, inode: &Inode) -> io::Result<Vec<Extent>> {
+    /// Calls `visit` for each extent of an inode, from its beginning to its
+    /// end.
+    fn extents(
+        &mut self,
+        inode: &Inode,
+        mut visit: impl FnMut(&mut Self, Extent) -> io::Result<()>,
+    ) -> io::Result<()> {
         if inode.flags & FLAG_EXTENTS == 0 {
             if inode.size == 0 {
-                return Ok(Vec::new());
+                return Ok(());
             }
             return Err(unsupported("a file has no extents: this is not ext4"));
         }
-        let mut extents = Vec::new();
-        self.extent_node(&inode.block, None, &mut extents)?;
-        Ok(extents)
+        self.extent_node(&inode.block, None, &mut 0, &mut visit)
     }
 
-    /// Reads a node of the extent tree. `depth` is the one its parent gives.
+    /// Reads a node of the extent tree. `depth` is the one its parent gives,
+    /// and `end` is where the last extent ended in the file.
     fn extent_node(
         &mut self,
         bytes: &[u8],
         depth: Option<u16>,
-        extents: &mut Vec<Extent>,
+        end: &mut u64,
+        visit: &mut impl FnMut(&mut Self, Extent) -> io::Result<()>,
     ) -> io::Result<()> {
         let entries = usize::from(u16_at(bytes, 2));
         let own_depth = u16_at(bytes, 6);
@@ -232,7 +247,7 @@ impl<R: Read + Seek> Reader<R> {
             if own_depth > 0 {
                 let block = u64::from(u32_at(entry, 4)) | u64::from(u16_at(entry, 8)) << 32;
                 let block = self.block(block)?;
-                self.extent_node(&block, Some(own_depth - 1), extents)?;
+                self.extent_node(&block, Some(own_depth - 1), end, visit)?;
                 continue;
             }
             let length = u64::from(u16_at(entry, 4));
@@ -245,90 +260,123 @@ impl<R: Read + Seek> Reader<R> {
             };
             // This also ends a damaged tree that leads to the same nodes
             // again and again.
-            let end = extents.last().map_or(0, |last| last.logical + last.length);
-            if extent.logical < end || extent.length == 0 {
+            if extent.logical < *end || extent.length == 0 {
                 return Err(corrupt("extents out of order"));
             }
-            extents.push(extent);
+            if extent.start + extent.length > self.blocks {
+                return Err(corrupt(format!("block number {}", extent.start)));
+            }
+            *end = extent.logical + extent.length;
+            visit(self, extent)?;
         }
         Ok(())
     }
 
     /// Writes the contents of a file, a directory or a long link to `out`.
     pub(crate) fn copy(&mut self, inode: &Inode, out: &mut impl Write) -> io::Result<()> {
+        let block_size = self.block_size;
         let mut at = 0;
-        let mut buffer = vec![0; 1 << 20];
-        for extent in self.extents(inode)? {
-            let start = (extent.logical * self.block_size).min(inode.size);
+        // Whole blocks, and no more than a small file needs.
+        let buffer = inode.size.min(1 << 20).next_multiple_of(block_size);
+        let mut buffer = vec![0; buffer as usize];
+        self.extents(inode, |Self { disk, .. }, extent| {
+            let start = (extent.logical * block_size).min(inode.size);
             zeros(out, start - at)?;
             at = start;
-            let length = (extent.length * self.block_size).min(inode.size - at);
+            let length = (extent.length * block_size).min(inode.size - at);
             if extent.unwritten {
                 zeros(out, length)?;
             } else {
-                self.disk
-                    .seek(SeekFrom::Start(extent.start * self.block_size))?;
+                disk.seek(SeekFrom::Start(extent.start * block_size))?;
                 let mut left = length;
                 while left > 0 {
                     let want = left.min(buffer.len() as u64) as usize;
                     // Whole sectors, which a Windows disk needs.
-                    let whole = want.next_multiple_of(self.block_size as usize);
-                    self.disk.read_exact(&mut buffer[..whole])?;
+                    let whole = want.next_multiple_of(block_size as usize);
+                    disk.read_exact(&mut buffer[..whole])?;
                     out.write_all(&buffer[..want])?;
                     left -= want as u64;
                 }
             }
             at += length;
-        }
+            Ok(())
+        })?;
         zeros(out, inode.size - at)
     }
 
     /// The target of a symbolic link.
     pub(crate) fn link_target(&mut self, inode: &Inode) -> io::Result<Vec<u8>> {
-        // A short target is in the inode, which then has no blocks.
-        if inode.size < 60 && inode.blocks <= inode.xattr_blocks {
-            return Ok(inode.block[..inode.size as usize].to_vec());
+        let mut target = Vec::new();
+        if inode.size < 60 && inode.flags & FLAG_EXTENTS == 0 {
+            target.extend(&inode.block[..inode.size as usize]);
+        } else if inode.size <= self.block_size {
+            self.copy(inode, &mut target)?;
         }
-        if inode.size > self.block_size {
+        if target.is_empty() || target.contains(&0) {
             return Err(corrupt("symbolic link"));
         }
-        let mut target = Vec::new();
-        self.copy(inode, &mut target)?;
         Ok(target)
     }
 
-    /// The names in a directory, without `.` and `..`, with their inodes.
-    pub(crate) fn directory(&mut self, inode: &Inode) -> io::Result<Vec<(Vec<u8>, u32)>> {
-        if inode.kind != Kind::Directory || inode.size > 1 << 32 {
+    /// The names in a directory, without `.` and `..`, with their inodes. Fails
+    /// if the directory has more than `max_size` bytes.
+    pub(crate) fn directory(&mut self, inode: &Inode, max_size: u64) -> io::Result<Vec<Name>> {
+        if inode.kind != Kind::Directory {
             return Err(corrupt("directory"));
         }
-        let mut bytes = Vec::new();
-        self.copy(inode, &mut bytes)?;
-        let mut entries = Vec::new();
-        // The blocks of an indexed directory's index look like empty entries.
-        for block in bytes.chunks(self.block_size as usize) {
-            let mut at = 0;
-            while at + 8 <= block.len() {
-                let number = u32_at(block, at);
-                // A length of 64 KiB doesn't fit; there are no such blocks.
-                let length = usize::from(u16_at(block, at + 4));
-                let name_length = usize::from(block[at + 6]);
-                if length < 8 || at + length > block.len() || 8 + name_length > length {
-                    return Err(corrupt("directory entry"));
-                }
-                let name = &block[at + 8..at + 8 + name_length];
-                if number != 0 && name != b"." && name != b".." {
-                    if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
-                        return Err(corrupt("file name"));
-                    }
-                    entries.push((name.to_vec(), number));
-                }
-                at += length;
-            }
+        if inode.size > max_size {
+            return Err(unsupported("the folder has too many files"));
         }
-        entries.sort();
-        Ok(entries)
+        let mut names = Vec::new();
+        let blocks = inode.size.div_ceil(self.block_size);
+        let mut at = 0;
+        self.extents(inode, |reader, extent| {
+            // Linux never leaves holes in one.
+            if extent.logical != at || extent.unwritten {
+                return Err(corrupt("directory"));
+            }
+            let length = extent.length.min(blocks - at);
+            for block in extent.start..extent.start + length {
+                read_names(&reader.block(block)?, &mut names)?;
+            }
+            at += length;
+            Ok(())
+        })?;
+        if at != blocks {
+            return Err(corrupt("directory"));
+        }
+        names.sort_unstable();
+        // In an archive, files of a folder could lead through a link that has
+        // the same name.
+        if names.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+            return Err(corrupt("two files with one name"));
+        }
+        Ok(names)
     }
+}
+
+/// Reads a block of a directory. The ones with the index of a large directory
+/// look like empty entries.
+fn read_names(block: &[u8], names: &mut Vec<Name>) -> io::Result<()> {
+    let mut at = 0;
+    while at + 8 <= block.len() {
+        let number = u32_at(block, at);
+        // 64 KiB don't fit, and are written as a little less.
+        let length = usize::from(u16_at(block, at + 4));
+        let name_length = usize::from(block[at + 6]);
+        if length < 8 || at + length > block.len() || 8 + name_length > length {
+            return Err(corrupt("directory entry"));
+        }
+        let name = &block[at + 8..at + 8 + name_length];
+        if number != 0 && name != b"." && name != b".." {
+            if name.is_empty() || name.contains(&b'/') || name.contains(&0) {
+                return Err(corrupt("file name"));
+            }
+            names.push((name.to_vec(), number));
+        }
+        at += length;
+    }
+    Ok(())
 }
 
 /// What the mode of an inode says it is. The numbers of a device are in its
@@ -375,6 +423,7 @@ fn zeros(out: &mut impl Write, length: u64) -> io::Result<()> {
 /// are found from the beginning of `area`.
 fn read_xattrs(area: &[u8], mut at: usize, xattrs: &mut Vec<(Vec<u8>, Vec<u8>)>) -> io::Result<()> {
     let bad = || corrupt("extended attribute");
+    let mut values = 0;
     while at + 16 <= area.len() && u32_at(area, at) != 0 {
         let name_length = usize::from(area[at]);
         let index = area[at + 1];
@@ -386,16 +435,21 @@ fn read_xattrs(area: &[u8], mut at: usize, xattrs: &mut Vec<(Vec<u8>, Vec<u8>)>)
         let length = u32_at(area, at + 8) as usize;
         let end = start.checked_add(length).ok_or_else(bad)?;
         let value = area.get(start..end).ok_or_else(bad)?;
-        let prefix = XATTR_PREFIXES.iter().find(|prefix| prefix.0 == index);
-        let mut full = prefix.ok_or_else(bad)?.1.to_vec();
-        full.extend(name);
-        let value = if matches!(index, 2 | 3) {
-            acl_from_disk(value).ok_or_else(bad)?
-        } else {
-            value.to_vec()
-        };
-        xattrs.push((full, value));
+        // Each has its own place. Otherwise, all could be as large as the area.
+        values += length;
+        if values > area.len() || name.contains(&0) {
+            return Err(bad());
+        }
         at += 16 + name_length.next_multiple_of(4);
+        // Linux doesn't list those that it has no prefix for either.
+        let Some((_, prefix)) = XATTR_PREFIXES.iter().find(|prefix| prefix.0 == index) else {
+            continue;
+        };
+        let value = match index {
+            2 | 3 => acl_from_disk(value).ok_or_else(bad)?,
+            _ => value.to_vec(),
+        };
+        xattrs.push(([prefix, name].concat(), value));
     }
     Ok(())
 }
@@ -442,7 +496,8 @@ mod tests {
     }
 
     /// The extents that a file has whose tree starts with `root`. The other
-    /// nodes are on the disk, the first one in block 0.
+    /// nodes are on the disk, the first one in block 0. The file system has a
+    /// bit more than one extent can have.
     fn extents(root: &[u8], nodes: &[Vec<u8>]) -> io::Result<Vec<(u64, u64, u64)>> {
         let mut disk = Vec::new();
         for node in nodes {
@@ -456,12 +511,14 @@ mod tests {
             inodes: 1,
             inodes_per_group: 1,
             descriptor_size: 32,
-            first_data_block: 0,
+            blocks: 32800,
         };
         let mut found = Vec::new();
-        reader.extent_node(root, None, &mut found)?;
-        let numbers = |extent: &Extent| (extent.logical, extent.length, extent.start);
-        Ok(found.iter().map(numbers).collect())
+        reader.extent_node(root, None, &mut 0, &mut |_, extent| {
+            found.push((extent.logical, extent.length, extent.start));
+            Ok(())
+        })?;
+        Ok(found)
     }
 
     #[test]
@@ -481,6 +538,11 @@ mod tests {
             ("an empty node", node(1, &[[0, 0, 0]]), &node(0, &[])),
             ("overlapping", node(0, &[[0, 2, 1], [1, 1, 9]]), &leaves[0]),
             ("no length", node(0, &[[0, 0, 1]]), &leaves[0]),
+            ("behind the end", node(0, &[[0, 2, 32799]]), &leaves[0]),
+            ("no such node", node(1, &[[0, 32800, 0]]), &leaves[0]),
+            // Block numbers have 16 more bits.
+            ("far away", node(0, &[[0, 1 | 1 << 16, 1]]), &leaves[0]),
+            ("a node far away", node(1, &[[0, 0, 1]]), &leaves[0]),
         ] {
             assert!(
                 extents(&root, std::slice::from_ref(node)).is_err(),

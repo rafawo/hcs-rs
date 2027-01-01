@@ -15,6 +15,9 @@ mod writer;
 pub(super) use reader::{Inode, Reader};
 pub(super) use writer::Writer;
 
+use std::io;
+
+use super::super::archive::{invalid, unsupported};
 use super::super::format::UnixTime;
 
 pub(super) const BLOCK: u64 = 4096;
@@ -22,6 +25,8 @@ const MAGIC: u16 = 0xEF53;
 const EXTENT_MAGIC: u16 = 0xF30A;
 const XATTR_MAGIC: u32 = 0xEA02_0000;
 const ROOT_INODE: u32 = 2;
+/// mkfs.ext4 makes a folder `lost+found` with the first inode that isn't
+/// reserved.
 pub(super) const LOST_FOUND_INODE: u32 = 11;
 
 const INCOMPAT_FILETYPE: u32 = 0x2;
@@ -59,6 +64,9 @@ pub(super) enum Kind {
 
 /// The major and minor number that overlayfs marks a deleted file with.
 pub(super) const WHITEOUT: Kind = Kind::CharDevice(0, 0);
+/// overlayfs's mark of a directory that hides what the layers below have in
+/// it: this extended attribute is `y`.
+pub(super) const OPAQUE_XATTR: &[u8] = b"trusted.overlay.opaque";
 
 /// What an inode says about its file, apart from its size.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -86,6 +94,22 @@ const XATTR_PREFIXES: &[(u8, &[u8])] = &[
     (6, b"security."),
     (7, b"system."),
 ];
+
+/// The number of an extended attribute's prefix, and the rest of its name.
+/// `None` if Linux has no such prefix.
+fn split_xattr_name(name: &[u8]) -> Option<(u8, &[u8])> {
+    let mut prefixes = XATTR_PREFIXES.iter();
+    prefixes.find_map(|&(index, prefix)| {
+        let rest = name.strip_prefix(prefix)?;
+        // Nothing follows a full name.
+        (prefix.ends_with(b".") != rest.is_empty()).then_some((index, rest))
+    })
+}
+
+pub(super) fn no_room() -> io::Error {
+    let error = "the disk would be larger than its maximum size";
+    io::Error::new(io::ErrorKind::FileTooLarge, error)
+}
 
 fn u16_at(bytes: &[u8], at: usize) -> u16 {
     u16::from_le_bytes([bytes[at], bytes[at + 1]])
