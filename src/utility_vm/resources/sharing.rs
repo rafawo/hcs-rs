@@ -54,7 +54,7 @@ struct Shared {
     settled: Promise<()>,
     /// Removes it, last first.
     undo: Vec<Undo>,
-    /// Where a disk or folder is in the guest.
+    /// Where a disk or folder is in the guest, or a namespace's ID there.
     path: Option<String>,
 }
 
@@ -131,6 +131,11 @@ impl Sharing {
     /// The path in the guest of what `key` is.
     pub(super) fn path(&self, key: &Key) -> Option<String> {
         lock(&self.0).get(key)?.path.clone()
+    }
+
+    /// Takes the path from the others, for what only one of them can use.
+    pub(super) fn take_path(&self, key: &Key) -> Option<String> {
+        lock(&self.0).get_mut(key)?.path.take()
     }
 
     /// Counts a user of `key` less. The last one gets what removes it from

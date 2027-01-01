@@ -12,18 +12,20 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
 use super::bridge::{Call, VM};
 use super::{GuestConnection, Inner};
 use crate::computecore::pipe::Connecting;
 use crate::computecore::{PipeReader, PipeWriter};
+use crate::container::Place;
 use crate::error::unexpected;
 use crate::sockets::{HvSocketAddr, HvSocketListener, vsock_service_id};
 use crate::sync::{Promise, Wait, race};
 use crate::utility_vm::Guest;
 
 /// A process in a VM. Dropping it doesn't stop it.
+#[derive(Clone)]
 pub(crate) struct GuestProcess {
     guest: Arc<Inner>,
     container: String,
@@ -59,9 +61,9 @@ impl GuestProcess {
     /// Runs what `document`, a `ProcessParameters` document, describes, with
     /// a pipe for each of `piped`: the standard input, output and error.
     pub(crate) async fn start(
-        guest: &GuestConnection,
-        container: &str,
-        document: &str,
+        guest: GuestConnection,
+        container: String,
+        document: String,
         piped: [bool; 3],
     ) -> Result<(Self, Pipes)> {
         let guest = &guest.inner;
@@ -89,11 +91,14 @@ impl GuestProcess {
         let mut settings = json!({ "ProcessParameters": document });
         settings[relay_name] = relay;
         let request = json!({ "Settings": settings });
-        let response = guest.bridge.call(Call::EXECUTE, container, request).await?;
+        let response = guest
+            .bridge
+            .call(Call::EXECUTE, &container, request)
+            .await?;
         let id = response["ProcessId"]
             .as_u64()
             .ok_or_else(|| unexpected("the process has no ID"))?;
-        let process = Self::open(guest, container, id as u32)?;
+        let process = Self::open(guest, &container, id as u32)?;
         // A guest whose policy forbids the streams never connects them, and
         // doesn't say so. So each waits when it is first used.
         let [stdin, stdout, stderr] = listeners
@@ -110,21 +115,22 @@ impl GuestProcess {
         self.id
     }
 
+    pub(crate) fn place(&self) -> Place {
+        match self.guest.os {
+            Guest::Windows => Place::Windows,
+            Guest::Linux if self.container == VM => Place::LinuxVm,
+            Guest::Linux => Place::LinuxContainer,
+        }
+    }
+
     async fn call(&self, call: Call, mut request: Value) -> Result<()> {
-        if self.guest.os == Guest::Linux && self.container == VM {
-            // The agent would answer that the container doesn't exist.
-            return Err(Error::with_detail(
-                codes::ERROR_NOT_SUPPORTED,
-                "Linux's guest agent only does this for processes in containers",
-            ));
+        if self.exit.is_set() {
+            // Another process may have the ID by now.
+            return self.exit.wait().await.map(drop);
         }
         request["ProcessId"] = self.id.into();
         let bridge = &self.guest.bridge;
-        match bridge.call(call, &self.container, request).await {
-            // The guest doesn't have the process any more, since it exited.
-            Err(error) if error.code() == codes::ERROR_NOT_FOUND => Ok(()),
-            result => result.map(drop),
-        }
+        bridge.call(call, &self.container, request).await.map(drop)
     }
 
     /// Sends the signal in `options`: `{"Signal": 15}` for Linux, and for Windows
@@ -135,10 +141,6 @@ impl GuestProcess {
             request["Options"] = options;
         }
         self.call(Call::SIGNAL_PROCESS, request).await
-    }
-
-    pub(crate) async fn kill(&self) -> Result<()> {
-        self.signal(None).await
     }
 
     pub(crate) async fn resize_console(&self, width: u16, height: u16) -> Result<()> {

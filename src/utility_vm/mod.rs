@@ -85,7 +85,6 @@ use crate::schema::virtual_machines::{Devices, GuestConnection};
 
 pub use attach::{AttachedDevice, DiskBuilder, NetworkBuilder, PmemBuilder, ShareBuilder};
 pub use cpu_group::CpuGroup;
-pub(crate) use pci::oci_device;
 pub use pci::{AssignedDevice, InstalledDrivers};
 pub use resources::DiskSlot;
 pub(crate) use resources::Resources;

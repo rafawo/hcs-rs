@@ -8,16 +8,15 @@
 
 //! [`LinuxContainer`].
 
-use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use winerror_rs::Result;
+use winerror_rs::{Result, codes};
 
-use super::{Child, Command, Container, Root, Stdio};
+use super::{Child, Command, Container, Root, Stdio, oci};
 use crate::Guid;
 use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
@@ -26,27 +25,7 @@ use crate::schema;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::responses::system::{ProcessDetails, SystemExitStatus};
-use crate::utility_vm::{AssignedDevice, Guest, Resources, UtilityVm, oci_device};
-
-const PATH: &str = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
-
-/// What root can do in a container, as in Docker and containerd.
-const CAPABILITIES: [&str; 14] = [
-    "CAP_AUDIT_WRITE",
-    "CAP_CHOWN",
-    "CAP_DAC_OVERRIDE",
-    "CAP_FOWNER",
-    "CAP_FSETID",
-    "CAP_KILL",
-    "CAP_MKNOD",
-    "CAP_NET_BIND_SERVICE",
-    "CAP_NET_RAW",
-    "CAP_SETFCAP",
-    "CAP_SETGID",
-    "CAP_SETPCAP",
-    "CAP_SETUID",
-    "CAP_SYS_CHROOT",
-];
+use crate::utility_vm::{Guest, Resources, UtilityVm};
 
 /// How to create a [`LinuxContainer`]. Start with
 /// [`LinuxContainer::builder`].
@@ -82,45 +61,24 @@ struct Share {
     read_only: bool,
 }
 
-/// The `process` of an OCI specification.
-pub(super) fn process(args: &[String], env: &BTreeMap<String, String>, cwd: &str) -> Value {
-    json!({
-        "args": args,
-        "cwd": cwd,
-        "env": variables(env),
-        "user": { "uid": 0, "gid": 0 },
-        "capabilities": {
-            "bounding": CAPABILITIES,
-            "effective": CAPABILITIES,
-            "permitted": CAPABILITIES,
-        },
-    })
+/// A limit of `megabytes` MiB in bytes. 0 is no limit.
+fn memory_limit(megabytes: u64) -> i64 {
+    match megabytes {
+        0 => -1,
+        _ => i64::try_from(megabytes.saturating_mul(1 << 20)).unwrap_or(i64::MAX),
+    }
 }
 
-fn variables(env: &BTreeMap<String, String>) -> Vec<String> {
-    env.iter()
-        .map(|(name, value)| format!("{name}={value}"))
-        .collect()
-}
-
-/// The environment of the process that `spec` describes.
-fn environment(spec: &Value) -> BTreeMap<String, String> {
-    let variables = spec["process"]["env"].as_array().into_iter().flatten();
-    variables
-        .filter_map(|variable| variable.as_str()?.split_once('='))
-        .map(|(name, value)| (name.to_owned(), value.to_owned()))
-        .collect()
-}
-
-/// `count` MiB in bytes.
-fn mib(count: u64) -> u64 {
-    count.saturating_mul(1 << 20)
-}
-
-/// `size` is the height and the width.
-pub(super) fn set_console(process: &mut Value, size: [u16; 2]) {
-    process["terminal"] = true.into();
-    process["consoleSize"] = json!({ "height": size[0], "width": size[1] });
+/// Refuses the name of a user for the first process, which the guest would
+/// ignore.
+fn check_user(user: &Value) -> Result<()> {
+    match user["username"].as_str() {
+        None | Some("") => Ok(()),
+        Some(name) => Err(invalid(format!(
+            "a Linux container's first process needs the numbers of the user {name:?}, \
+             which are in the image's /etc/passwd"
+        ))),
+    }
 }
 
 /// A specification with the mounts, namespaces and hidden files of
@@ -135,12 +93,9 @@ fn default_spec() -> Value {
         })
     };
     let safe = ["nosuid", "noexec", "nodev"];
-    let env = BTreeMap::from([("PATH".to_owned(), PATH.to_owned())]);
-    let mut process = process(&["/bin/sh".to_owned()], &env, "/");
-    process["noNewPrivileges"] = true.into();
     json!({
         "ociVersion": "1.0.2",
-        "process": process,
+        "process": oci::process(),
         "root": { "path": "", "readonly": false },
         "mounts": [
             mount("/proc", "proc", "proc", &safe),
@@ -214,19 +169,20 @@ impl LinuxContainerBuilder {
 
     /// Sets an environment variable, for every process in the container.
     pub fn env(mut self, name: &str, value: &str) -> Self {
-        let mut env = environment(&self.spec);
-        env.insert(name.to_owned(), value.to_owned());
-        self.spec["process"]["env"] = variables(&env).into();
+        oci::set_env(&mut self.spec["process"], name, value);
         self
     }
 
-    /// The folder where the first process starts. Default `/`.
+    /// The folder where the container's processes start. Default `/`.
     pub fn current_dir(mut self, path: &str) -> Self {
         self.spec["process"]["cwd"] = path.into();
         self
     }
 
-    /// The user and group that the first process runs as. Default root.
+    /// The user and group that the container's processes run as. Default root.
+    ///
+    /// The VM only looks up names for later processes, with [`Command::user`].
+    /// For these numbers, see `/etc/passwd` and `/etc/group` in the image.
     pub fn user(mut self, uid: u32, gid: u32) -> Self {
         self.spec["process"]["user"] = json!({ "uid": uid, "gid": gid });
         self
@@ -250,25 +206,30 @@ impl LinuxContainerBuilder {
         self
     }
 
-    /// Gives the first process a terminal of this size, in characters.
-    /// Standard error is then part of the output.
+    /// Gives the first process a terminal of this size, in characters, as
+    /// [`Command::console`] describes.
     pub fn console(mut self, width: u16, height: u16) -> Self {
-        set_console(&mut self.spec["process"], [height, width]);
+        oci::set_console(&mut self.spec["process"], width, height);
         self
     }
 
-    /// The most memory the container can use, in MiB.
+    /// The most memory the container can use, in MiB. 0 is no limit.
     pub fn memory_mb(mut self, size: u64) -> Self {
-        self.spec["linux"]["resources"]["memory"]["limit"] = mib(size).into();
+        self.spec["linux"]["resources"]["memory"]["limit"] = memory_limit(size).into();
         self
     }
 
-    /// Limits the container to the processor time of `count` processors.
+    /// Limits the container to the processor time of `count` processors. 0 is
+    /// no limit.
     pub fn processor_count(mut self, count: u32) -> Self {
         let period = 100_000;
+        let quota = match count {
+            0 => -1,
+            count => i64::from(count) * period,
+        };
         let cpu = &mut self.spec["linux"]["resources"]["cpu"];
         cpu["period"] = period.into();
-        cpu["quota"] = (u64::from(count) * period).into();
+        cpu["quota"] = quota.into();
         self
     }
 
@@ -283,22 +244,10 @@ impl LinuxContainerBuilder {
         self
     }
 
-    /// Lets the container use the device files of a PCI device that the VM
-    /// has. **Not tested**, see [`AssignedDevice`].
-    pub fn device(mut self, device: &AssignedDevice) -> Self {
-        let devices = &mut self.spec["windows"]["devices"];
-        if !devices.is_array() {
-            *devices = json!([]);
-        }
-        if let Some(devices) = devices.as_array_mut() {
-            devices.push(oci_device(device));
-        }
-        self
-    }
-
     /// Connects the container to the endpoints in an HCN
     /// [`Namespace`](crate::computenetwork::Namespace), which no other
-    /// container can use. Without it, the container has no network.
+    /// container can use until this one is closed. Without it, the container
+    /// has no network.
     pub fn network_namespace(mut self, id: Guid) -> Self {
         self.spec["windows"]["network"]["networkNamespace"] = id.to_string().into();
         self
@@ -312,8 +261,9 @@ impl LinuxContainerBuilder {
     }
 
     /// The folder in the VM for the container's OCI bundle, `/run/gcs/c/<id>`
-    /// otherwise. The VM's agent deletes it with the container, so don't put
-    /// anything else there, such as the [root](Self::root_path).
+    /// otherwise. It is for this container only, so don't put anything else
+    /// there, such as the [root](Self::root_path). It stays until the VM
+    /// stops, with the environment of the first process in it.
     pub fn bundle_path(mut self, path: &str) -> Self {
         self.bundle_path = Some(path.to_owned());
         self
@@ -334,7 +284,8 @@ impl LinuxContainerBuilder {
     /// What the container needs is attached to the VM, unless
     /// [`UtilityVm::disk`], [`pmem`](UtilityVm::pmem),
     /// [`share`](UtilityVm::share) or [`network`](UtilityVm::network) already
-    /// did, with the same path or ID.
+    /// did, with the same path or ID. The container gets that as it is, such as
+    /// a share that is read-only.
     ///
     /// `layers` are the image's layers as ext4 disks, the base first, which
     /// [`import_layer`] makes. Containers can share them. If a layer hides
@@ -366,6 +317,7 @@ impl LinuxContainerBuilder {
         if vm.machine.guest != Guest::Linux {
             return Err(invalid("a Linux container needs a Linux VM"));
         }
+        check_user(&self.spec["process"]["user"])?;
         let layers: Vec<_> = layers.iter().map(|path| path.as_ref().to_owned()).collect();
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
@@ -382,25 +334,22 @@ impl LinuxContainerBuilder {
                 "source": source,
                 "options": ["rbind", access],
             });
-            if let Some(mounts) = self.spec["mounts"].as_array_mut() {
+            let mounts = &mut self.spec["mounts"];
+            if mounts.is_null() {
+                *mounts = json!([]);
+            }
+            if let Some(mounts) = mounts.as_array_mut() {
                 mounts.push(mount);
             }
         }
-        if let Some(namespace) = self
-            .spec
-            .pointer("/windows/network/networkNamespace")
-            .and_then(Value::as_str)
-        {
-            resources.network(namespace).await?;
-        } else {
+        let namespace = match self.spec.pointer("/windows/network/networkNamespace") {
+            Some(Value::String(id)) => resources.network(id).await?,
             // The guest gives each namespace to one container, and takes all
             // containers without an ID to be in the same one.
-            let id = Guid::new()?.to_string();
-            self.spec["windows"]["network"]["networkNamespace"] = id.into();
-        }
-        let env = environment(&self.spec);
-        let console = self.spec["process"]["terminal"] == true;
-
+            _ => Guid::new()?.to_string(),
+        };
+        self.spec["windows"]["network"]["networkNamespace"] = namespace.into();
+        let process = self.spec["process"].clone();
         let bundle_path = self
             .bundle_path
             .unwrap_or_else(|| format!("/run/gcs/c/{}", self.id));
@@ -415,25 +364,32 @@ impl LinuxContainerBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let document = to_json(&system);
-        let system = ComputeSystem::create_async(&self.id, &document).await?;
+        let (document, root) = (to_json(&system), Root::Vm(resources));
+        let container = Container::create(self.id, document, root, None, None)
+            .await
+            .map_err(|error| match error.code() {
+                codes::HCS_E_SYSTEM_ALREADY_EXISTS => {
+                    error.context("another system has this ID, or a container of the VM had it")
+                }
+                _ => error,
+            })?;
         Ok(LinuxContainer {
-            container: Container::new(self.id, system, Root::Vm(resources)),
-            env,
+            container,
+            process,
             stdin: self.stdin,
             stdout: self.stdout,
-            stderr: if console { Stdio::Null } else { self.stderr },
-            console,
+            stderr: self.stderr,
         })
     }
 }
 
 /// A Linux container, in a Linux [`UtilityVm`].
 ///
-/// It runs until its first process exits. Dropping it stops it and unmounts
-/// its disks, ignoring errors; call [`close`](Self::close) to see them. What
-/// the container changed stays on its scratch disk, which
-/// [`export_scratch`] makes into a layer.
+/// It runs until its first process exits. Dropping it does what
+/// [`close`](Self::close) does, and ignores errors. The thread waits for that,
+/// so async code should call [`close_async`](Self::close_async) before. What
+/// the container changed stays on its scratch disk, which [`export_scratch`]
+/// makes into a layer.
 ///
 /// How much processor time and memory it uses only the agent in the VM knows.
 /// HCS doesn't pass that on, but a program that talks with the agent itself
@@ -473,11 +429,11 @@ impl LinuxContainerBuilder {
 /// [`GuestContainer::properties`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/guest/struct.GuestContainer.html#method.properties
 pub struct LinuxContainer {
     container: Container,
-    env: BTreeMap<String, String>,
+    /// How the first process is described.
+    process: Value,
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
-    console: bool,
 }
 
 impl fmt::Debug for LinuxContainer {
@@ -490,7 +446,8 @@ impl fmt::Debug for LinuxContainer {
 
 impl LinuxContainer {
     /// Describes a new container. No other compute system can have the same
-    /// `id` at the same time.
+    /// `id` at the same time, and no later container in the same VM either: its
+    /// agent takes each ID once.
     pub fn builder(id: &str) -> LinuxContainerBuilder {
         LinuxContainerBuilder {
             id: id.to_owned(),
@@ -516,7 +473,7 @@ impl LinuxContainer {
     }
 
     /// Starts the container and its first process, which it returns. The
-    /// process keeps running if that is dropped.
+    /// process goes on if that is dropped, unless it waits for its input.
     pub fn start(&self) -> Result<Child> {
         block_on(self.start_async())
     }
@@ -524,21 +481,19 @@ impl LinuxContainer {
     /// Starts the container as [`start`](Self::start) does.
     pub async fn start_async(&self) -> Result<Child> {
         self.container.start_async().await?;
-        let console = self.console;
-        Command::linux_init(self.system())
-            .stdin(self.stdin)
-            .stdout(self.stdout)
-            .stderr(self.stderr)
-            .configure(|parameters| parameters.emulate_console = console)
+        Command::init_on(self.container.runner(), &self.process)
+            .stdin(self.stdin.clone())
+            .stdout(self.stdout.clone())
+            .stderr(self.stderr.clone())
             .spawn_async()
             .await
     }
 
     /// Prepares to run `program` in the container, besides its first
-    /// process. It runs as root, with the container's environment, and
-    /// starts in `/`.
+    /// process. It starts as that one does: with its user, capabilities and
+    /// environment, and in its folder. [`Command`] can change that.
     pub fn command(&self, program: &str) -> Command<'_> {
-        Command::in_linux_container(self.system(), program, self.env.clone())
+        Command::exec_on(self.container.runner(), program, self.process.clone())
     }
 
     /// The processes in the container, also those that this program didn't
@@ -552,14 +507,15 @@ impl LinuxContainer {
         self.container.processes_async().await
     }
 
-    /// The most memory the container can use from now on, in MiB.
+    /// The most memory the container can use from now on, in MiB. 0 is no
+    /// limit.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
         block_on(self.set_memory_mb_async(size))
     }
 
     /// Changes the memory as [`set_memory_mb`](Self::set_memory_mb) does.
     pub async fn set_memory_mb_async(&self, size: u64) -> Result<()> {
-        let limits = json!({ "memory": { "limit": mib(size) } });
+        let limits = json!({ "memory": { "limit": memory_limit(size) } });
         self.set_limits_async(limits).await
     }
 
@@ -590,6 +546,11 @@ impl LinuxContainer {
         self.container.shutdown()
     }
 
+    /// Sends the signal as [`shutdown`](Self::shutdown) does.
+    pub async fn shutdown_async(&self) -> Result<()> {
+        self.container.shutdown_async().await
+    }
+
     /// Stops the container at once.
     pub fn terminate(&self) -> Result<()> {
         self.container.terminate()
@@ -613,6 +574,11 @@ impl LinuxContainer {
 
     /// Stops the container if it runs, unmounts its disks, and reports what
     /// went wrong.
+    ///
+    /// It is stopped at once, as [`terminate`](Self::terminate) does. To let
+    /// its programs finish what they do, call [`shutdown`](Self::shutdown) and
+    /// [`wait`](Self::wait) first. If it takes longer than a minute to stop,
+    /// this fails with `HCS_E_OPERATION_TIMEOUT`.
     pub fn close(self) -> Result<()> {
         self.container.close()
     }
@@ -654,17 +620,21 @@ mod tests {
                 "cpu": { "period": 100_000, "quota": 200_000 },
             })
         );
-        let env = [format!("PATH={PATH}"), "SECRET=two=2".to_owned()];
-        assert_eq!(spec["process"]["env"], json!(env));
+        let path = format!("PATH={}", oci::PATH);
+        let env = json!([path, "TERM=xterm", "SECRET=two=2"]);
+        assert_eq!(spec["process"]["env"], env);
+        let unlimited = builder.memory_mb(0).processor_count(0);
+        let resources = &unlimited.spec["linux"]["resources"];
+        assert_eq!(resources["memory"]["limit"], -1);
+        assert_eq!(resources["cpu"]["quota"], -1);
     }
 
     #[test]
-    fn the_environment_can_be_configured() {
-        let builder = LinuxContainer::builder("one")
-            .configure(|spec| spec["process"]["env"] = json!(["PATH=/bin", "A=1"]))
-            .env("B", "2");
-        let env = environment(&builder.spec);
-        let pairs = env.iter().map(|(name, value)| (&**name, &**value));
-        assert!(pairs.eq([("A", "1"), ("B", "2"), ("PATH", "/bin")]));
+    fn the_first_process_needs_the_numbers_of_its_user() {
+        let builder = LinuxContainer::builder("one");
+        check_user(&builder.spec["process"]["user"]).unwrap();
+        let named = builder.configure(|spec| spec["process"]["user"]["username"] = "app".into());
+        let error = check_user(&named.spec["process"]["user"]).unwrap_err();
+        assert!(error.detail().unwrap().contains("app"), "{error:?}");
     }
 }

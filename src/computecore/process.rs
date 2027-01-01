@@ -152,17 +152,25 @@ impl Process {
         })
     }
 
-    /// Ends the process's standard input, so that the process reads the end of
-    /// the data. Closing [`ProcessInfo::stdin`] doesn't do that, as HCS has a
-    /// handle to the pipe too. Write everything first, and flush an async
-    /// writer.
+    /// Closes HCS's handle to the process's standard input. The process reads
+    /// the end of its input once [`ProcessInfo::stdin`] is closed as well, in
+    /// either order: one of the two isn't enough. Write everything before, and
+    /// flush an async writer.
+    ///
+    /// If both are closed while a Windows VM is paused, a process in one of its
+    /// containers never reads the end, although this succeeds.
     pub fn close_stdin(&self) -> Result<()> {
         self.modify(CLOSE_STDIN)
     }
 
-    /// Ends the standard input as [`close_stdin`](Self::close_stdin) does.
+    /// Closes HCS's handle as [`close_stdin`](Self::close_stdin) does.
     pub async fn close_stdin_async(&self) -> Result<()> {
         self.modify_async(CLOSE_STDIN).await
+    }
+
+    /// Starts closing HCS's handle to the standard input on `operation`.
+    pub fn close_stdin_with(&self, operation: &Operation) -> Result<()> {
+        self.modify_with(operation, CLOSE_STDIN)
     }
 
     /// Waits for the process to exit, forever if `timeout` is `None`, and

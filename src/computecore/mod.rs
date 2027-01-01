@@ -43,7 +43,7 @@
 //! Windows feature that has it was turned on: the program has to start again.
 //! Functions marked "Added in Windows Server 2022" also exist in Windows 11.
 
-#[cfg(feature = "sockets")]
+#[cfg(any(feature = "containers", feature = "sockets"))]
 mod blocking;
 mod event;
 mod ffi;
@@ -54,8 +54,10 @@ mod process;
 mod service;
 mod system;
 
-#[cfg(feature = "sockets")]
+#[cfg(any(feature = "containers", feature = "sockets"))]
 pub(crate) use blocking::on_pool;
+#[cfg(feature = "containers")]
+pub(crate) use blocking::{drop_on_pool, sleep};
 pub use event::{Event, EventKind, EventOptions};
 pub use future::OperationFuture;
 #[cfg(any(feature = "containers", feature = "sockets"))]

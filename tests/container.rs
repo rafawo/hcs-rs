@@ -18,10 +18,15 @@ mod nat;
 #[cfg(feature = "sockets")]
 #[path = "common/socket.rs"]
 mod socket;
+#[cfg(feature = "sockets")]
+#[path = "common/writes.rs"]
+mod writes;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::pin::pin;
 use std::sync::{Arc, Mutex, mpsc};
+use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
 use common::temp_dir;
@@ -29,11 +34,12 @@ use hcs_rs::codes;
 use hcs_rs::computecore::{
     ComputeSystem, EventKind, EventOptions, Operation, Process, service_properties,
 };
-use hcs_rs::container::{Container, ContainerBuilder, Stdio};
+use hcs_rs::container::{Child, Container, ContainerBuilder, Signal, Stdio};
 use hcs_rs::schema::containers::resources::Processor;
-use hcs_rs::schema::responses::system::NotificationType;
 use hcs_rs::storage::Sandbox;
 use nat::Nat;
+use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+use windows_sys::core::BOOL;
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -119,6 +125,7 @@ fn runs_commands() {
     };
     assert!(started("smss.exe"));
     container.set_memory_mb(768).unwrap();
+    container.set_memory_mb(0).unwrap();
     let half = Processor {
         maximum: Some(5000),
         ..Processor::default()
@@ -325,20 +332,80 @@ fn raw_handles_outlive_their_values() {
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
-/// The container goes on while it shuts down, which ends what runs in it.
+/// Runs in the container of the next test, and needs more time to end than
+/// Windows gives to programs unless told otherwise.
 #[test]
+#[ignore = "for `shuts_down_in_the_background`"]
+fn ends_after_six_seconds() {
+    unsafe extern "system" fn end(signal: u32) -> BOOL {
+        println!("got the signal {signal}");
+        std::thread::sleep(Duration::from_secs(6));
+        std::process::exit(7)
+    }
+    // SAFETY: the handler can run at any time.
+    let handles = unsafe { SetConsoleCtrlHandler(Some(end), 1) };
+    assert_ne!(handles, 0);
+    println!("ready");
+    std::thread::sleep(TIMEOUT);
+}
+
+/// The container goes on while it shuts down, until its programs are done.
+#[test]
+#[cfg(feature = "sockets")] // For `copy_program`.
 fn shuts_down_in_the_background() {
-    let running = start("shutdown", |builder| builder);
+    use std::io::{BufRead, BufReader};
+
+    use hcs_rs::schema::registry::{RegistryHive, RegistryKey, RegistryValue, RegistryValueType};
+    use hcs_rs::schema::responses::system::NotificationType;
+
+    let program = temp_dir("shutdown-program");
+    socket::copy_program(&program);
+    let running = start("shutdown", |builder| {
+        // As the documentation of `shutdown` shows.
+        let builder = builder.configure(|container| {
+            container.registry_changes.add_values.push(RegistryValue {
+                key: RegistryKey {
+                    hive: RegistryHive::System,
+                    name: r"ControlSet001\Services\cexecsvc".to_owned(),
+                    ..RegistryKey::default()
+                },
+                name: "ProcessShutdownTimeoutSeconds".to_owned(),
+                value_type: RegistryValueType::DWord,
+                dword_value: Some(60),
+                ..RegistryValue::default()
+            });
+        });
+        builder.map_path(&program, r"C:\test", true)
+    });
     let container = &running.container;
-    let child = container.command("ping").args(["-t", "127.0.0.1"]);
-    let mut child = child.spawn().unwrap();
+    let ping = container.command("ping").args(["-t", "127.0.0.1"]);
+    let mut ping = ping.spawn().unwrap();
+    let slow = container.command(r"C:\test\test.exe").args([
+        "--exact",
+        "ends_after_six_seconds",
+        "--ignored",
+        "--nocapture",
+    ]);
+    let mut slow = slow.stdout(Stdio::Piped).spawn().unwrap();
+    let mut output = BufReader::new(slow.stdout.take().unwrap()).lines();
+    assert!(output.any(|line| line.unwrap().contains("ready")));
+
     let start = Instant::now();
     container.shutdown().unwrap();
     println!("asked after {:?}", start.elapsed());
+    assert!(start.elapsed() < Duration::from_secs(5));
+    let error = container.wait(Some(Duration::ZERO)).unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_OPERATION_TIMEOUT);
+    // HCS leaves a program alone that isn't done yet.
+    let error = slow.kill().unwrap_err();
+    println!("{error:#}");
+    assert_eq!(error.code(), codes::HCS_E_INVALID_STATE);
+    assert!(slow.wait_timeout(Duration::ZERO).unwrap().is_none());
     let exit = container.wait(Some(TIMEOUT)).unwrap();
     println!("{exit:?} after {:?}", start.elapsed());
     assert_eq!(exit.exit_type, NotificationType::GracefulExit);
-    assert!(!child.wait().unwrap().success());
+    assert_eq!(slow.wait().unwrap().code(), 7);
+    assert_eq!(ping.wait().unwrap().code(), 0xC000_013A);
     // All of this is fine for a container that stopped.
     container.shutdown().unwrap();
     container.terminate().unwrap();
@@ -348,7 +415,7 @@ fn shuts_down_in_the_background() {
 
 #[test]
 fn talks_to_a_process() {
-    let running = start("pipes", |builder| builder);
+    let running = start("pipes", |builder| builder.processor_weight(5_000));
     let container = &running.container;
 
     // It reads until its input ends.
@@ -383,13 +450,7 @@ fn talks_to_a_process() {
     assert_eq!(child.wait().unwrap(), status);
 
     // An interactive session.
-    let mut child = container
-        .command("cmd")
-        .console(100, 30)
-        .stdin(Stdio::Piped)
-        .stdout(Stdio::Piped)
-        .spawn()
-        .unwrap();
+    let mut child = container.command("cmd").console(100, 30).spawn().unwrap();
     child.resize_console(120, 40).unwrap();
     let stdin = child.stdin.as_mut().unwrap();
     stdin.write_all(b"echo in-%OS%\r\nexit 3\r\n").unwrap();
@@ -399,6 +460,227 @@ fn talks_to_a_process() {
     println!("{}", text(&screen));
     assert!(text(&screen).contains("in-Windows_NT"));
     assert_eq!(child.wait().unwrap().code(), 3);
+    // Also if nobody types anything.
+    let command = container.command("cmd").args(["/c", "echo in-%OS%"]);
+    let output = command.console(100, 30).output().unwrap();
+    println!("{output:?}");
+    assert!(output.status.success());
+    assert!(text(&output.stdout).contains("in-Windows_NT"));
+
+    // What nobody reads stops nobody.
+    let command = container.command("cmd").stdout(Stdio::Piped);
+    let command = command.raw_arg("/c for /l %i in (1,1,20000) do @echo 0123456789");
+    assert!(command.status().unwrap().success());
+
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// What the builder limits is limited, and HCS knows the owner.
+#[test]
+fn limits_a_container() {
+    // A share of the time of one processor, as one of all of them.
+    let of_one = |share: u64| {
+        let processors = std::thread::available_parallelism().unwrap().get();
+        share / processors as u64
+    };
+    let running = start("limits", |builder| {
+        builder
+            .owner("hcs-rs-test-limits")
+            .processor_maximum(of_one(2_500))
+    });
+    let container = &running.container;
+    let owned = ComputeSystem::enumerate(Some(r#"{"Owners":["hcs-rs-test-limits"]}"#));
+    assert!(owned.unwrap().contains(container.id()));
+
+    // Without a limit, it uses one processor.
+    let endless = container.command("cmd");
+    let endless = endless.raw_arg("/c for /l %i in (1,0,2) do @rem");
+    let mut endless = endless.spawn().unwrap();
+    let used = || {
+        let processor = container.statistics().unwrap().processor.unwrap();
+        Duration::from_nanos(processor.total_runtime100ns * 100)
+    };
+    let used_share = || {
+        let (before, started) = (used(), Instant::now());
+        std::thread::sleep(Duration::from_secs(4));
+        let share = (used() - before).as_secs_f64() / started.elapsed().as_secs_f64();
+        println!("{share} of a processor");
+        share
+    };
+    let limit = |maximum| {
+        let limits = Processor {
+            maximum: Some(maximum),
+            ..Processor::default()
+        };
+        container.set_processor_limits(&limits).unwrap();
+    };
+    assert!(used_share() < 0.5);
+    limit(of_one(625));
+    assert!(used_share() < 0.125);
+    assert_eq!(endless.wait_timeout(Duration::ZERO).unwrap(), None);
+    endless.kill().unwrap();
+    endless.wait().unwrap();
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+#[test]
+#[cfg(feature = "sockets")] // For `copy_program`.
+fn limits_storage() {
+    common::run_as_the_system_account("limits_storage_as_the_system_account");
+}
+
+/// The limit is there until it is taken away.
+#[test]
+#[cfg(feature = "sockets")]
+#[ignore = "needs the system account: `limits_storage` runs it"]
+fn limits_storage_as_the_system_account() {
+    let program = temp_dir("storage-program");
+    socket::copy_program(&program);
+    let running = start("storage", |builder| {
+        builder.map_path(&program, r"C:\test", true)
+    });
+    let container = &running.container;
+    let time = || {
+        let command = container.command(r"C:\test\test.exe").args(writes::WRITE);
+        let output = command.user("ContainerAdministrator").output();
+        writes::time(&output.unwrap())
+    };
+    let before = time();
+    container.set_storage_limits(0, 1 << 20).unwrap();
+    let limited = time();
+    container.set_storage_limits(0, 0).unwrap();
+    writes::check(limited, &[before, time()]);
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+    std::fs::remove_dir_all(&program).unwrap();
+}
+
+/// Programs that never end by themselves can be asked to end, or are stopped
+/// when nobody waits for them any more.
+#[test]
+fn ends_programs_that_never_end() {
+    let running = start("signals", |builder| builder);
+    let container = &running.container;
+    let ping = || {
+        let command = container.command("ping").args(["-t", "127.0.0.1"]);
+        command.stdout(Stdio::Piped)
+    };
+    // It writes once it handles signals.
+    let wait_until_ready = |child: &mut Child| {
+        let stdout = child.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut [0; 8]).unwrap();
+    };
+    let half_a_second = Duration::from_millis(500);
+
+    for signal in [
+        Signal::CtrlC,
+        Signal::CtrlClose,
+        Signal::CtrlLogOff,
+        Signal::CtrlShutdown,
+    ] {
+        let mut child = ping().spawn().unwrap();
+        wait_until_ready(&mut child);
+        // It only prints its statistics then.
+        child.signal(Signal::CtrlBreak).unwrap();
+        child.signal(signal).unwrap();
+        let exit = child.wait_timeout(TIMEOUT).unwrap();
+        assert_eq!(exit.expect("it goes on").code(), 0xC000_013A);
+        // All of this is fine after the exit.
+        child.signal(signal).unwrap();
+        child.kill().unwrap();
+        child.resize_console(80, 25).unwrap();
+    }
+
+    // In a console, it has to be typed.
+    let mut child = ping().console(100, 30).spawn().unwrap();
+    wait_until_ready(&mut child);
+    child.signal(Signal::CtrlC).unwrap();
+    assert_eq!(child.wait_timeout(half_a_second).unwrap(), None);
+    child.stdin.as_mut().unwrap().write_all(b"\x03").unwrap();
+    let exit = child.wait_timeout(TIMEOUT).unwrap();
+    println!("after Ctrl+C: {}", exit.expect("it goes on"));
+
+    // One that may not have started yet, and one that has.
+    let mut task = Context::from_waker(Waker::noop());
+    drop(pin!(ping().kill_on_drop(true).spawn_async()).poll(&mut task));
+    drop(ping().kill_on_drop(true).spawn().unwrap());
+    let deadline = Instant::now() + TIMEOUT;
+    loop {
+        std::thread::sleep(half_a_second);
+        let processes = container.processes().unwrap();
+        let mut names = processes.iter().map(|process| &process.image_name);
+        if !names.any(|name| name.eq_ignore_ascii_case("ping.exe")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "{processes:#?}");
+    }
+
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// The input ends with its writer, wherever that is.
+#[test]
+fn ends_the_input() {
+    let running = start("input", |builder| builder);
+    let container = &running.container;
+    let filter = || {
+        let command = container.command("findstr").arg("a");
+        let mut child = command
+            .stdin(Stdio::Piped)
+            .stdout(Stdio::Piped)
+            .spawn()
+            .unwrap();
+        let stdin = child.stdin.take().unwrap();
+        (child, stdin)
+    };
+
+    // More than the pipes hold, so one thread has to write while another reads.
+    let (child, mut stdin) = filter();
+    let writer = std::thread::spawn(move || {
+        for _ in 0..20_000 {
+            stdin.write_all(b"banana\r\ncherry\r\n").unwrap();
+        }
+    });
+    let output = child.wait_with_output().unwrap();
+    writer.join().unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout.len(), 20_000 * 8);
+
+    // It doesn't need the child, and says whether it worked.
+    let (mut child, mut stdin) = filter();
+    let mut stdout = child.stdout.take().unwrap();
+    drop(child);
+    stdin.write_all(b"banana\r\n").unwrap();
+    stdin.finish().unwrap();
+    let mut found = String::new();
+    stdout.read_to_string(&mut found).unwrap();
+    assert_eq!(found, "banana\r\n");
+
+    #[cfg(feature = "tokio")]
+    {
+        use tokio::io::AsyncWriteExt;
+
+        let (child, mut stdin) = filter();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let output = runtime.block_on(async {
+            let write = async {
+                let line = b"banana\r\n";
+                AsyncWriteExt::write_all(&mut stdin, line).await.unwrap();
+                stdin.shutdown().await.unwrap();
+                let more = AsyncWriteExt::write_all(&mut stdin, line).await;
+                assert!(more.is_err());
+            };
+            futures_util::future::join(write, child.wait_with_output_async())
+                .await
+                .1
+        });
+        assert_eq!(output.unwrap().stdout, b"banana\r\n");
+    }
 
     running.container.close().unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
@@ -428,32 +710,38 @@ fn awaits_a_container() {
     // Stopping it again is fine, and so is waiting.
     container.terminate().unwrap();
     container.wait(Some(TIMEOUT)).unwrap();
-    running.container.close().unwrap();
+    runtime.block_on(running.container.close_async()).unwrap();
+    // Nothing has the sandbox open any more.
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
 #[test]
 fn changes_become_a_layer() {
-    let host = temp_dir("mapped");
+    let dir = temp_dir("mapped");
+    let (host, link) = (dir.join("host"), dir.join("link"));
+    std::fs::create_dir(&host).unwrap();
     std::fs::write(host.join("from-host.txt"), "from the host").unwrap();
+    std::os::windows::fs::symlink_dir(&host, &link).unwrap();
+    let file = link.join("from-host.txt");
     let running = start("commit", |builder| {
-        builder.map_directory(&host, r"C:\mapped", true)
+        builder
+            .map_path(&host, r"C:\mapped", true)
+            .map_path(&host, r"C:\writable", false)
+            .map_path(&file, r"C:\one.txt", true)
     });
     let container = &running.container;
 
-    let output = container
-        .command("cmd")
-        .raw_arg(r"/c type C:\mapped\from-host.txt")
-        .output()
-        .unwrap();
-    assert_eq!(text(&output.stdout), "from the host");
-    let output = container
-        .command("cmd")
-        .raw_arg(r"/c echo x> C:\mapped\new.txt")
-        .output()
-        .unwrap();
-    println!("{output:?}");
-    assert!(!host.join("new.txt").exists());
+    for path in [r"C:\mapped\from-host.txt", r"C:\one.txt"] {
+        let output = container.command("cmd").args(["/c", "type", path]);
+        assert_eq!(text(&output.output().unwrap().stdout), "from the host");
+    }
+    // Not even the administrator can write where it is read-only.
+    for (folder, writable) in [("mapped", false), ("writable", true)] {
+        let command = container.command("cmd").user("ContainerAdministrator");
+        let command = command.raw_arg(&format!(r"/c echo x> C:\{folder}\new.txt"));
+        println!("{:?}", command.output().unwrap());
+        assert_eq!(host.join("new.txt").exists(), writable);
+    }
 
     let status = container
         .command("cmd")
@@ -477,6 +765,7 @@ fn changes_become_a_layer() {
     assert_eq!(text(&made), "made in a container");
     store.remove(&layer).unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -488,6 +777,27 @@ fn dropping_a_container_stops_it() {
     assert!(ComputeSystem::open(&id).is_err());
     // Nothing has the sandbox open any more.
     std::fs::remove_file(running.sandbox.vhd()).unwrap();
+}
+
+/// Windows keeps a network compartment for a container without a namespace until
+/// it restarts, and can't create more containers after 4,095 of them.
+#[test]
+fn leaves_no_network_compartment() {
+    let running = start("compartment", |builder| builder);
+    let ping = running.container.command("ping");
+    let status = ping.args(["-n", "1", "localhost"]).status().unwrap();
+    assert!(status.success());
+    let id = running.container.id().to_owned();
+    running.container.close().unwrap();
+    let list = "(Get-NetCompartment).CompartmentDescription";
+    let output = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", list])
+        .output()
+        .unwrap();
+    let compartments = text(&output.stdout);
+    assert!(compartments.contains("Default Compartment"), "{output:?}");
+    assert!(!compartments.contains(&id), "{compartments}");
+    std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
 /// Windows takes the credentials of a service account, and forgets them with
@@ -536,7 +846,7 @@ fn answers_on_a_hyper_v_socket() {
     let host = temp_dir("socket-program");
     socket::copy_program(&host);
     let running = start("socket", |builder| {
-        let builder = builder.map_directory(&host, r"C:\test", true);
+        let builder = builder.map_path(&host, r"C:\test", true);
         builder.configure(|container| {
             container.hvsocket.config = Some(HvSocketSystemConfig {
                 service_table: [(socket::SERVICE, socket::config())].into(),

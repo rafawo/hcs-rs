@@ -32,8 +32,11 @@ use std::time::Duration;
 use common::{linux_guest, temp_dir};
 use hcs_rs::codes;
 use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
-use hcs_rs::container::{Container, ContainerBuilder, LinuxContainer, Stdio};
+use hcs_rs::container::{
+    Container, ContainerBuilder, LinuxContainer, LinuxContainerBuilder, Signal, Stdio,
+};
 use hcs_rs::layers::{LayerStore, linux};
+use hcs_rs::schema::layer_management::FileSystemFilterType;
 use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::schema::responses::system::NotificationType;
 use hcs_rs::sockets::{NamedPipeOptions, NamedPipeStream};
@@ -140,10 +143,15 @@ fn runs_a_hyper_v_isolated_container() {
 
     let nat = Nat::new();
     let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
+    let mut mounted_image = top.layer_data().unwrap();
+    mounted_image.filter_type = Some(FileSystemFilterType::UnionFS);
+    let refused = Container::builder(&format!("{id}-refused"));
+    let error = refused.create_in(&vm, &sandbox, &mounted_image);
+    assert!(format!("{:#}", error.unwrap_err()).contains("CimFS"));
     let container = Container::builder(&format!("{id}-container"))
         .hostname("in-a-vm")
-        .map_directory(&shared, r"C:\shared", false)
-        .map_directory(&shared.join("from-host.txt"), r"C:\one.txt", true)
+        .map_path(&shared, r"C:\shared", false)
+        .map_path(&shared.join("from-host.txt"), r"C:\one.txt", true)
         .map_pipe(&pipe, "host")
         .network_namespace(nat.namespace)
         .create_in(&vm, &sandbox, &top.layer_data().unwrap())
@@ -160,6 +168,8 @@ fn runs_a_hyper_v_isolated_container() {
     run(r"/c echo from the container> C:\shared\new.txt");
     let new = std::fs::read(shared.join("new.txt")).unwrap();
     assert_eq!(text(&new), "from the container");
+    run(r"/c echo from the container> C:\one.txt");
+    assert_eq!(run(r"/c type C:\one.txt"), "from the host");
 
     let child = container
         .command("cmd")
@@ -175,6 +185,17 @@ fn runs_a_hyper_v_isolated_container() {
     assert_eq!(line.trim(), "from the host");
 
     nat.check(&container);
+
+    // Programs end, and say how, if nobody reads what they write any more, which
+    // is more than a pipe holds.
+    let writes = "/c for /l %i in (1,1,20000) do @echo something";
+    for command in [vm.command("cmd"), container.command("cmd")] {
+        let command = command.raw_arg(writes).stdout(Stdio::Piped);
+        let mut child = command.spawn().unwrap();
+        drop(child.stdout.take());
+        let exit = child.wait_timeout(TIMEOUT).unwrap();
+        assert!(exit.expect("it doesn't end").success());
+    }
 
     // Another container in the same VM and network outlives the first.
     let second_sandbox = top.create_sandbox(&dir.join("second.vhdx")).unwrap();
@@ -209,7 +230,7 @@ fn runs_a_hyper_v_isolated_container() {
     let share = share.attach().unwrap();
     assert!(share.guest_path().unwrap().ends_with(r"\Chosen"));
     let third = Container::builder(&format!("{id}-third"))
-        .map_directory(&shared, r"C:\shared", true)
+        .map_path(&shared, r"C:\shared", true)
         .create_in(&vm, &third_sandbox, &layer.layer_data().unwrap())
         .unwrap();
     third.start().unwrap();
@@ -272,7 +293,7 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     vm.set_socket_service(socket::SERVICE, &socket::config())
         .unwrap();
     let listening = start("socket", &|builder| {
-        builder.map_directory(&shared, r"C:\test", true)
+        builder.map_path(&shared, r"C:\test", true)
     });
     let listening = listening.unwrap();
     socket::check(&listening);
@@ -290,11 +311,10 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     }
 
     // The image's files are in a folder of the VM. The container runs for as
-    // long as this process does, which waits for its input. Without an output,
-    // it would end at once.
+    // long as this process does, which waits for its input. It writes a prompt,
+    // and would end at once if that failed.
     let host_process = host_process.unwrap();
     let first = host_process.command("cmd").stdin(Stdio::Piped);
-    let first = first.stdout(Stdio::Piped).stderr(Stdio::Piped);
     let mut first = first.spawn().unwrap();
     let run = |container: &Container, line: &str| {
         let output = container.command("cmd").raw_arg(line).output().unwrap();
@@ -306,6 +326,27 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     assert_eq!(text(&output.output().unwrap().stdout), "from the container");
     let look = r"/c if exist C:\hpc\Windows\System32\cmd.exe echo files";
     assert_eq!(run(&host_process, look), "files");
+    let hidden = host_process.command("cmd").args(["/c", "ver"]);
+    assert!(hidden.status().unwrap().success());
+    // Only the image has this program, not the VM.
+    let ping = "-n 1 127.0.0.1";
+    let in_image = host_process.command(r"Windows\System32\ping.exe");
+    let in_image = in_image.raw_arg(ping).output().unwrap();
+    println!("{in_image:?}");
+    assert!(text(&in_image.stdout).contains("127.0.0.1"));
+    let in_vm = format!(r"/c C:\hpc\Windows\System32\ping.exe {ping}");
+    assert!(run(&host_process, &in_vm).contains("127.0.0.1"));
+    // A container without a network has a network compartment in the VM, and
+    // leaves none behind.
+    let compartments = || {
+        let line = r"/c C:\hpc\Windows\System32\ipconfig.exe /allcompartments";
+        run(&host_process, line).matches("ompartment").count()
+    };
+    let before = compartments();
+    let short = start("short", &|builder| builder).unwrap();
+    assert_eq!(compartments(), before + 1);
+    short.close().unwrap();
+    assert_eq!(compartments(), before);
     println!("{:?}", first.wait().unwrap());
     let exit = host_process.wait(Some(TIMEOUT)).unwrap();
     assert_eq!(exit.exit_type, NotificationType::GracefulExit);
@@ -348,6 +389,11 @@ fn start_linux_vm(id: &str, guest: &Path) -> UtilityVm {
     vm
 }
 
+/// Output that nobody asked for goes nowhere. It neither fails, nor stops the
+/// program, nor ends up in a file that the program opens.
+const HIDES_OUTPUT: &str = "exec 3>/run/file; echo hidden; echo hidden >&2; echo kept >&3; \
+                            head -c 1000000 /dev/zero; test \"$(cat /run/file)\" = kept";
+
 #[test]
 fn runs_commands_in_a_linux_vm() {
     let Some(guest) = linux_guest() else { return };
@@ -362,7 +408,6 @@ fn runs_commands_in_a_linux_vm() {
         .command("sh")
         .args(["-c", "echo \"$GREETING from $PWD\"; echo oops >&2; exit 7"])
         .env("GREETING", "hello")
-        .env("PATH", "/bin:/usr/bin")
         .current_dir("/tmp")
         .output()
         .unwrap();
@@ -377,10 +422,30 @@ fn runs_commands_in_a_linux_vm() {
         .stdout(Stdio::Piped)
         .spawn()
         .unwrap();
-    let stdin = child.stdin.as_mut().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"two\none\n").unwrap();
+    drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert_eq!(text(&output.stdout), "one\ntwo");
+
+    let hidden = vm.command("sh").args(["-e", "-c", HIDES_OUTPUT]);
+    assert!(hidden.status().unwrap().success());
+    let output = vm
+        .command("sh")
+        .args(["-c", "test -t 0 && echo $TERM"])
+        .console(100, 30)
+        .output()
+        .unwrap();
+    assert_eq!(text(&output.stdout), "xterm", "{output:?}");
+
+    // The agent can't stop a process outside a container, but `kill` can.
+    let sleep = vm.command("sleep").arg("1000").spawn().unwrap();
+    let error = sleep.kill().unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_NOT_SUPPORTED);
+    let pid = sleep.id().to_string();
+    let killed = vm.command("kill").arg("-9").arg(&pid).status().unwrap();
+    assert!(killed.success());
+    assert!(!sleep.wait_timeout(TIMEOUT).unwrap().unwrap().success());
 
     // Without a network adapter it reaches nothing, but still answers.
     let script = "ls -d /sys/class/net/*/device; ip route; wget -T 5 -O - http://1.1.1.1";
@@ -456,7 +521,7 @@ fn runs_linux_containers() {
         .command([
             "sh",
             "-c",
-            "read line; echo \"init got $line\"; exec sleep 600",
+            "line=$(cat); echo \"init got $line\"; exec sleep 600",
         ])
         .env("GREETING", "hello")
         .stdin(Stdio::Piped)
@@ -468,7 +533,7 @@ fn runs_linux_containers() {
         .create_in(&vm, &scratch, &[&base])
         .unwrap();
     let mut init = one.start().unwrap();
-    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    init.stdin.take().unwrap().write_all(b"this\n").unwrap();
     let mut line = [0; 14];
     init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
     assert_eq!(&line, b"init got this\n");
@@ -492,6 +557,8 @@ fn runs_linux_containers() {
     run(&one, "echo from the container > /shared/new.txt");
     let new = std::fs::read(shared.join("new.txt")).unwrap();
     assert_eq!(text(&new), "from the container");
+    run(&one, "echo from the container > /one.txt");
+    assert_eq!(run(&one, "cat /one.txt"), "from the host");
     let output = one.command("id").arg("-u").user("nobody").output().unwrap();
     assert_eq!(text(&output.stdout), "65534");
     let output = one
@@ -502,8 +569,10 @@ fn runs_linux_containers() {
         .unwrap();
     println!("{output:?}");
     assert_eq!(text(&output.stdout), "30 100");
-    one.set_memory_mb(128).unwrap();
-    assert_eq!(run(&one, "cat /sys/fs/cgroup/memory.max"), "134217728");
+    for (size, limit) in [(128, "134217728"), (0, "max")] {
+        one.set_memory_mb(size).unwrap();
+        assert_eq!(run(&one, "cat /sys/fs/cgroup/memory.max"), limit);
+    }
     let processes = one.processes().unwrap();
     println!("{processes:?}");
     assert!(processes.iter().any(|process| process.process_id > 1));
@@ -515,30 +584,36 @@ fn runs_linux_containers() {
         "echo made > /made.txt; chown 1:2 /made.txt; rm /etc/motd; rm -r /srv; sync",
     );
     one.close().unwrap();
-    nat.delete();
     let mut archive = Vec::new();
     let exported = linux::export_scratch(&scratch, &mut archive).unwrap();
     println!("{exported:?}");
     assert!(exported.deleted >= 2, "{exported:?}");
     let layer = dir.join("changes.vhd");
     linux::import_layer(&layer, archive.as_slice()).unwrap();
+    // The VM's agent takes each ID once.
+    let again = LinuxContainer::builder(&format!("{id}-one"));
+    let error = again.create_in(&vm, &scratch, &[&base]).unwrap_err();
+    println!("{error:?}");
+    assert_eq!(error.code(), codes::HCS_E_SYSTEM_ALREADY_EXISTS);
 
     // Two containers, which share the base layer. The second one is created
-    // while the first one attaches it.
-    let start = |name: &str, layers: &[&Path]| {
+    // while the first one attaches it, and has the network that `one` had.
+    let builder = |name: &str| {
+        let id = format!("{id}-{name}");
+        LinuxContainer::builder(&id).command(["sleep", "600"])
+    };
+    let start = |name: &str, builder: LinuxContainerBuilder, layers: &[&Path]| {
         let scratch = dir.join(format!("{name}.vhdx"));
         storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
-        let container = LinuxContainer::builder(&format!("{id}-{name}"))
-            .command(["sleep", "600"])
-            .create_in(&vm, &scratch, layers)
-            .unwrap();
+        let container = builder.create_in(&vm, &scratch, layers).unwrap();
         container.start().unwrap();
         container
     };
     let (two, three) = std::thread::scope(|scope| {
         // An image can have the same layer twice. The upper one counts.
-        let two = scope.spawn(|| start("two", &[&layer, &base, &layer]));
-        let three = start("three", &[&base]);
+        let two = scope.spawn(|| start("two", builder("two"), &[&layer, &base, &layer]));
+        let three = builder("three").network_namespace(nat.namespace);
+        let three = start("three", three, &[&base]);
         (two.join().unwrap(), three)
     });
     let look = "cat /made.txt; stat -c %u:%g /made.txt; ls -d /etc/motd /srv";
@@ -546,12 +621,160 @@ fn runs_linux_containers() {
     assert_eq!(run(&three, look), "/etc/motd\n/srv");
     two.close().unwrap();
     assert_eq!(run(&three, "ls /etc/alpine-release"), "/etc/alpine-release");
+    nat.check_with(|url| run(&three, &format!("ip address; wget -T 20 -qO- {url}")));
+    // It is the only one that can have it now.
+    let other = builder("other").network_namespace(nat.namespace);
+    let other = other.create_in(&vm, &dir.join("two.vhdx"), &[&base]);
+    println!("{:?}", other.unwrap_err());
 
     // The container ends with its first process.
     three.terminate().unwrap();
     three.wait(Some(TIMEOUT)).unwrap();
     three.close().unwrap();
+    nat.delete();
     vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What the builder says about the first process also holds for later ones,
+/// unless their command says something else.
+#[test]
+fn sets_up_linux_processes() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-processes");
+    let base = dir.join("alpine.vhd");
+    linux::import_layer(&base, linux_layer(&guest).as_slice()).unwrap();
+    let scratch = dir.join("scratch.vhdx");
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let id = format!("hcs-rs-test-processes-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+
+    let script = "echo $GREETING from $(id -u):$(id -g) in $PWD; \
+                  grep -E 'CapBnd|NoNewPrivs' /proc/self/status";
+    // It goes on after `first`, until it gets SIGTERM.
+    let serve = |first: &str, code: u32| {
+        format!("trap 'exit {code}' TERM; {first}; while true; do sleep 0.1; done")
+    };
+    let first = serve(&format!("{script}; echo oops >&2"), 7);
+    let name = format!("{id}-container");
+    let container = LinuxContainer::builder(&name)
+        .owner("hcs-rs-test-owner")
+        .command(["sh", "-c", &first])
+        .env("GREETING", "hello")
+        .user(65534, 65533)
+        .current_dir("/tmp")
+        .stdout(Stdio::Piped)
+        .stderr(Stdio::Piped)
+        .processor_count(1)
+        .configure(|spec| spec["process"]["capabilities"] = serde_json::json!({}))
+        .create_in(&vm, &scratch, &[&base])
+        .unwrap();
+    let owned = ComputeSystem::enumerate(Some(r#"{"Owners":["hcs-rs-test-owner"]}"#));
+    assert!(owned.unwrap().contains(&name));
+    let mut init = container.start().unwrap();
+    let expected = "hello from 65534:65533 in /tmp\n\
+                    CapBnd:\t0000000000000000\n\
+                    NoNewPrivs:\t1\n";
+    let mut found = vec![0; expected.len()];
+    let mut stdout = init.stdout.take().unwrap();
+    stdout.read_exact(&mut found).unwrap();
+    assert_eq!(String::from_utf8_lossy(&found), expected);
+    let mut error = [0; 5];
+    let mut stderr = init.stderr.take().unwrap();
+    stderr.read_exact(&mut error).unwrap();
+    assert_eq!(&error, b"oops\n");
+    // The exit may only be reported once all output was read.
+    drop((stdout, stderr));
+
+    let command = container.command("sh").args(["-c", script]);
+    let output = command.clone().output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    let changed = command
+        .env("GREETING", "bye")
+        .user("root")
+        .current_dir("/")
+        .configure_oci(|process| {
+            process["capabilities"]["bounding"] = serde_json::json!(["CAP_KILL"]);
+            process["noNewPrivileges"] = false.into();
+        });
+    let output = changed.output().unwrap();
+    let expected = "bye from 0:0 in /\nCapBnd:\t0000000000000020\nNoNewPrivs:\t0\n";
+    assert_eq!(String::from_utf8_lossy(&output.stdout), expected);
+    // The time in each period, both in microseconds.
+    let limit = || {
+        let limit = container.command("cat").arg("/sys/fs/cgroup/cpu.max");
+        text(&limit.output().unwrap().stdout)
+    };
+    assert_eq!(limit(), "100000 100000");
+    let half = serde_json::json!({ "cpu": { "period": 100_000, "quota": 50_000 } });
+    container.set_limits(half).unwrap();
+    assert_eq!(limit(), "50000 100000");
+
+    // One that doesn't handle SIGTERM, and one that does.
+    for (script, code) in [
+        ("echo ready; exec sleep 600", 143),
+        (&*serve("echo ready", 3), 3),
+    ] {
+        let command = container.command("sh").args(["-c", script]);
+        let mut child = command.stdout(Stdio::Piped).spawn().unwrap();
+        let stdout = child.stdout.as_mut().unwrap();
+        stdout.read_exact(&mut [0; 6]).unwrap();
+        child.signal(Signal::Linux(15)).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), code);
+    }
+
+    container.shutdown().unwrap();
+    let exit = init.wait_timeout(TIMEOUT).unwrap();
+    assert_eq!(exit.expect("it goes on").code(), 7);
+    container.wait(Some(TIMEOUT)).unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(container.close_async()).unwrap();
+    let mounts = vm.command("cat").arg("/proc/mounts").output().unwrap();
+    assert!(!text(&mounts.stdout).contains("/run/hcs-rs"), "{mounts:?}");
+
+    // What a first process writes goes nowhere if nobody wants it, also if
+    // somebody did before. It doesn't stop the process.
+    let script = "echo ready; head -c 1000000 /dev/zero; echo oops >&2; exit 5";
+    let first = |name: &str| {
+        let scratch = dir.join(format!("{name}.vhdx"));
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let builder = LinuxContainer::builder(&format!("{id}-{name}"));
+        (scratch, builder.command(["sh", "-e", "-c", script]))
+    };
+    for (name, stdout) in [("hidden", Stdio::Null), ("dropped", Stdio::Piped)] {
+        let (scratch, builder) = first(name);
+        let builder = builder.stdout(stdout);
+        let container = builder.create_in(&vm, &scratch, &[&base]).unwrap();
+        let mut init = container.start().unwrap();
+        if let Some(mut stdout) = init.stdout.take() {
+            stdout.read_exact(&mut [0; 6]).unwrap();
+        }
+        let exit = init.wait_timeout(TIMEOUT).unwrap();
+        assert_eq!(exit.expect("it is stuck").code(), 5);
+        container.wait(Some(TIMEOUT)).unwrap();
+        container.close().unwrap();
+    }
+
+    // One with a terminal.
+    let (scratch, builder) = first("terminal");
+    let script = "stty size; echo $TERM; read line; echo \"got $line\"; exit 6";
+    let builder = builder.command(["sh", "-c", script]).console(100, 30);
+    let container = builder.create_in(&vm, &scratch, &[&base]).unwrap();
+    let mut init = container.start().unwrap();
+    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    let output = init.wait_with_output().unwrap();
+    println!("{output:?}");
+    assert_eq!(output.status.code(), 6);
+    let screen = text(&output.stdout);
+    for part in ["30 100", "xterm", "got this"] {
+        assert!(screen.contains(part), "{screen}");
+    }
+    container.close().unwrap();
+
+    runtime.block_on(vm.close_async()).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -618,8 +841,8 @@ fn uses_what_was_attached() {
         .attach()
         .unwrap();
     let nat = Nat::new();
-    let adapter = Guid::new().unwrap();
-    let network = vm.network(nat.namespace);
+    let [adapter, in_vm_only] = [(); 2].map(|()| Guid::new().unwrap());
+    let network = vm.network(nat.namespace).guest_namespace(in_vm_only);
     let network = network.adapter(nat.endpoint, adapter).attach().unwrap();
     let name = format!("{id}-container");
     let container = LinuxContainer::builder(&name)
@@ -757,7 +980,7 @@ fn talks_to_the_agent_without_hcs() {
         .unwrap();
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(b"through cat").unwrap();
-    child.stdin = Some(stdin);
+    drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert_eq!(text(&output.stdout), "through cat");
 
@@ -773,11 +996,7 @@ fn talks_to_the_agent_without_hcs() {
         assert_eq!(text(&output.stdout), size.to_string());
     }
 
-    // Output that nobody asked for goes nowhere. It neither fails, nor stops
-    // the program, nor ends up in a file that the program opens.
-    let script = "exec 3>/run/file; echo hidden; echo hidden >&2; echo kept >&3; \
-                  head -c 1000000 /dev/zero; test \"$(cat /run/file)\" = kept";
-    let hidden = guest.command("sh").args(["-e", "-c", script]);
+    let hidden = guest.command("sh").args(["-e", "-c", HIDES_OUTPUT]);
     assert!(hidden.status().unwrap().success());
 
     let output = guest
@@ -845,6 +1064,16 @@ fn talks_to_the_agent_without_hcs() {
     let container = create(&name, "head -c 1000000 /dev/zero && exit 5");
     assert_eq!(container.init().status().unwrap().code(), 5);
     container.wait(Some(TIMEOUT)).unwrap();
+    // It also goes on when nobody wants the output any more.
+    let name = format!("{id}-dropped");
+    let script = "echo ready; sleep 0.5; head -c 1000000 /dev/zero; exit 4";
+    let container = create(&name, script);
+    let mut init = container.init().stdout(Stdio::Piped).spawn().unwrap();
+    let mut stdout = init.stdout.take().unwrap();
+    stdout.read_exact(&mut [0; 6]).unwrap();
+    drop(stdout);
+    container.wait(Some(TIMEOUT)).unwrap();
+    assert_eq!(init.wait().unwrap().code(), 4);
     // Whoever opens it now knows that too, and can still clean up.
     let container = guest.open_container(&name).unwrap();
     container.wait(Some(TIMEOUT)).unwrap();
@@ -853,14 +1082,15 @@ fn talks_to_the_agent_without_hcs() {
     container.terminate().unwrap();
 
     let name = format!("{id}-container");
-    let container = create(&name, "read line; echo \"init got $line\"; exec sleep 600");
+    let script = "line=$(cat); echo \"init got $line\"; exec sleep 600";
+    let container = create(&name, script);
     let mut init = container
         .init()
         .stdin(Stdio::Piped)
         .stdout(Stdio::Piped)
         .spawn()
         .unwrap();
-    init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
+    init.stdin.take().unwrap().write_all(b"this\n").unwrap();
     let mut line = [0; 14];
     init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
     assert_eq!(&line, b"init got this\n");

@@ -9,6 +9,7 @@
 //! What agents do that a real one doesn't do when a test asks for it, with one
 //! that is played here.
 
+use core::pin::pin;
 use core::task::{Context, Waker};
 use std::io::{Read, Write};
 use std::sync::mpsc;
@@ -16,7 +17,7 @@ use std::thread::JoinHandle;
 
 use super::bridge::{HEADER_LEN, NOTIFICATION, RESPONSE, header, parse_header};
 use super::*;
-use crate::container::Stdio;
+use crate::container::{Signal, Stdio};
 use crate::sockets::{NamedPipeListener, NamedPipeStream, vm_id};
 
 /// Longer than anything here ever takes.
@@ -209,8 +210,9 @@ fn output_that_nobody_wants_is_thrown_away() {
             });
         }
         agent.run(|streams| assert!(streams.iter().all(Option::is_none)));
+        // A console has no end of its input, and no other output.
         agent.run(|[stdin, stdout, stderr]| {
-            assert!(stdin.is_none() && stderr.is_none());
+            assert!(stdin.is_some() && stderr.is_none());
             send(stdout, &[0; 1_000_000]);
         });
     });
@@ -222,6 +224,79 @@ fn output_that_nobody_wants_is_thrown_away() {
         container.command("program").console(80, 25),
     ] {
         assert_eq!(command.status().unwrap().code(), 3);
+    }
+    agent.join().unwrap();
+}
+
+/// A process in a Linux container starts as the first one did, but for what its
+/// command changes.
+#[test]
+fn later_processes_start_as_the_first_one() {
+    let (guest, agent) = connect(Guest::Linux, |mut agent| {
+        let request = agent.expect(Call::CREATE);
+        agent.answer(&request, &json!({}));
+        [(); 2].map(|()| {
+            let request = agent.expect(Call::EXECUTE);
+            agent.answer(&request, &json!({ "ProcessId": 7 }));
+            agent.expect(Call::WAIT_FOR_PROCESS);
+            let parameters = &request.body["Settings"]["ProcessParameters"];
+            let mut parameters: Value = serde_json::from_str(parameters.as_str().unwrap()).unwrap();
+            parameters["OciProcess"].take()
+        })
+    });
+    let first = json!({
+        "args": ["server", "--all"],
+        "cwd": "/srv",
+        "env": ["A=1", "B=2"],
+        "user": { "uid": 7, "gid": 8, "additionalGids": [9] },
+        "capabilities": {},
+        "noNewPrivileges": true,
+    });
+    let document = json!({ "OciSpecification": { "process": first } });
+    let container = guest.create_container("container", &document).unwrap();
+    assert!(!format!("{container:?}").contains("A=1"));
+    let command = container.command("sh").args(["-c", "exit"]);
+    command.spawn().unwrap();
+    let command = container.command("id").env("A", "3").user("nobody");
+    let command = command
+        .current_dir("/")
+        .configure_oci(|process| process["noNewPrivileges"] = false.into());
+    command.spawn().unwrap();
+
+    let [same, changed] = agent.join().unwrap();
+    let mut expected = first;
+    expected["terminal"] = false.into();
+    expected["args"] = json!(["sh", "-c", "exit"]);
+    assert_eq!(same, expected);
+    expected["args"] = json!(["id"]);
+    expected["cwd"] = json!("/");
+    expected["env"] = json!(["B=2", "A=3"]);
+    expected["user"] = json!({ "username": "nobody" });
+    expected["noNewPrivileges"] = false.into();
+    assert_eq!(changed, expected);
+}
+
+/// A Linux process whose output nobody wants any more would stop, and its exit
+/// would never be reported.
+#[test]
+fn dropped_output_is_read_to_the_end() {
+    let (guest, agent) = connect(Guest::Linux, |mut agent| {
+        for _ in 0..3 {
+            agent.run(|[_, stdout, stderr]| {
+                // More than any buffer on the way.
+                let much = [1; 1_000_000];
+                send(stdout, &much);
+                send(stderr, &much);
+            });
+        }
+    });
+    for read in [0, 10, 100_000] {
+        let command = guest.command("program").stdout(Stdio::Piped);
+        let mut child = command.stderr(Stdio::Piped).spawn().unwrap();
+        let mut stdout = child.stdout.take().unwrap();
+        stdout.read_exact(&mut vec![0; read]).unwrap();
+        drop((stdout, child.stderr.take()));
+        assert_eq!(child.wait().unwrap().code(), 3);
     }
     agent.join().unwrap();
 }
@@ -381,21 +456,65 @@ fn sends_requests_that_have_no_method() {
 
 #[test]
 fn signals_a_process() {
-    let signal = json!({ "Signal": 15 });
-    let expected = signal.clone();
+    let signals = [json!({ "Signal": 15 }), Value::Null];
     let (guest, agent) = connect(Guest::Linux, move |mut agent| {
-        agent.expect(Call::WAIT_FOR_PROCESS);
-        for options in [expected, Value::Null] {
+        let wait = agent.expect(Call::WAIT_FOR_PROCESS);
+        for options in signals {
             let request = agent.expect(Call::SIGNAL_PROCESS);
             assert_eq!(request.body["ContainerId"], "container");
             assert_eq!(request.body["ProcessId"], 7);
             assert_eq!(request.body["Options"], options);
             agent.answer(&request, &json!({}));
         }
+        // It exits at the same moment.
+        let request = agent.expect(Call::SIGNAL_PROCESS);
+        let not_found = codes::ERROR_NOT_FOUND.0;
+        agent.answer(&request, &json!({ "Result": not_found }));
+        agent.answer(&wait, &json!({ "ExitCode": 3 }));
+        // Nothing else comes.
+        assert_eq!(agent.0.read(&mut [0]).unwrap(), 0);
     });
-    let process = GuestProcess::open(&guest.inner, "container", 7).unwrap();
-    block_on(process.signal(Some(signal))).unwrap();
-    block_on(process.kill()).unwrap();
+    let container = guest.open_container("container").unwrap();
+    let mut process = container.open_process(7).unwrap();
+    for wrong in [Signal::CtrlC, Signal::Linux(0)] {
+        let error = process.signal(wrong).unwrap_err();
+        assert_eq!(error.code(), codes::E_INVALIDARG, "{wrong:?}");
+    }
+    process.signal(Signal::Linux(15)).unwrap();
+    process.kill().unwrap();
+    process.kill().unwrap();
+    assert_eq!(process.wait().unwrap().code(), 3);
+    // Another process may have the ID by now.
+    process.kill().unwrap();
+    process.signal(Signal::Linux(1)).unwrap();
+    process.resize_console(80, 25).unwrap();
+    drop((container, process, guest));
+    agent.join().unwrap();
+}
+
+/// A process that nobody waits for any more is stopped, also if it has only just
+/// started.
+#[test]
+fn a_dropped_process_is_killed() {
+    let (guest, agent) = connect(Guest::Linux, |mut agent| {
+        for _ in 0..3 {
+            let request = agent.expect(Call::EXECUTE);
+            agent.answer(&request, &json!({ "ProcessId": 7 }));
+            agent.expect(Call::WAIT_FOR_PROCESS);
+            let request = agent.expect(Call::SIGNAL_PROCESS);
+            assert!(request.body["Options"].is_null());
+            agent.answer(&request, &json!({}));
+        }
+    });
+    let container = guest.open_container("container").unwrap();
+    let command = || container.command("program").kill_on_drop(true);
+    drop(command().spawn().unwrap());
+    let soon = Some(Duration::from_secs(1));
+    wait_for(command().status_async(), soon, "it still runs").unwrap_err();
+    let mut task = Context::from_waker(Waker::noop());
+    assert!(pin!(command().spawn_async()).poll(&mut task).is_pending());
+    // Also if the connection isn't needed for anything else.
+    drop((container, guest));
     agent.join().unwrap();
 }
 

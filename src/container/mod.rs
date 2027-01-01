@@ -40,10 +40,13 @@
 //! creates sandboxes on them.
 //!
 //! A container like this one is process isolated: it shares the host's
-//! kernel, so the image's Windows build must match the host's. For Hyper-V
-//! isolation, which needs no match,
-//! [`create_in`](ContainerBuilder::create_in) puts it in a [`UtilityVm`].
-//! Everything here needs administrator rights.
+//! kernel, so its image has to be made for the host's build of Windows. Builds
+//! after Windows Server 2022 also run images of earlier ones, back to the
+//! long-term release before them: Windows Server 2025 runs images of Windows
+//! Server 2022. For Hyper-V isolation,
+//! [`create_in`](ContainerBuilder::create_in) puts the container in a
+//! [`UtilityVm`]. Then its image has to fit the VM's image, which can be older
+//! than the host, but not newer. Everything here needs administrator rights.
 //!
 //! A [`LinuxContainer`] runs in a Linux VM. A [`HostProcessContainer`] runs
 //! an image's programs among those of the host, and
@@ -51,7 +54,8 @@
 //! a VM.
 //!
 //! Calls that wait have a blocking and an `*_async` form. The async ones
-//! work with any runtime.
+//! work with any runtime. Short calls that Windows has in no other form, such
+//! as the one that detaches a container's disk, block the thread there too.
 
 mod child;
 mod command;
@@ -59,7 +63,10 @@ mod credentials;
 mod host_process;
 mod job;
 mod linux;
+mod namespace;
+pub(crate) mod oci;
 pub(crate) mod service;
+mod stdin;
 pub(crate) mod system;
 
 use std::path::Path;
@@ -77,12 +84,11 @@ use crate::error::invalid;
 use crate::error::unexpected;
 use crate::json::{host_path, to_json, to_value};
 use crate::schema;
-use crate::schema::common::resources::StorageQoS;
 use crate::schema::containers::credential_guard::{CcgHvSocketServiceConfig, CcgTransport};
 use crate::schema::containers::resources::{
     IsolationType, MappedDirectory, MappedPipe, Memory, Processor,
 };
-use crate::schema::layer_management::LayerData;
+use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 #[cfg(feature = "sockets")]
 use crate::schema::requests::system::PropertyType;
 use crate::schema::responses::system::{ProcessDetails, Statistics, SystemExitStatus};
@@ -92,12 +98,19 @@ use crate::storage::{MountedSandbox, Sandbox};
 #[cfg(feature = "sockets")]
 use crate::sync::lock;
 use crate::utility_vm::{Guest, Resources, UtilityVm};
+use command::Start;
 use credentials::CredentialGuard;
+use namespace::OwnNamespace;
 
-pub use child::{Child, ExitStatus, Output};
+#[cfg(feature = "guest")]
+pub(crate) use child::Place;
+pub(crate) use command::Runner;
+
+pub use child::{Child, ExitStatus, Output, Signal};
 pub use command::{Command, Stdio};
 pub use host_process::{HostChild, HostCommand, HostProcessContainer, HostProcessContainerBuilder};
 pub use linux::{LinuxContainer, LinuxContainerBuilder};
+pub use stdin::ChildStdin;
 
 /// How long `close` waits for a container to stop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
@@ -126,28 +139,32 @@ impl ContainerBuilder {
         self
     }
 
-    /// The most memory the container can use, in MiB.
+    /// The most memory the container can use, in MiB. 0 is no limit.
     pub fn memory_mb(mut self, size: u64) -> Self {
-        self.container.memory = Some(Memory { size_in_mb: size });
+        self.container.memory = (size != 0).then_some(Memory { size_in_mb: size });
         self
     }
 
-    /// Limits the container to the processor time of `count` processors.
+    /// Limits the container to the processor time of `count` processors. The
+    /// host, or the VM that the container is [created in](Self::create_in),
+    /// must have that many. 0 is no limit.
+    ///
     /// Replaces [`processor_maximum`](Self::processor_maximum) and
     /// [`processor_weight`](Self::processor_weight): HCS takes only one.
     pub fn processor_count(mut self, count: u32) -> Self {
-        self.container.processor = Some(Processor {
+        self.container.processor = (count != 0).then(|| Processor {
             count: Some(count),
             ..Processor::default()
         });
         self
     }
 
-    /// Limits the container to a share of the host's processor time, from 1
-    /// to 10,000: hundredths of a percent. Replaces the other processor
+    /// Limits the container to a share of the processor time of the host, or
+    /// of the VM that it is [created in](Self::create_in), from 1 to 10,000:
+    /// hundredths of a percent. 0 is no limit. Replaces the other processor
     /// limits.
     pub fn processor_maximum(mut self, maximum: u64) -> Self {
-        self.container.processor = Some(Processor {
+        self.container.processor = (maximum != 0).then(|| Processor {
             maximum: Some(maximum),
             ..Processor::default()
         });
@@ -155,28 +172,19 @@ impl ContainerBuilder {
     }
 
     /// The container's processor time relative to others when they compete,
-    /// up to 10,000. Replaces the other processor limits.
+    /// from 1 to 10,000. 0 leaves that to Windows. Replaces the other
+    /// processor limits.
     pub fn processor_weight(mut self, weight: u64) -> Self {
-        self.container.processor = Some(Processor {
+        self.container.processor = (weight != 0).then(|| Processor {
             weight: Some(weight),
             ..Processor::default()
         });
         self
     }
 
-    /// Limits how fast the container reads and writes its own disk, in
-    /// operations and bytes per second. 0 is no limit.
-    pub fn storage_limits(mut self, operations: u64, bytes: u64) -> Self {
-        self.container.storage.qos = Some(StorageQoS {
-            iops_maximum: operations,
-            bandwidth_maximum: bytes,
-        });
-        self
-    }
-
-    /// Makes the host folder `host` visible at `container`, such as
+    /// Makes the host's folder or file `host` visible at `container`, such as
     /// `C:\data`, in the container.
-    pub fn map_directory(mut self, host: &Path, container: &str, read_only: bool) -> Self {
+    pub fn map_path(mut self, host: &Path, container: &str, read_only: bool) -> Self {
         self.container.mapped_directories.push(MappedDirectory {
             host_path: host_path(host),
             container_path: container.to_owned(),
@@ -198,8 +206,13 @@ impl ContainerBuilder {
     }
 
     /// Connects the container to the endpoints in an HCN
-    /// [`Namespace`](crate::computenetwork::Namespace). Without it, the
-    /// container has no network.
+    /// [`Namespace`](crate::computenetwork::Namespace).
+    ///
+    /// Without it, the container has no network. It then gets an empty namespace
+    /// of its own, which is deleted when the container is closed. For a
+    /// container without any, Windows keeps a network compartment until it
+    /// restarts, and can't create more containers after 4,095 of them. So does
+    /// the Windows in a VM.
     pub fn network_namespace(mut self, id: Guid) -> Self {
         self.container.networking.namespace = id.to_string();
         self
@@ -230,8 +243,12 @@ impl ContainerBuilder {
     /// [created in](Self::create_in): they see the VM's files, network and
     /// devices, and can change them. The container's own files are in
     /// `C:\hpc` there, or in the `privileged_container_root_path` that
-    /// [`configure`](Self::configure) sets in its storage. A program without a
-    /// path is one of the VM's.
+    /// [`configure`](Self::configure) sets in its storage.
+    ///
+    /// [`Container::command`] looks a program up among the VM's files, such as
+    /// `cmd`. One that only the container's files have needs its path in them,
+    /// such as `Windows\System32\ping.exe`. What runs in the container sees
+    /// both, so `cmd /c C:\hpc\Windows\System32\ping.exe` also works.
     ///
     /// The container stops when the last of its processes ends, so keep one
     /// running if others follow. The VM needs the files of an image of Windows
@@ -265,6 +282,23 @@ impl ContainerBuilder {
         Ok((Some(guard), instance.hvsocket_config))
     }
 
+    /// Gives the container an empty namespace, unless its document says where
+    /// its network is, or it uses the VM's. The container also works without one,
+    /// if the Host Network Service is disabled.
+    async fn own_namespace(&mut self) -> Option<OwnNamespace> {
+        let networking = &mut self.container.networking;
+        if self.container.isolation_type == Some(IsolationType::HostProcess)
+            || !networking.namespace.is_empty()
+            || !networking.network_shared_container_name.is_empty()
+            || !networking.network_adapters.is_empty()
+        {
+            return None;
+        }
+        let (namespace, id) = OwnNamespace::create().await.ok()?;
+        networking.namespace = id.to_string();
+        Some(namespace)
+    }
+
     /// Creates the container on `sandbox`, which it unmounts when it is
     /// closed. It isn't running yet: call [`Container::start`].
     pub fn create(self, sandbox: MountedSandbox) -> Result<Container> {
@@ -279,6 +313,12 @@ impl ContainerBuilder {
             ));
         }
         let (credentials, _) = self.credentials(CcgTransport::LRPC)?;
+        let namespace = self.own_namespace().await;
+        for mapped in &mut self.container.mapped_directories {
+            if let Some(path) = real_file(Path::new(&mapped.host_path)) {
+                mapped.host_path = path;
+            }
+        }
         let storage = &mut self.container.storage;
         storage.layers = sandbox.layers().layers.clone();
         storage.path = sandbox.path().display().to_string();
@@ -288,21 +328,20 @@ impl ContainerBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let document = to_json(&system);
-        let system = ComputeSystem::create_async(&self.id, &document).await?;
-        let mut container = Container::new(self.id, system, Root::Host(sandbox));
-        container.credentials = credentials;
-        Ok(container)
+        let root = Root::Host(sandbox);
+        Container::create(self.id, to_json(&system), root, namespace, credentials).await
     }
 
     /// Creates the container in `vm`, which must be running, on `sandbox`
-    /// and the read-only `layers` under it. Don't mount the sandbox: the VM
-    /// does. Paths given to [`map_directory`](Self::map_directory) and
-    /// [`map_pipe`](Self::map_pipe) are the host's, as for other containers.
+    /// and the read-only `layers` under it, which are folders and no CimFS
+    /// image. Don't mount the sandbox: the VM does. Paths given to
+    /// [`map_path`](Self::map_path) and [`map_pipe`](Self::map_pipe) are the
+    /// host's, as for other containers.
     ///
     /// What the container needs is attached to the VM, unless
     /// [`UtilityVm::disk`], [`share`](UtilityVm::share) or
     /// [`network`](UtilityVm::network) already did, with the same path or ID.
+    /// The container gets that as it is, such as a share that is read-only.
     ///
     /// Containers in the same VM can share a
     /// [`network_namespace`](Self::network_namespace).
@@ -328,6 +367,12 @@ impl ContainerBuilder {
         if vm.machine.guest != Guest::Windows {
             return Err(invalid("a Windows container needs a Windows VM"));
         }
+        if !matches!(layers.filter_type, None | Some(FileSystemFilterType::Wcifs)) {
+            return Err(invalid(
+                "a container in a VM needs layers in folders, not in a CimFS image",
+            ));
+        }
+        let own_namespace = self.own_namespace().await;
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
         let (credentials, socket) = self.credentials(CcgTransport::HvSocket)?;
@@ -355,16 +400,24 @@ impl ContainerBuilder {
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
+        let root = Root::Vm(resources);
         let document = to_json(&system);
-        let system = ComputeSystem::create_async(&self.id, &document).await?;
-        let mut container = Container::new(self.id, system, Root::Vm(resources));
-        container.credentials = credentials;
+        let container = Container::create(self.id, document, root, own_namespace, credentials);
+        let mut container = container.await?;
         container.host_process = host_process;
         Ok(container)
     }
 }
 
-/// What a container's file system is on.
+/// Where the file `path` really is, if that is on a drive. A process-isolated
+/// container can't map a file if a folder in its path is a link.
+fn real_file(path: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(path).ok()?;
+    let on_drive = real.to_str()?.strip_prefix(r"\\?\")?;
+    (real.is_file() && on_drive.get(1..2) == Some(":")).then(|| on_drive.to_owned())
+}
+
+/// Where a container is, and what it has there.
 #[derive(Debug)]
 enum Root {
     Host(MountedSandbox),
@@ -373,15 +426,19 @@ enum Root {
 
 /// A Windows container. For Linux, see [`LinuxContainer`].
 ///
-/// Dropping it stops the container and unmounts its sandbox, ignoring
-/// errors; call [`close`](Self::close) to see them. What the container
-/// changed stays in the sandbox's VHD.
+/// Dropping it does what [`close`](Self::close) does, and ignores errors. The
+/// thread waits for that, so async code should call
+/// [`close_async`](Self::close_async) before. What the container changed stays
+/// in the sandbox's VHD.
 #[derive(Debug)]
 pub struct Container {
     id: String,
-    /// `None` once closed.
-    system: Option<ComputeSystem>,
+    /// `None` once closed. Another thread may still wait for HCS's answer to
+    /// [`shutdown`](Self::shutdown), which comes before the container stops.
+    system: Option<Arc<ComputeSystem>>,
     root: Option<Root>,
+    /// What a container without a network has instead of one.
+    namespace: Option<OwnNamespace>,
     credentials: Option<CredentialGuard>,
     /// Whether its programs run among the VM's.
     host_process: bool,
@@ -391,16 +448,33 @@ pub struct Container {
 }
 
 impl Container {
-    fn new(id: String, system: ComputeSystem, root: Root) -> Self {
-        Self {
+    /// Creates the container that `document` describes. If the future is
+    /// dropped, HCS goes on. Then the container is closed as soon as it is
+    /// there, and keeps what it uses until then.
+    async fn create(
+        id: String,
+        document: String,
+        root: Root,
+        namespace: Option<OwnNamespace>,
+        credentials: Option<CredentialGuard>,
+    ) -> Result<Self> {
+        let mut container = Self {
             id,
-            system: Some(system),
+            system: None,
             root: Some(root),
-            credentials: None,
+            namespace,
+            credentials,
             host_process: false,
             #[cfg(feature = "sockets")]
             address: Mutex::default(),
-        }
+        };
+        let creating = Start::new(async move {
+            let system = ComputeSystem::create_async(&container.id, &document).await;
+            let created = system.map(|system| container.system = Some(Arc::new(system)));
+            (container, created)
+        });
+        let (container, created) = creating.await;
+        created.map(|()| container)
     }
 
     /// Describes a new container. No other compute system can have the same
@@ -421,6 +495,10 @@ impl Container {
 
     /// The compute system, for calls this type doesn't have.
     pub fn system(&self) -> &ComputeSystem {
+        self.shared_system()
+    }
+
+    fn shared_system(&self) -> &Arc<ComputeSystem> {
         self.system.as_ref().expect("only `close` takes it")
     }
 
@@ -438,14 +516,28 @@ impl Container {
     }
 
     /// Prepares to run `program` in the container. In a
-    /// [host process container](ContainerBuilder::host_process) it runs as
-    /// `NT AUTHORITY\SYSTEM`, unless [`Command::user`] says otherwise.
+    /// [host process container](ContainerBuilder::host_process), which finds
+    /// programs in another way, it runs as `NT AUTHORITY\SYSTEM`, unless
+    /// [`Command::user`] says otherwise.
     pub fn command(&self, program: &str) -> Command<'_> {
-        let command = Command::new(self.system(), program);
+        let command = Command::windows_on(self.runner(), program);
         match self.host_process {
-            true => command.user(r"NT AUTHORITY\SYSTEM"),
+            true => command.user(r"NT AUTHORITY\SYSTEM").needs_output(),
             false => command,
         }
+    }
+
+    /// The VM that the container is in.
+    fn vm(&self) -> Option<&Arc<ComputeSystem>> {
+        match &self.root {
+            Some(Root::Vm(resources)) => Some(&resources.machine().system),
+            _ => None,
+        }
+    }
+
+    /// What runs the container's commands.
+    fn runner(&self) -> Runner<'_> {
+        Runner::Hcs(self.system(), self.vm())
     }
 
     /// The processes in the container, also those that this program didn't
@@ -477,8 +569,8 @@ impl Container {
         let id = properties
             .system_guid
             .ok_or_else(|| unexpected("Windows returned no ID for the container's sockets"))?;
-        if let Some(Root::Vm(resources)) = &self.root {
-            let vm = system::runtime_id(&resources.machine().system).await?;
+        if let Some(vm) = self.vm() {
+            let vm = system::runtime_id(vm).await?;
             let mut address = lock(&self.address);
             if address.is_none() {
                 *address = Some(ContainerAddress::new(id, vm)?);
@@ -497,18 +589,24 @@ impl Container {
         system::statistics(self.system()).await
     }
 
-    /// Changes the most memory the running container can use, in MiB.
+    /// Changes the most memory the running container can use, in MiB. 0 is no
+    /// limit.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
         block_on(self.set_memory_mb_async(size))
     }
 
     /// Changes the memory as [`set_memory_mb`](Self::set_memory_mb) does.
     pub async fn set_memory_mb_async(&self, size: u64) -> Result<()> {
+        // HCS refuses 0, and takes this, the most bytes there can be, as no
+        // limit.
+        let size = if size == 0 { u64::MAX >> 20 } else { size };
         system::update(self.system(), "Container/Memory/SizeInMB", &size).await
     }
 
     /// Changes the processor limits of the running container. Set one of
-    /// the fields: HCS takes only one.
+    /// the fields, which replaces the limits that it had: HCS takes only one.
+    /// A `maximum` of 10,000, all of the processor time, is no limit. Needs
+    /// Windows build 19042 or newer.
     pub fn set_processor_limits(&self, limits: &Processor) -> Result<()> {
         block_on(self.set_processor_limits_async(limits))
     }
@@ -520,25 +618,73 @@ impl Container {
     }
 
     /// Keeps the container's processes on some of the host's processors: a
-    /// processor group and a mask of the processors in it, for each group.
+    /// processor group and a mask of the processors in it, for each group. No
+    /// mask can be 0. Before Windows Server 2022, only group 0 is possible.
     /// Call it before or after [`start`](Self::start).
     ///
     /// HCS has no call for this, so it changes the container's job object,
     /// which only a program that runs as the system account can.
     pub fn set_processor_affinity(&self, processors: &[(u16, u64)]) -> Result<()> {
-        if !matches!(self.root, Some(Root::Host(_))) {
-            return Err(invalid(
-                "only a process-isolated container has processor affinity",
-            ));
-        }
-        job::Job::open_container(&self.id)?.set_affinity(processors)
+        self.job()?.set_affinity(processors)
     }
 
-    /// Asks the container to shut down, so that its processes and services
-    /// can finish, and returns at once. [`wait`](Self::wait) until it has
-    /// stopped, and [`terminate`](Self::terminate) it if that takes too long.
+    /// Limits how fast the container reads and writes its disk and the host's
+    /// folders, in operations and bytes per second. 0 is no limit. Call it
+    /// before or after [`start`](Self::start).
+    ///
+    /// HCS takes such limits in a container's document, but neither Windows
+    /// Server 2022 nor 2025 applies them. So this changes the container's job
+    /// object, which only a program that runs as the system account can.
+    pub fn set_storage_limits(&self, operations: u64, bytes: u64) -> Result<()> {
+        self.job()?.set_storage(operations, bytes)
+    }
+
+    /// The job object that the container's processes are in.
+    fn job(&self) -> Result<job::Job> {
+        match self.root {
+            Some(Root::Host(_)) => job::Job::open_container(&self.id),
+            _ => Err(invalid("only for a process-isolated container")),
+        }
+    }
+
+    /// Asks the container to shut down, so that its programs and services can
+    /// finish, and returns at once. [`wait`](Self::wait) until it has stopped,
+    /// and [`terminate`](Self::terminate) it if that takes too long.
+    ///
+    /// Programs get [`Signal::CtrlShutdown`], and have 5 seconds. Then Windows
+    /// ends them, with the exit code 0xC000026B. A value in the container's
+    /// registry changes this limit, here to a minute:
+    ///
+    /// ```no_run
+    /// use hcs_rs::container::Container;
+    /// use hcs_rs::schema::registry::{
+    ///     RegistryHive, RegistryKey, RegistryValue, RegistryValueType,
+    /// };
+    ///
+    /// let builder = Container::builder("one").configure(|container| {
+    ///     container.registry_changes.add_values.push(RegistryValue {
+    ///         key: RegistryKey {
+    ///             hive: RegistryHive::System,
+    ///             name: r"ControlSet001\Services\cexecsvc".to_owned(),
+    ///             ..RegistryKey::default()
+    ///         },
+    ///         name: "ProcessShutdownTimeoutSeconds".to_owned(),
+    ///         value_type: RegistryValueType::DWord,
+    ///         dword_value: Some(60),
+    ///         ..RegistryValue::default()
+    ///     });
+    /// });
+    /// ```
+    ///
+    /// Services have a limit of their own: the text `WaitToKillServiceTimeout`
+    /// in `ControlSet001\Control`, in milliseconds.
     pub fn shutdown(&self) -> Result<()> {
-        system::shutdown(self.system())
+        block_on(self.shutdown_async())
+    }
+
+    /// Asks the container to shut down as [`shutdown`](Self::shutdown) does.
+    pub async fn shutdown_async(&self) -> Result<()> {
+        system::shutdown(self.shared_system()).await
     }
 
     /// Stops the container at once.
@@ -564,6 +710,12 @@ impl Container {
 
     /// Stops the container if it runs, unmounts its sandbox, and reports
     /// what went wrong.
+    ///
+    /// It is stopped at once, as [`terminate`](Self::terminate) does. To keep
+    /// everything that its programs and services have to write, call
+    /// [`shutdown`](Self::shutdown) and [`wait`](Self::wait) first. If it takes
+    /// longer than a minute to stop, this fails with
+    /// `HCS_E_OPERATION_TIMEOUT`.
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
@@ -571,36 +723,70 @@ impl Container {
     /// Closes the container as [`close`](Self::close) does, but waits for it
     /// to stop as long as it takes.
     pub async fn close_async(mut self) -> Result<()> {
-        let stopped = system::stop(self.system()).await;
-        stopped.and(self.unmount().await)
+        self.finish().await
     }
 
     fn close_inner(&mut self) -> Result<()> {
-        let Some(system) = &self.system else {
-            return Ok(());
-        };
-        let stopped = system::within(Some(CLOSE_TIMEOUT), system::stop(system));
-        stopped.and(block_on(self.unmount()))
+        let finished = system::within(Some(CLOSE_TIMEOUT), self.finish());
+        // It may have taken too long to stop, and the rest is left.
+        self.system = None;
+        finished.and(block_on(self.finish()))
     }
 
-    /// The last step, since the container uses the sandbox until it stopped.
-    async fn unmount(&mut self) -> Result<()> {
+    /// Stops the container, and then lets go of what it uses, unless that is
+    /// done already.
+    async fn finish(&mut self) -> Result<()> {
+        let stopped = match &self.system {
+            Some(system) => system::stop(system).await,
+            None => Ok(()),
+        };
         self.system = None;
-        let unmounted = match self.root.take() {
+        let freed = match self.root.take() {
             Some(Root::Host(sandbox)) => sandbox.unmount(),
             Some(Root::Vm(mut resources)) => resources.release().await,
+            None => Ok(()),
+        };
+        let deleted = match self.namespace.take() {
+            Some(namespace) => namespace.close().await,
             None => Ok(()),
         };
         let removed = self
             .credentials
             .take()
             .map_or(Ok(()), CredentialGuard::close);
-        unmounted.and(removed)
+        stopped.and(freed).and(deleted).and(removed)
     }
 }
 
 impl Drop for Container {
     fn drop(&mut self) {
         let _ = self.close_inner();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zero_is_no_limit() {
+        let builder = || Container::builder("one");
+        let limited = [
+            builder().memory_mb(1),
+            builder().processor_count(1),
+            builder().processor_maximum(1),
+            builder().processor_weight(1),
+        ];
+        for builder in limited {
+            assert_ne!(builder.container, schema::Container::default());
+            let builder = builder.memory_mb(0);
+            for unlimited in [
+                builder.clone().processor_count(0),
+                builder.clone().processor_maximum(0),
+                builder.processor_weight(0),
+            ] {
+                assert_eq!(unlimited.container, schema::Container::default());
+            }
+        }
     }
 }
