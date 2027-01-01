@@ -70,7 +70,7 @@ Images and layers:
 
 Project:
 
-- Tests run on Linux, and on Windows with real containers and VMs. CI also checks formatting, clippy, the documentation and the minimum Rust version.
+- Tests run on Linux, and on Windows Server 2022 and 2025 with real containers and VMs. CI also checks formatting, clippy, the documentation and the minimum Rust version.
 - Dependencies are current. winapi and widestring are gone.
 - MIT OR Apache-2.0 in the manifest, as the license files say.
 

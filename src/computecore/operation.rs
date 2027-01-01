@@ -504,8 +504,10 @@ impl Operation {
         Ok((ProcessInfo::from_raw(&info), text))
     }
 
-    /// Asks HCS to cancel the call. Microsoft's reference says that Windows
-    /// doesn't implement this yet, and always fails with `E_NOTIMPL`.
+    /// Asks HCS to cancel the call. It may complete nevertheless: a VM that was
+    /// starting on Windows Server 2025 did. After it completed, this fails with
+    /// `ERROR_NOT_FOUND`. Windows Server 2022 can't cancel calls, and always
+    /// fails with `E_NOTIMPL`.
     pub fn cancel(&self) -> Result<()> {
         // SAFETY: the handle is open.
         check(unsafe { ffi::HcsCancelOperation(self.as_raw()) }?)

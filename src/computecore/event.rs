@@ -94,10 +94,13 @@ bitflags::bitflags! {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct EventOptions: i32 {
         /// Also report the completion of every operation started on it, as
-        /// [`EventKind::OperationCallback`].
+        /// [`EventKind::OperationCallback`]. Windows Server 2025 only does this
+        /// if no other option is set.
         const OPERATION_CALLBACKS = HcsEventOptionEnableOperationCallbacks;
         /// Also report the calls that change the state of a VM, as
-        /// [`EventKind::VmLifecycle`].
+        /// [`EventKind::VmLifecycle`]. Windows Server 2022 and 2025 take this
+        /// option, but didn't report when a VM started, paused, resumed or
+        /// stopped.
         const VM_LIFECYCLE = HcsEventOptionEnableVmLifecycle;
         /// Also report the progress of a live migration, as
         /// [`EventKind::LiveMigration`]. Not in Microsoft's reference.

@@ -47,9 +47,14 @@ jobs:
           path: linux-guest
 
   windows:
-    name: Test (windows-latest)
+    name: Test (${{ matrix.os }})
     needs: linux-guest
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # Windows Server 2025 and 2022.
+        os: [windows-latest, windows-2022]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     defaults:
       run:
@@ -106,4 +111,4 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85
-      - run: cargo test $PATCH --all-features --all-targets
+      - run: scripts/test-on-windows.sh $PATCH --all-features --all-targets

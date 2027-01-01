@@ -36,18 +36,19 @@
 //! # }
 //! ```
 //!
-//! Windows Server 2025 and Windows 11 have CimFS. Without it, the functions
-//! here return an error. [`BlockImage`] is for the images in a single file or
-//! on a disk that newer versions have.
+//! Windows 11, Windows Server 2025, and Windows Server 2022 with an update
+//! since October 2023 have CimFS. Without it, the functions here return an
+//! error. [`BlockImage`] is for the images in a single file or on a disk that
+//! newer versions have.
 
 mod block;
 mod ffi;
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows_sys::Win32::Foundation::FILETIME;
+use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, FILETIME};
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
 };
@@ -169,7 +170,8 @@ impl ImageWriter {
         }
     }
 
-    /// Creates the empty image `name`, such as `base.cim`, in `folder`.
+    /// Creates the empty image `name`, such as `base.cim`, in `folder`, which
+    /// must not have one with that name.
     pub fn create(folder: &Path, name: &str) -> Result<Self> {
         Self::open(folder, None, Some(name))
     }
@@ -424,6 +426,12 @@ impl MountedImage {
     }
 
     /// Dismounts the volume.
+    ///
+    /// Windows Server 2022 uses the image's files for a second or so longer if
+    /// something was read from the volume just before. If the image, or one
+    /// with files of it, is mounted and read again meanwhile, Windows can keep
+    /// them in use until the machine restarts, so that [`remove_image`] fails.
+    /// Wait for two seconds in between there, or leave the image mounted.
     pub fn dismount(mut self) -> Result<()> {
         self.dismount_inner()
     }
@@ -463,19 +471,44 @@ fn content_files(header: &[u8]) -> Option<Vec<String>> {
 }
 
 /// Deletes the image `name` in `folder`. Images forked from it stop working.
+///
+/// Windows Server 2022 can use an image for a moment after it was dismounted,
+/// see [`MountedImage::dismount`]. This waits for that, but not for an image
+/// that is mounted.
 pub fn remove_image(folder: &Path, name: &str) -> Result<()> {
     let path = folder.join(name);
     let error = |error| io_error(error, format!("could not remove {}", path.display()));
     let header = std::fs::read(&path).map_err(error)?;
     let files = content_files(&header)
         .ok_or_else(|| invalid(format!("{} is not an image", path.display())))?;
+    let deadline = Instant::now() + DISMOUNTED_WITHIN;
     for file in files {
-        match std::fs::remove_file(folder.join(file)) {
+        match remove_file(&folder.join(file), deadline) {
             Err(failed) if failed.kind() != io::ErrorKind::NotFound => return Err(error(failed)),
             _ => {}
         }
     }
-    std::fs::remove_file(&path).map_err(error)
+    remove_file(&path, deadline).map_err(error)
+}
+
+/// How long [`remove_image`] waits for a dismounted image. It took up to 1.3
+/// seconds.
+const DISMOUNTED_WITHIN: Duration = Duration::from_secs(3);
+
+/// Deletes the file `path`. While it is in use, this tries again until
+/// `deadline`.
+fn remove_file(path: &Path, deadline: Instant) -> io::Result<()> {
+    loop {
+        match std::fs::remove_file(path) {
+            Err(error)
+                if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            result => return result,
+        }
+    }
 }
 
 #[cfg(test)]

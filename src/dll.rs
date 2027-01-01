@@ -66,21 +66,37 @@ impl Dll {
         name: &'static str,
     ) -> Result<F> {
         cache
-            .get_or_init(|| {
-                let library = self.library()?;
-                // SAFETY: the caller guarantees `F` matches the export, and
-                // the library stays loaded for the life of the process.
-                unsafe { library.symbol::<F>(name) }.map_err(|_| {
-                    Error::with_detail(
-                        codes::ERROR_PROC_NOT_FOUND,
-                        format!(
-                            "{name} is not available in {} on this version of Windows",
-                            self.name
-                        ),
-                    )
-                })
-            })
+            // SAFETY: the caller guarantees that `F` matches the export.
+            .get_or_init(|| unsafe { self.find(name) })
             .clone()
+    }
+
+    /// Fails as a call of the function `name` would if this version of Windows
+    /// doesn't have it.
+    #[allow(dead_code, reason = "only some features need it")]
+    pub(crate) fn require(&self, name: &str) -> Result<()> {
+        // SAFETY: the pointer is never called.
+        unsafe { self.find::<unsafe extern "system" fn()>(name) }.map(drop)
+    }
+
+    /// Looks up `name`.
+    ///
+    /// # Safety
+    ///
+    /// `F` must be the exact function pointer type of the export.
+    unsafe fn find<F: Copy>(&self, name: &str) -> Result<F> {
+        let library = self.library()?;
+        // SAFETY: the caller guarantees `F` matches the export, and the
+        // library stays loaded for the life of the process.
+        unsafe { library.symbol::<F>(name) }.map_err(|_| {
+            Error::with_detail(
+                codes::ERROR_PROC_NOT_FOUND,
+                format!(
+                    "{name} is not available in {} on this version of Windows",
+                    self.name
+                ),
+            )
+        })
     }
 }
 
@@ -88,9 +104,8 @@ impl Dll {
 impl Dll {
     /// Whether the DLL exports `name`. Fails if the DLL can't be loaded.
     pub(crate) fn exports(&self, name: &str) -> Result<bool> {
-        let library = self.library()?;
-        // SAFETY: the pointer is only compared, never called.
-        Ok(unsafe { library.symbol::<unsafe extern "system" fn()>(name) }.is_ok())
+        self.library()?;
+        Ok(self.require(name).is_ok())
     }
 
     /// Compares `names`, all functions that the crate calls in the DLL, with
