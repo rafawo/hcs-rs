@@ -187,8 +187,8 @@ The wrappers:
 - The DLLs are loaded at run time, so a program starts on any Windows. Calling a function that isn't there is an error.
 - Every call that HCS answers later can be awaited (`*_async`), with any runtime. So can the exit of a compute system or process.
 - A text or a path with a NUL character in it is an error. Windows would use only the part before it.
-- `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits.
-- New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s.
+- `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits. `PipeReader::discard` throws the rest away in the background, for a process that says more than matters.
+- New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s. Unless you say otherwise, a named pipe is only for its creator, administrators and the system.
 
 The documents:
 
@@ -209,7 +209,7 @@ Containers and VMs (feature `containers`):
 - Programs on the host reach those in a VM or a Windows container over Hyper-V sockets: `socket_id` has the address, and `UtilityVm::set_socket_service` says who can use a service.
 - Windows containers can act as a group managed service account, with `ContainerBuilder::credential_spec`.
 - CPU groups, and PCI devices of the host in VMs. Not tested, see [What is tested](#what-is-tested).
-- New feature `guest`: runs commands and containers through the agent in a VM, without HCS in between. It also has the statistics of Linux containers, which HCS doesn't pass on.
+- New feature `guest`: runs commands and containers through the agent in a VM, without HCS in between. It also has the statistics of Linux containers, which HCS doesn't pass on. It can collect the agent's log (`UtilityVmBuilder::guest_log`), and the connection stays while the VM is paused.
 - New feature `confidential`: confidential VMs (AMD SEV-SNP) and their security policies. Not tested either.
 
 Images and layers:

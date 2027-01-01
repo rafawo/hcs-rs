@@ -205,6 +205,27 @@ fn writing_to_a_closed_pipe_fails() {
     assert_eq!(error.kind(), ErrorKind::BrokenPipe);
 }
 
+/// Who writes goes on as if someone read it, until it is done. Then the pipe
+/// closes.
+#[test]
+fn discards_the_rest() {
+    let (mut reader, mut writer) = pipe();
+    writer.write_all(b"ready").unwrap();
+    reader.read_exact(&mut [0; 5]).unwrap();
+    reader.discard();
+    writer.write_all(&big()).unwrap();
+    drop(writer);
+
+    // Also one that has nothing to read yet, and one that never will.
+    let (reader, mut writer) = pipe();
+    reader.discard();
+    std::thread::sleep(Duration::from_millis(50));
+    writer.write_all(&big()).unwrap();
+    let (reader, writer) = pipe();
+    drop(writer);
+    reader.discard();
+}
+
 #[test]
 fn handles_without_overlapped_io_are_refused() {
     let (reader, _writer) = raw_pipe(0);

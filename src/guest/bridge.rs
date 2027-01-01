@@ -8,70 +8,93 @@
 
 //! The messages to and from a guest agent: a header of 16 bytes, then JSON.
 
-use core::future::{Future, poll_fn};
-use core::pin::Pin;
-use core::task::Poll;
-use std::collections::HashMap;
-use std::io::Write;
+use core::convert::Infallible;
+use core::future::poll_fn;
+use core::task::{Poll, Waker};
+use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
-use serde_json::{Value, json};
-use winerror_rs::{Error, HResult, Result, codes};
+use serde_json::{Map, Value, json};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 
 use crate::computecore::{PipeReader, PipeWriter, block_on};
-use crate::error::unexpected;
-use crate::sync::{Promise, Wait, lock};
+use crate::error::{from_document, unexpected};
+use crate::sync::{Promise, Wait, lock, race};
 
 /// The ID that stands for the VM itself.
 pub(super) const VM: &str = "00000000-0000-0000-0000-000000000000";
 
-const HEADER_LEN: usize = 16;
+pub(super) const HEADER_LEN: usize = 16;
 /// hcsshim's limit is 64 KiB; the guest doesn't enforce one. This only keeps
 /// a broken guest from using up the host's memory.
 const MAX_LEN: usize = 16 << 20;
 
+/// How many exits are remembered, and how long the containers' IDs can be, for
+/// the same reason.
+const MAX_EXITED: usize = 1024;
+const MAX_ID_LEN: usize = 256;
+
 const REQUEST: u32 = 0x1000_0000;
-const RESPONSE: u32 = 0x2000_0000;
-const NOTIFICATION: u32 = 0x3000_0000;
-const KIND_MASK: u32 = 0xf000_0000;
+pub(super) const RESPONSE: u32 = 0x2000_0000;
+pub(super) const NOTIFICATION: u32 = 0x3000_0000;
+pub(super) const KIND_MASK: u32 = 0xf000_0000;
 
 /// What a request asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u32)]
-pub(super) enum Call {
-    Create = 0x0010_0101,
-    Start = 0x0010_0201,
-    Shutdown = 0x0010_0301,
-    Terminate = 0x0010_0401,
-    Execute = 0x0010_0501,
-    WaitForProcess = 0x0010_0601,
-    SignalProcess = 0x0010_0701,
-    ResizeConsole = 0x0010_0801,
-    Properties = 0x0010_0901,
-    Modify = 0x0010_0a01,
-    Negotiate = 0x0010_0b01,
-    DumpStacks = 0x0010_0c01,
-    DeleteState = 0x0010_0d01,
+pub(super) struct Call(pub(super) u32);
+
+impl Call {
+    pub(super) const CREATE: Self = Self(0x0010_0101);
+    pub(super) const START: Self = Self(0x0010_0201);
+    pub(super) const SHUTDOWN: Self = Self(0x0010_0301);
+    pub(super) const TERMINATE: Self = Self(0x0010_0401);
+    pub(super) const EXECUTE: Self = Self(0x0010_0501);
+    pub(super) const WAIT_FOR_PROCESS: Self = Self(0x0010_0601);
+    pub(super) const SIGNAL_PROCESS: Self = Self(0x0010_0701);
+    pub(super) const RESIZE_CONSOLE: Self = Self(0x0010_0801);
+    pub(super) const PROPERTIES: Self = Self(0x0010_0901);
+    pub(super) const MODIFY: Self = Self(0x0010_0a01);
+    pub(super) const NEGOTIATE: Self = Self(0x0010_0b01);
+    pub(super) const DUMP_STACKS: Self = Self(0x0010_0c01);
+    pub(super) const DELETE_STATE: Self = Self(0x0010_0d01);
 }
 
 type Reply = Promise<Result<Value>>;
+
+/// Set when a container exits, or to why nobody will know.
+pub(super) type Exit = Promise<Result<()>>;
+
+/// A request without a response.
+struct Asked {
+    reply: Reply,
+    /// The container that it creates.
+    creates: Option<String>,
+}
 
 #[derive(Default)]
 struct State {
     /// Why nothing can be sent any more.
     closed: Option<Error>,
-    /// The requests without a response, by their ID.
-    calls: HashMap<u64, Reply>,
+    /// The ID of the next request.
+    next: u64,
+    /// What is still to be written.
+    queue: VecDeque<Vec<u8>>,
+    /// Wakes whoever writes it.
+    writer: Option<Waker>,
+    /// The requests by their ID.
+    calls: HashMap<u64, Asked>,
     /// The exits of the containers that are waited for.
-    containers: HashMap<String, Promise<()>>,
+    containers: HashMap<String, Exit>,
+    /// The containers that exited last, for those who ask later. The guest
+    /// only says it once.
+    exited: VecDeque<String>,
 }
 
 pub(super) struct Bridge {
-    writer: Mutex<(PipeWriter, u64)>,
     state: Arc<Mutex<State>>,
-    /// Set when this is dropped, to stop reading.
-    dropped: Promise<()>,
+    /// Set to end the connection.
+    stop: Promise<()>,
 }
 
 fn closed(why: &str) -> Error {
@@ -82,27 +105,26 @@ fn closed(why: &str) -> Error {
 }
 
 /// Fails what waits for the guest, and what it is asked later.
-fn close(state: &Mutex<State>, why: &str) -> Error {
+fn close(state: &Mutex<State>, why: &str) {
     let error = closed(why);
     let (calls, containers) = {
         let mut state = lock(state);
         state.closed.get_or_insert_with(|| error.clone());
+        state.queue.clear();
         (
             core::mem::take(&mut state.calls),
             core::mem::take(&mut state.containers),
         )
     };
     for call in calls.into_values() {
-        call.set(Err(error.clone()));
+        call.reply.set(Err(error.clone()));
     }
-    // As when a VM stops, its containers are gone.
     for exit in containers.into_values() {
-        exit.set(());
+        exit.set(Err(error.clone()));
     }
-    error
 }
 
-fn header(kind: u32, len: usize, id: u64) -> [u8; HEADER_LEN] {
+pub(super) fn header(kind: u32, len: usize, id: u64) -> [u8; HEADER_LEN] {
     let mut header = [0; HEADER_LEN];
     header[..4].copy_from_slice(&kind.to_le_bytes());
     header[4..8].copy_from_slice(&((len + HEADER_LEN) as u32).to_le_bytes());
@@ -111,7 +133,9 @@ fn header(kind: u32, len: usize, id: u64) -> [u8; HEADER_LEN] {
 }
 
 /// The kind, the length of the JSON and the ID.
-fn parse_header(header: &[u8; HEADER_LEN]) -> core::result::Result<(u32, usize, u64), String> {
+pub(super) fn parse_header(
+    header: &[u8; HEADER_LEN],
+) -> core::result::Result<(u32, usize, u64), String> {
     let (kind, rest) = header.split_at(4);
     let (len, id) = rest.split_at(4);
     let kind = u32::from_le_bytes(kind.try_into().expect("4 bytes"));
@@ -123,12 +147,13 @@ fn parse_header(header: &[u8; HEADER_LEN]) -> core::result::Result<(u32, usize, 
     }
 }
 
-/// A response's document, or the error in it.
+/// A response's document, which is an object, or the error in it.
 fn parse_response(body: &[u8]) -> Result<Value> {
-    let response: Value = serde_json::from_slice(body).map_err(|error| {
+    let response: Map<String, Value> = serde_json::from_slice(body).map_err(|error| {
         let detail = format!("the guest's response isn't valid: {error}");
         unexpected(detail)
     })?;
+    let response = Value::Object(response);
     let code = response["Result"].as_i64().unwrap_or_default() as i32;
     if code >= 0 {
         return Ok(response);
@@ -137,25 +162,51 @@ fn parse_response(body: &[u8]) -> Result<Value> {
         Some(message) if !message.is_empty() => message,
         _ => "the guest refused the request",
     };
-    Err(Error::with_detail(HResult::from(code), message))
+    Err(Error::with_detail(from_document(code), message))
+}
+
+/// Why a connection ended.
+type Ended = core::result::Result<Infallible, String>;
+
+/// Sends and receives messages until the connection ends.
+async fn run(
+    reader: PipeReader,
+    writer: PipeWriter,
+    stop: Wait<()>,
+    state: &Mutex<State>,
+) -> Ended {
+    let stopped = async {
+        stop.await;
+        Err("nobody uses it any more".to_owned())
+    };
+    // What has arrived still counts if sending fails.
+    race(stopped, race(receive(reader, state), send(writer, state))).await
+}
+
+/// Writes what is in the queue.
+async fn send(mut writer: PipeWriter, state: &Mutex<State>) -> Ended {
+    loop {
+        let message = poll_fn(|context| {
+            let mut state = lock(state);
+            match state.queue.pop_front() {
+                Some(message) => Poll::Ready(message),
+                None => {
+                    state.writer = Some(context.waker().clone());
+                    Poll::Pending
+                }
+            }
+        });
+        let written = writer.write_all_async(&message.await).await;
+        written.map_err(|error| error.to_string())?;
+    }
 }
 
 /// Fills `buffer`, or returns why it can't.
-async fn read(
-    reader: &mut PipeReader,
-    dropped: &mut Wait<()>,
-    mut buffer: &mut [u8],
-) -> core::result::Result<(), String> {
+async fn read(reader: &mut PipeReader, mut buffer: &mut [u8]) -> core::result::Result<(), String> {
     while !buffer.is_empty() {
-        let len = poll_fn(|context| {
-            if Pin::new(&mut *dropped).poll(context).is_ready() {
-                return Poll::Ready(Err("it was dropped".to_owned()));
-            }
-            reader
-                .poll_read_into(context, buffer)
-                .map_err(|error| error.to_string())
-        })
-        .await?;
+        let len = poll_fn(|context| reader.poll_read_into(context, buffer))
+            .await
+            .map_err(|error| error.to_string())?;
         if len == 0 {
             return Err("the guest ended it".to_owned());
         }
@@ -164,33 +215,28 @@ async fn read(
     Ok(())
 }
 
-async fn receive(
-    mut reader: PipeReader,
-    mut dropped: Wait<()>,
-    state: &Mutex<State>,
-) -> core::result::Result<core::convert::Infallible, String> {
+async fn receive(mut reader: PipeReader, state: &Mutex<State>) -> Ended {
     loop {
         let mut header = [0; HEADER_LEN];
-        read(&mut reader, &mut dropped, &mut header).await?;
+        read(&mut reader, &mut header).await?;
         let (kind, len, id) = parse_header(&header)?;
         let mut body = vec![0; len];
-        read(&mut reader, &mut dropped, &mut body).await?;
+        read(&mut reader, &mut body).await?;
         match kind & KIND_MASK {
             RESPONSE => {
-                // After a live migration, one can be to a request of the
-                // connection before this.
-                let call = lock(state).calls.remove(&id);
+                let response = parse_response(&body);
+                let call = lock(state).finish_call(id, response.is_ok());
                 if let Some(call) = call {
-                    call.set(parse_response(&body));
+                    call.set(response);
                 }
             }
             NOTIFICATION => {
                 // The only kind is that a container exited.
                 let body: Value = serde_json::from_slice(&body).unwrap_or_default();
                 let id = body["ContainerId"].as_str().unwrap_or_default();
-                let exit = lock(state).containers.remove(id);
+                let exit = lock(state).finish_container(id);
                 if let Some(exit) = exit {
-                    exit.set(());
+                    exit.set(Ok(()));
                 }
             }
             _ => return Err(format!("a message has the unknown type {kind:#x}")),
@@ -198,55 +244,82 @@ async fn receive(
     }
 }
 
+impl State {
+    /// Who waits for the response to the request `id`. After a live migration,
+    /// one can be to a request of the connection before this.
+    fn finish_call(&mut self, id: u64, succeeded: bool) -> Option<Reply> {
+        let call = self.calls.remove(&id)?;
+        if let (Some(container), true) = (call.creates, succeeded) {
+            // The one that exited was another with the same ID.
+            self.exited.retain(|exited| *exited != container);
+        }
+        Some(call.reply)
+    }
+
+    /// Who waits for the container `id`, which exited.
+    fn finish_container(&mut self, id: &str) -> Option<Exit> {
+        if id.len() <= MAX_ID_LEN {
+            if self.exited.len() == MAX_EXITED {
+                self.exited.pop_front();
+            }
+            self.exited.push_back(id.to_owned());
+        }
+        self.containers.remove(id)
+    }
+}
+
 impl Bridge {
     pub(super) fn new(reader: PipeReader, writer: PipeWriter) -> Result<Self> {
-        let state = Arc::<Mutex<State>>::default();
-        let dropped = Promise::new();
-        let (receiving, stop) = (Arc::clone(&state), dropped.wait());
+        let state = Arc::new(Mutex::new(State {
+            // The IDs differ from those of an earlier connection to this guest.
+            next: (Guid::new()?.to_u128() as u64 >> 2) | 1,
+            ..State::default()
+        }));
+        let stop = Promise::new();
+        let (shared, stopped) = (Arc::clone(&state), stop.wait());
         std::thread::Builder::new()
             .name("hcs-rs guest connection".to_owned())
             .spawn(move || {
-                let Err(why) = block_on(receive(reader, stop, &receiving));
-                close(&receiving, &why);
+                let Err(why) = block_on(run(reader, writer, stopped, &shared));
+                close(&shared, &why);
             })?;
-        // The IDs differ from those of an earlier connection to this guest.
-        let first = (Guid::new()?.to_u128() as u64 >> 2) | 1;
-        Ok(Self {
-            writer: Mutex::new((writer, first)),
-            state,
-            dropped,
-        })
+        Ok(Self { state, stop })
+    }
+
+    /// Fails everything that waits, and ends the connection.
+    pub(super) fn close(&self) {
+        close(&self.state, "this program closed it");
+        self.stop.set(());
     }
 
     /// Sends a request about the container `id`, and returns its response,
-    /// which comes later.
+    /// which comes later. This never blocks.
     pub(super) fn send(&self, call: Call, id: &str, mut request: Value) -> Result<Reply> {
         request["ContainerId"] = id.into();
         request["ActivityId"] = Guid::new()?.to_string().into();
         let body = request.to_string();
         let reply = Reply::new();
-        let written = {
-            let mut writer = lock(&self.writer);
-            let (writer, next) = &mut *writer;
-            let id = *next;
-            *next += 1;
-            {
-                let mut state = lock(&self.state);
-                if let Some(error) = &state.closed {
-                    return Err(error.clone());
-                }
-                state.calls.insert(id, reply.clone());
+        let writer = {
+            let mut state = lock(&self.state);
+            if let Some(error) = &state.closed {
+                return Err(error.clone());
             }
-            let mut message = header(REQUEST | call as u32, body.len(), id).to_vec();
+            let number = state.next;
+            state.next += 1;
+            let asked = Asked {
+                reply: reply.clone(),
+                creates: (call == Call::CREATE).then(|| id.to_owned()),
+            };
+            state.calls.insert(number, asked);
+            let mut message = header(REQUEST | call.0, body.len(), number).to_vec();
             message.extend_from_slice(body.as_bytes());
-            writer.write_all(&message)
+            state.queue.push_back(message);
+            state.writer.take()
         };
-        match written {
-            Ok(()) => Ok(reply),
-            // The guest may have a part of it, and would take the next
-            // message for the rest.
-            Err(error) => Err(close(&self.state, &error.to_string())),
+        if let Some(writer) = writer {
+            writer.wake();
         }
+        Ok(reply)
     }
 
     /// Sends a request and waits for the response.
@@ -254,11 +327,16 @@ impl Bridge {
         self.send(call, id, request)?.wait().await
     }
 
-    /// Resolves when the container `id` exits or the connection closes.
-    pub(super) fn container_exit(&self, id: &str) -> Result<Promise<()>> {
+    /// The exit of the container `id`, which may already be over.
+    pub(super) fn container_exit(&self, id: &str) -> Result<Exit> {
         let mut state = lock(&self.state);
         if let Some(error) = &state.closed {
             return Err(error.clone());
+        }
+        if state.exited.iter().any(|exited| exited == id) {
+            let exit = Exit::new();
+            exit.set(Ok(()));
+            return Ok(exit);
         }
         let exit = state.containers.entry(id.to_owned());
         Ok(exit.or_insert_with(Promise::new).clone())
@@ -268,7 +346,7 @@ impl Bridge {
     pub(super) async fn negotiate(&self) -> Result<Value> {
         const VERSION: u32 = 4;
         let request = json!({ "MinimumVersion": VERSION, "MaximumVersion": VERSION });
-        let mut response = self.call(Call::Negotiate, VM, request).await?;
+        let mut response = self.call(Call::NEGOTIATE, VM, request).await?;
         if response["Version"] != VERSION {
             let detail = format!("the guest chose the version {}", response["Version"]);
             return Err(unexpected(detail));
@@ -279,7 +357,7 @@ impl Bridge {
 
 impl Drop for Bridge {
     fn drop(&mut self) {
-        self.dropped.set(());
+        self.stop.set(());
     }
 }
 
@@ -289,7 +367,7 @@ mod tests {
 
     #[test]
     fn headers() {
-        let kind = REQUEST | Call::Negotiate as u32;
+        let kind = REQUEST | Call::NEGOTIATE.0;
         let header = header(kind, 2, 7);
         let expected = [1, 0x0b, 0x10, 0x10, 18, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(header, expected);
@@ -312,6 +390,12 @@ mod tests {
             format!("{error:?}").contains("no such process"),
             "{error:?}"
         );
-        assert!(parse_response(b"{").is_err());
+        // The code of an error that HCS has too is the one that HCS gives it.
+        let error = parse_response(br#"{"Result":-1070137074}"#).unwrap_err();
+        assert_eq!(error.code(), codes::HCS_E_SYSTEM_NOT_FOUND);
+        for invalid in ["{", "", "null", "true", "1", "\"x\"", "[]"] {
+            let error = parse_response(invalid.as_bytes()).unwrap_err();
+            assert_eq!(error.code(), codes::E_UNEXPECTED, "{invalid}");
+        }
     }
 }

@@ -63,6 +63,10 @@
 //! [`LinuxContainer`](crate::container::LinuxContainer) in them. Use
 //! [`GuestConnection`](crate::guest::GuestConnection)'s functions.
 //!
+//! A policy can forbid the standard streams of a process, but the agent doesn't
+//! say so. Reading or writing them then waits until the process has exited:
+//! reading finds the end of the data, and writing fails.
+//!
 //! [`LinuxLayerImport::dm_verity`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/struct.LinuxLayerImport.html#method.dm_verity
 
 use std::collections::BTreeMap;
@@ -366,7 +370,8 @@ impl UtilityVm {
     /// tested on real hardware**.
     ///
     /// Give the agent the same `policy` when it connects, with
-    /// [`GuestConnection::set_security_policy`].
+    /// [`GuestConnection::set_security_policy`]. Keep the connection for as long
+    /// as the VM runs: Windows crashes when its agent loses it.
     ///
     /// [`GuestConnection::set_security_policy`]: crate::guest::GuestConnection::set_security_policy
     pub fn confidential_windows(

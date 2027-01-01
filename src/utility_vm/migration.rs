@@ -83,7 +83,8 @@ impl UtilityVmBuilder {
 ///
 /// HCS doesn't connect to the guest's agent again on the destination. To run
 /// commands there, create both VMs with an external guest connection (see
-/// the `guest` module), and accept the agent's connection again.
+/// the `guest` module), and get the agent's new connection with
+/// [`GuestListener::accept_again`](crate::guest::GuestListener::accept_again).
 impl UtilityVm {
     /// Prepares the running VM to move, and returns what the destination
     /// needs to know about it. Until the migration is

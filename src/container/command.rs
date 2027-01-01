@@ -51,6 +51,9 @@ enum Host<'a> {
 pub struct Command<'a> {
     host: Host<'a>,
     parameters: ProcessParameters,
+    /// Whether a Linux guest runs it.
+    #[cfg_attr(not(feature = "guest"), allow(dead_code))]
+    linux: bool,
     /// What a process in a Linux container gets instead.
     oci: Option<OciProcess>,
     /// `None` is the default of the method that starts it.
@@ -155,6 +158,7 @@ impl<'a> Command<'a> {
         Self {
             host,
             parameters,
+            linux: false,
             oci: None,
             stdout: None,
             stderr: None,
@@ -174,6 +178,7 @@ impl<'a> Command<'a> {
                 working_directory: "/".to_owned(),
                 ..ProcessParameters::default()
             },
+            linux: true,
             oci: None,
             stdout: None,
             stderr: None,
@@ -200,6 +205,7 @@ impl<'a> Command<'a> {
         Self {
             host,
             parameters: ProcessParameters::default(),
+            linux: true,
             oci: Some(OciProcess::Init),
             stdout: None,
             stderr: None,
@@ -385,26 +391,64 @@ impl<'a> Command<'a> {
         self.parameters.create_std_out_pipe = self.stdout.unwrap_or(default) == Stdio::Piped;
         self.parameters.create_std_err_pipe =
             self.stderr.unwrap_or(default) == Stdio::Piped && !self.parameters.emulate_console;
-        let document = self.document();
         // With only one host there is only one pattern.
         #[cfg_attr(not(feature = "guest"), allow(clippy::infallible_destructuring_match))]
         let system = match self.host {
             Host::System(system) => system,
             #[cfg(feature = "guest")]
-            Host::Guest(guest, id) => {
-                let parameters = &self.parameters;
-                let piped = [
-                    parameters.create_std_in_pipe,
-                    parameters.create_std_out_pipe,
-                    parameters.create_std_err_pipe,
-                ];
-                let started = GuestProcess::start(guest, id, &document, piped).await?;
-                let (process, (stdin, stdout, stderr)) = started;
-                return Ok(Child::from_guest(process, stdin, stdout, stderr));
-            }
+            Host::Guest(guest, id) => return self.start_in_guest(guest, id).await,
         };
-        let (process, info) = system.create_process_async(&document).await?;
+        let (process, info) = system.create_process_async(&self.document()).await?;
         Ok(Child::from_system(process, info))
+    }
+
+    /// The standard input, output and error that the process needs a pipe for,
+    /// also if the caller doesn't.
+    #[cfg(feature = "guest")]
+    fn needed_pipes(&self) -> [bool; 3] {
+        match self.oci {
+            _ if !self.linux => [false; 3],
+            // Without a pipe nobody reads the console, and it fills up.
+            _ if self.parameters.emulate_console => [false, true, false],
+            // It gets `/dev/null`.
+            Some(OciProcess::Exec { .. }) => [false; 3],
+            // Linux's agent gives it an input that ends, but an output that is
+            // closed, and the process ends when it writes.
+            Some(OciProcess::Init) => [false, true, true],
+            // For a process of the VM itself the agent closes all three. The
+            // next files that it opens take their numbers, and then what it
+            // prints goes there.
+            None => [true; 3],
+        }
+    }
+
+    /// Lets the agent in a VM start the process, in the container `id`.
+    #[cfg(feature = "guest")]
+    async fn start_in_guest(mut self, guest: &GuestConnection, id: &str) -> Result<Child> {
+        let needed = self.needed_pipes();
+        let parameters = &mut self.parameters;
+        let wanted = [
+            parameters.create_std_in_pipe,
+            parameters.create_std_out_pipe,
+            parameters.create_std_err_pipe,
+        ];
+        let piped = [0, 1, 2].map(|stream| wanted[stream] || needed[stream]);
+        [
+            parameters.create_std_in_pipe,
+            parameters.create_std_out_pipe,
+            parameters.create_std_err_pipe,
+        ] = piped;
+        let started = GuestProcess::start(guest, id, &self.document(), piped).await?;
+        let (process, (mut stdin, mut stdout, mut stderr)) = started;
+        if let Some(stdin) = stdin.take_if(|_| !wanted[0]) {
+            stdin.finish_detached();
+        }
+        for (output, wanted) in [(&mut stdout, wanted[1]), (&mut stderr, wanted[2])] {
+            if let Some(output) = output.take_if(|_| !wanted) {
+                output.discard();
+            }
+        }
+        Ok(Child::from_guest(process, stdin, stdout, stderr))
     }
 }
 

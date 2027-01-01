@@ -13,9 +13,11 @@ use core::future::poll_fn;
 use core::ptr;
 use core::task::{Context, Poll, ready};
 use std::io;
-use std::os::windows::io::{AsRawSocket, FromRawSocket, OwnedSocket, RawSocket};
+use std::os::windows::io::{
+    AsRawSocket, AsSocket, BorrowedSocket, FromRawSocket, OwnedSocket, RawSocket,
+};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, AcceptEx, INVALID_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, SOCK_STREAM, SOCKADDR, SOCKET,
@@ -23,15 +25,16 @@ use windows_sys::Win32::Networking::WinSock::{
     WSAStartup, bind, connect, getpeername, listen, setsockopt,
 };
 use windows_sys::Win32::System::Hypervisor::{
-    HV_PROTOCOL_RAW, HVSOCKET_CONNECT_TIMEOUT, HVSOCKET_CONNECT_TIMEOUT_MAX, SOCKADDR_HV,
+    HV_PROTOCOL_RAW, HVSOCKET_CONNECT_TIMEOUT, HVSOCKET_CONNECT_TIMEOUT_MAX,
+    HVSOCKET_CONNECTED_SUSPEND, SOCKADDR_HV,
 };
 use windows_sys::core::GUID;
 use winutils_rs::guid::Guid;
 
-use super::{failed, on_pool, stream};
-use crate::computecore::pipe::{Handle, Pipe, Request, duplex, os_error};
-use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
-use crate::ffi::from_raw_guid;
+use super::{accept_within, failed, stream};
+use crate::computecore::pipe::{Ending, Handle, Pipe, Request, duplex, os_error};
+use crate::computecore::{PipeReader, PipeWriter, block_on, on_pool};
+use crate::ffi::{from_raw_guid, timeout_ms};
 
 /// Special values of [`HvSocketAddr::vm_id`]. Any other is the ID of a VM.
 pub mod vm_id {
@@ -61,6 +64,10 @@ pub const fn vsock_service_id(port: u32) -> Guid {
 /// The host must know the service before a VM can use it: list it in the
 /// VM's `HvSocketSystemConfig` document, or under the registry key
 /// `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\GuestCommunicationServices`.
+/// [`UtilityVm::set_socket_service`] does the first for a running VM. The
+/// [module's documentation](super) has an example.
+///
+/// [`UtilityVm::set_socket_service`]: crate::utility_vm::UtilityVm::set_socket_service
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HvSocketAddr {
     /// The VM's runtime ID, or one of the values in [`vm_id`].
@@ -103,7 +110,8 @@ impl fmt::Display for HvSocketAddr {
 
 const ADDRESS_LEN: i32 = size_of::<SOCKADDR_HV>() as i32;
 
-fn new_socket() -> io::Result<OwnedSocket> {
+/// A pause of the VM ends a socket's connection, unless it is `lasting`.
+fn new_socket(lasting: bool) -> io::Result<OwnedSocket> {
     static STARTED: OnceLock<i32> = OnceLock::new();
     // SAFETY: the version is 2.2 and the data is writable. Winsock stays
     // loaded for the life of the program.
@@ -129,7 +137,12 @@ fn new_socket() -> io::Result<OwnedSocket> {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the socket is new and owned by nobody else.
-    Ok(unsafe { OwnedSocket::from_raw_socket(socket as RawSocket) })
+    let socket = unsafe { OwnedSocket::from_raw_socket(socket as RawSocket) };
+    if lasting {
+        // Without it, the connection works until the VM is paused.
+        let _ = set_option(&socket, HVSOCKET_CONNECTED_SUSPEND, 1);
+    }
+    Ok(socket)
 }
 
 fn raw(socket: &OwnedSocket) -> SOCKET {
@@ -145,6 +158,20 @@ fn check(result: i32) -> io::Result<()> {
     }
 }
 
+/// Sets an option that only Hyper-V sockets have.
+fn set_option(socket: &OwnedSocket, option: u32, value: u32) -> io::Result<()> {
+    // SAFETY: the socket is open, and the value has the size passed.
+    check(unsafe {
+        setsockopt(
+            raw(socket),
+            HV_PROTOCOL_RAW as i32,
+            option as i32,
+            (&raw const value).cast(),
+            size_of::<u32>() as i32,
+        )
+    })
+}
+
 fn bind_to_pool(socket: OwnedSocket) -> io::Result<Arc<Pipe>> {
     Pipe::bind(Handle::Socket(socket))
         .map(Arc::new)
@@ -155,6 +182,8 @@ fn bind_to_pool(socket: OwnedSocket) -> io::Result<Arc<Pipe>> {
 pub struct HvSocketListener {
     addr: HvSocketAddr,
     pipe: Arc<Pipe>,
+    /// Whether a connection stays when its VM is paused.
+    lasting: bool,
     /// The accept in progress, with the socket for the connection.
     waiting: Option<(Arc<Request>, OwnedSocket)>,
 }
@@ -167,8 +196,19 @@ impl HvSocketListener {
     /// connect: a VM's ID, or [`vm_id::WILDCARD`], [`vm_id::CHILDREN`],
     /// [`vm_id::PARENT`] or [`vm_id::LOOPBACK`].
     pub fn bind(addr: HvSocketAddr) -> io::Result<Self> {
+        Self::new(addr, false)
+    }
+
+    /// Listens as [`bind`](Self::bind) does, for connections that stay when
+    /// their VM is paused.
+    #[cfg(feature = "guest")]
+    pub(crate) fn bind_lasting(addr: HvSocketAddr) -> io::Result<Self> {
+        Self::new(addr, true)
+    }
+
+    fn new(addr: HvSocketAddr, lasting: bool) -> io::Result<Self> {
         let listening = || -> io::Result<Arc<Pipe>> {
-            let socket = new_socket()?;
+            let socket = new_socket(lasting)?;
             let address = addr.to_raw();
             // SAFETY: the socket is open and the address has the size passed.
             unsafe {
@@ -180,13 +220,14 @@ impl HvSocketListener {
         };
         let pipe = listening().map_err(|error| {
             failed(
-                &format!("could not listen on Hyper-V socket {addr}"),
-                &error,
+                error,
+                format_args!("could not listen on Hyper-V socket {addr}"),
             )
         })?;
         Ok(Self {
             addr,
             pipe,
+            lasting,
             waiting: None,
         })
     }
@@ -196,15 +237,13 @@ impl HvSocketListener {
         self.addr
     }
 
-    /// Waits for the next connection.
-    pub fn accept(&mut self) -> io::Result<HvSocketStream> {
-        block_on(self.accept_async())
-    }
-
-    /// Waits for the next connection, but for `timeout` at most: `None` means
-    /// there was none. A VM that fails to start never connects.
-    pub fn accept_timeout(&mut self, timeout: Duration) -> io::Result<Option<HvSocketStream>> {
-        block_on_until(self.accept_async(), Instant::now().checked_add(timeout)).transpose()
+    /// Waits for the next connection, forever if `timeout` is `None`. It fails
+    /// with [`TimedOut`](io::ErrorKind::TimedOut) if the timeout passes first. A
+    /// connection that comes later is for the next call.
+    ///
+    /// A VM that fails to start never connects.
+    pub fn accept(&mut self, timeout: Option<Duration>) -> io::Result<HvSocketStream> {
+        accept_within(timeout, self.accept_async())
     }
 
     /// Waits for the next connection. Dropping the future loses none.
@@ -227,8 +266,25 @@ impl HvSocketListener {
         Poll::Ready(self.accepted(socket))
     }
 
+    /// Starts to accept the next connection before anyone waits for it.
+    #[cfg(feature = "guest")]
+    pub(crate) fn prepare(&mut self) -> io::Result<()> {
+        if self.waiting.is_none() {
+            self.waiting = Some(self.start_accept()?);
+        }
+        Ok(())
+    }
+
+    /// Ends the accept in progress. Its result still comes, and is a connection
+    /// if there was one before this.
+    pub(crate) fn cancel(&self) {
+        if let Some((request, _)) = &self.waiting {
+            request.cancel();
+        }
+    }
+
     fn start_accept(&self) -> io::Result<(Arc<Request>, OwnedSocket)> {
-        let socket = new_socket()?;
+        let socket = new_socket(self.lasting)?;
         let accepting = raw(&socket);
         let request = Request::new(Arc::clone(&self.pipe));
         request.start_with(|listening, buffer, overlapped| {
@@ -280,9 +336,22 @@ impl HvSocketListener {
 
 impl Drop for HvSocketListener {
     fn drop(&mut self) {
-        if let Some((request, _)) = &self.waiting {
-            request.cancel();
-        }
+        self.cancel();
+    }
+}
+
+impl AsRawSocket for HvSocketListener {
+    /// The socket that listens, for calls such as `setsockopt`. Accepting with
+    /// it is up to the listener.
+    fn as_raw_socket(&self) -> RawSocket {
+        self.pipe.handle.raw() as RawSocket
+    }
+}
+
+impl AsSocket for HvSocketListener {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        // SAFETY: the listener keeps the socket open.
+        unsafe { BorrowedSocket::borrow_raw(self.as_raw_socket()) }
     }
 }
 
@@ -295,7 +364,8 @@ impl fmt::Debug for HvSocketListener {
 }
 
 /// A connection between a host and a VM, or within one. Dropping it closes
-/// the connection.
+/// the connection, after an async write in progress is done, however long the
+/// other end takes to read.
 #[derive(Debug)]
 pub struct HvSocketStream {
     peer: HvSocketAddr,
@@ -307,7 +377,7 @@ pub struct HvSocketStream {
 impl HvSocketStream {
     fn new(socket: OwnedSocket, peer: HvSocketAddr) -> io::Result<Self> {
         let pipe = bind_to_pool(socket)?;
-        let (reader, writer) = duplex(Arc::clone(&pipe));
+        let (reader, writer) = duplex(Arc::clone(&pipe), Ending::Close);
         Ok(Self {
             peer,
             pipe,
@@ -316,43 +386,44 @@ impl HvSocketStream {
         })
     }
 
-    /// Connects to a service in a VM, and waits for `timeout` at most, up to
-    /// 5 minutes. Fails at once if the VM runs but nothing listens there yet,
-    /// so try again while a guest is starting.
-    pub fn connect(addr: HvSocketAddr, timeout: Duration) -> io::Result<Self> {
+    /// Connects to a service in a VM. Windows gives up after 5 minutes, also if
+    /// `timeout` is longer or `None`.
+    ///
+    /// If nothing listens there, a connection within this machine fails at once.
+    /// A Linux guest doesn't answer. So while a program in it may still be
+    /// starting, use a short timeout, such as a second, and try again.
+    pub fn connect(addr: HvSocketAddr, timeout: Option<Duration>) -> io::Result<Self> {
         let connected = || -> io::Result<OwnedSocket> {
-            let socket = new_socket()?;
-            let timeout = timeout
-                .as_millis()
-                .clamp(1, HVSOCKET_CONNECT_TIMEOUT_MAX.into()) as u32;
+            let socket = new_socket(false)?;
+            let timeout = timeout_ms(timeout).clamp(1, HVSOCKET_CONNECT_TIMEOUT_MAX);
+            set_option(&socket, HVSOCKET_CONNECT_TIMEOUT, timeout)?;
             let address = addr.to_raw();
-            // SAFETY: the socket is open, and the pointers are to values of
-            // the sizes passed.
-            unsafe {
-                check(setsockopt(
-                    raw(&socket),
-                    HV_PROTOCOL_RAW as i32,
-                    HVSOCKET_CONNECT_TIMEOUT as i32,
-                    (&raw const timeout).cast(),
-                    size_of::<u32>() as i32,
-                ))?;
+            // SAFETY: the socket is open and the address has the size passed.
+            check(unsafe {
                 let address = (&raw const address).cast::<SOCKADDR>();
-                check(connect(raw(&socket), address, ADDRESS_LEN))?;
-            }
+                connect(raw(&socket), address, ADDRESS_LEN)
+            })?;
             Ok(socket)
         };
         let socket = connected().map_err(|error| {
             failed(
-                &format!("could not connect to Hyper-V socket {addr}"),
-                &error,
+                error,
+                format_args!("could not connect to Hyper-V socket {addr}"),
             )
         })?;
         Self::new(socket, addr)
     }
 
-    /// Connects as [`connect`](Self::connect) does.
-    pub async fn connect_async(addr: HvSocketAddr, timeout: Duration) -> io::Result<Self> {
+    /// Connects as [`connect`](Self::connect) does. Dropping the future
+    /// doesn't end the attempt, which is what `timeout` is for.
+    pub async fn connect_async(addr: HvSocketAddr, timeout: Option<Duration>) -> io::Result<Self> {
         on_pool(move || Self::connect(addr, timeout)).await
+    }
+
+    /// The connection without its two halves.
+    #[cfg(feature = "guest")]
+    pub(crate) fn into_pipe(self) -> Arc<Pipe> {
+        self.pipe
     }
 
     /// The other end's address. For an accepted connection, the service is
@@ -369,7 +440,7 @@ impl HvSocketStream {
 
     /// Stops writing as [`close_write`](Self::close_write) does.
     pub async fn close_write_async(&mut self) -> io::Result<()> {
-        poll_fn(|context| self.poll_close_write(context)).await
+        poll_fn(|context| self.writer.poll_finish(context)).await
     }
 }
 
@@ -380,6 +451,13 @@ impl AsRawSocket for HvSocketStream {
     /// is up to the stream.
     fn as_raw_socket(&self) -> RawSocket {
         self.pipe.handle.raw() as RawSocket
+    }
+}
+
+impl AsSocket for HvSocketStream {
+    fn as_socket(&self) -> BorrowedSocket<'_> {
+        // SAFETY: the stream keeps the socket open.
+        unsafe { BorrowedSocket::borrow_raw(self.as_raw_socket()) }
     }
 }
 

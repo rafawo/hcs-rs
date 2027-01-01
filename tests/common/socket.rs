@@ -52,7 +52,7 @@ fn echoes() {
     let addr = HvSocketAddr::new(vm_id::WILDCARD, SERVICE);
     let mut listener = HvSocketListener::bind(addr).unwrap();
     println!("listening");
-    let mut stream = listener.accept().unwrap();
+    let mut stream = listener.accept(None).unwrap();
     println!("connected by {}", stream.peer_addr());
     let mut text = String::new();
     stream.read_to_string(&mut text).unwrap();
@@ -79,7 +79,7 @@ pub fn check(container: &Container) {
     println!("the container is {id}");
     assert_eq!(container.socket_id().unwrap(), id);
     let addr = HvSocketAddr::new(id, SERVICE);
-    let mut stream = HvSocketStream::connect(addr, Duration::from_secs(20)).unwrap();
+    let mut stream = HvSocketStream::connect(addr, Some(Duration::from_secs(20))).unwrap();
     stream.write_all(b"hello").unwrap();
     stream.close_write().unwrap();
     let mut reply = String::new();

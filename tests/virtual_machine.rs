@@ -36,7 +36,7 @@ use hcs_rs::container::{Container, ContainerBuilder, LinuxContainer, Stdio};
 use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::schema::responses::system::NotificationType;
-use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
+use hcs_rs::sockets::{NamedPipeOptions, NamedPipeStream};
 use hcs_rs::storage;
 use hcs_rs::utility_vm::{CpuGroup, DiskSlot, UtilityVm};
 use nat::Nat;
@@ -132,7 +132,11 @@ fn runs_a_hyper_v_isolated_container() {
     std::fs::create_dir(&shared).unwrap();
     std::fs::write(shared.join("from-host.txt"), "from the host").unwrap();
     let pipe = format!(r"\\.\pipe\hcs-rs-vm-{}", std::process::id());
-    let mut listener = NamedPipeListener::bind(&pipe).unwrap();
+    let mut listener = NamedPipeOptions::new()
+        // The VM's and the container's users are not the host's.
+        .security_descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;WD)")
+        .listen(&pipe)
+        .unwrap();
 
     let nat = Nat::new();
     let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
@@ -163,7 +167,7 @@ fn runs_a_hyper_v_isolated_container() {
         .stdout(Stdio::Piped)
         .spawn()
         .unwrap();
-    let mut stream = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
+    let mut stream = listener.accept(Some(TIMEOUT)).unwrap();
     stream.write_all(b"from the host\r\n").unwrap();
     drop(stream);
     let mut line = String::new();
@@ -329,7 +333,7 @@ fn start_linux_vm(id: &str, guest: &Path) -> UtilityVm {
         .create()
         .unwrap();
     std::thread::spawn(move || {
-        let mut stream = match NamedPipeStream::connect(&pipe, TIMEOUT) {
+        let mut stream = match NamedPipeStream::connect(&pipe, Some(TIMEOUT)) {
             Ok(stream) => stream,
             Err(error) => return println!("no console: {error}"),
         };
@@ -726,6 +730,9 @@ fn talks_to_the_agent_without_hcs() {
         .external_guest_connection()
         .create()
         .unwrap();
+    // Its agent wasn't told to send a log.
+    let error = GuestListener::bind_with_log(&vm, std::io::sink()).unwrap_err();
+    assert_eq!(error.code(), codes::E_INVALIDARG);
     let mut listener = GuestListener::bind(&vm).unwrap();
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
@@ -754,6 +761,25 @@ fn talks_to_the_agent_without_hcs() {
     let output = child.wait_with_output().unwrap();
     assert_eq!(text(&output.stdout), "through cat");
 
+    // All of the input arrives, also what is only read after its end was
+    // sent, whether or not it fits into the buffers on the way.
+    for size in [10_000, 100_000, 16 << 20] {
+        let command = guest.command("sh").args(["-c", "sleep 1; wc -c"]);
+        let command = command.stdin(Stdio::Piped).stdout(Stdio::Piped);
+        let mut child = command.spawn().unwrap();
+        let input = vec![b'x'; size];
+        child.stdin.as_mut().unwrap().write_all(&input).unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(text(&output.stdout), size.to_string());
+    }
+
+    // Output that nobody asked for goes nowhere. It neither fails, nor stops
+    // the program, nor ends up in a file that the program opens.
+    let script = "exec 3>/run/file; echo hidden; echo hidden >&2; echo kept >&3; \
+                  head -c 1000000 /dev/zero; test \"$(cat /run/file)\" = kept";
+    let hidden = guest.command("sh").args(["-e", "-c", script]);
+    assert!(hidden.status().unwrap().success());
+
     let output = guest
         .command("sh")
         .args(["-c", "test -t 0 && echo a terminal"])
@@ -780,38 +806,54 @@ fn talks_to_the_agent_without_hcs() {
                 && mkdir /run/root/proc && cp -a /bin /lib /usr /etc /run/root";
     let copied = guest.command("sh").args(["-c", copy]).output().unwrap();
     assert!(copied.status.success(), "{copied:?}");
-    let name = format!("{id}-container");
-    let script = "read line; echo \"init got $line\"; exec sleep 600";
-    let namespaces = ["pid", "ipc", "uts", "mount", "network"];
-    let container = guest
-        .create_container(
-            &name,
-            &serde_json::json!({
-                "SchemaVersion": { "Major": 2, "Minor": 1 },
-                "OciBundlePath": format!("/run/gcs/c/{name}"),
-                "OciSpecification": {
-                    "ociVersion": "1.0.2",
-                    "hostname": "inside",
-                    "process": {
-                        "args": ["sh", "-c", script],
-                        "cwd": "/",
-                        "env": ["PATH=/bin:/usr/bin"],
-                        "user": { "uid": 0, "gid": 0 },
-                    },
-                    "root": { "path": "/run/root" },
-                    "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc" }],
-                    "linux": {
-                        "resources": { "memory": { "limit": 64 << 20 } },
-                        "namespaces": namespaces.map(|kind| serde_json::json!({ "type": kind })),
-                    },
-                    "windows": {
-                        "network": { "networkNamespace": "5c3e1f0a-7d2b-4b8e-9a61-0f4d2c7b8e35" },
-                    },
+    let create = |name: &str, script: &str| {
+        let namespaces = ["pid", "ipc", "uts", "mount", "network"];
+        let network = hcs_rs::Guid::new().unwrap().to_string();
+        // Both containers have the same root, where runc makes links in /dev
+        // that only work the first time.
+        let options = ["nosuid", "strictatime", "mode=755", "size=65536k"];
+        let document = serde_json::json!({
+            "SchemaVersion": { "Major": 2, "Minor": 1 },
+            "OciBundlePath": format!("/run/gcs/c/{name}"),
+            "OciSpecification": {
+                "ociVersion": "1.0.2",
+                "hostname": "inside",
+                "process": {
+                    "args": ["sh", "-c", script],
+                    "cwd": "/",
+                    "env": ["PATH=/bin:/usr/bin"],
+                    "user": { "uid": 0, "gid": 0 },
                 },
-            }),
-        )
-        .unwrap();
-    container.start().unwrap();
+                "root": { "path": "/run/root" },
+                "mounts": [
+                    { "destination": "/proc", "type": "proc", "source": "proc" },
+                    { "destination": "/dev", "type": "tmpfs", "source": "tmpfs", "options": options },
+                ],
+                "linux": {
+                    "resources": { "memory": { "limit": 64 << 20 } },
+                    "namespaces": namespaces.map(|kind| serde_json::json!({ "type": kind })),
+                },
+                "windows": { "network": { "networkNamespace": network } },
+            },
+        });
+        let container = guest.create_container(name, &document).unwrap();
+        container.start().unwrap();
+        container
+    };
+    // Its first process can print, too, although nobody asked for it.
+    let name = format!("{id}-hidden");
+    let container = create(&name, "head -c 1000000 /dev/zero && exit 5");
+    assert_eq!(container.init().status().unwrap().code(), 5);
+    container.wait(Some(TIMEOUT)).unwrap();
+    // Whoever opens it now knows that too, and can still clean up.
+    let container = guest.open_container(&name).unwrap();
+    container.wait(Some(TIMEOUT)).unwrap();
+    container.terminate().unwrap();
+    guest.delete_container_state(&name).unwrap();
+    container.terminate().unwrap();
+
+    let name = format!("{id}-container");
+    let container = create(&name, "read line; echo \"init got $line\"; exec sleep 600");
     let mut init = container
         .init()
         .stdin(Stdio::Piped)
@@ -853,9 +895,21 @@ fn talks_to_the_agent_without_hcs() {
     println!("{error:?}");
     println!("{} bytes of stacks", guest.dump_stacks().unwrap().len());
 
+    // The agent connects again if it has to.
+    guest.close();
+    assert!(guest.command("true").spawn().is_err());
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+
     // Without the VM, everything that waits ends.
     let sleep = guest.command("sleep").arg("1000").spawn().unwrap();
-    vm.close().unwrap();
+    std::thread::scope(|scope| {
+        let accepting = scope.spawn(|| listener.accept_again(Some(TIMEOUT)).unwrap_err());
+        std::thread::sleep(short);
+        vm.close().unwrap();
+        let error = accepting.join().unwrap();
+        println!("{error:?}");
+        assert_eq!(error.code(), codes::HCS_E_SYSTEM_ALREADY_STOPPED);
+    });
     let error = sleep.wait_timeout(TIMEOUT).unwrap_err();
     println!("{error:?}");
     assert!(guest.command("true").spawn().is_err());
@@ -912,8 +966,45 @@ fn talks_to_a_windows_agent_without_hcs() {
     assert_eq!(output.status.code(), 7);
     assert_eq!(text(&output.stdout), "hello");
     assert_eq!(text(&output.stderr), "oops");
+
+    // The agent connects again if it has to.
+    guest.close();
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+    let output = guest.command("cmd").raw_arg("/c echo again").output();
+    assert_eq!(text(&output.unwrap().stdout), "again");
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// What an agent logs. The first write fails, which must not stop the agent.
+#[cfg(feature = "guest")]
+#[derive(Clone, Default)]
+struct Log {
+    text: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    failed: bool,
+}
+
+#[cfg(feature = "guest")]
+impl Log {
+    fn print(&self) {
+        let text = self.text.lock().unwrap();
+        assert!(!text.is_empty());
+        println!("{}", String::from_utf8_lossy(&text));
+    }
+}
+
+#[cfg(feature = "guest")]
+impl Write for Log {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        if !std::mem::replace(&mut self.failed, true) {
+            return Err(std::io::ErrorKind::StorageFull.into());
+        }
+        self.text.lock().unwrap().write(bytes)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 /// What a confidential VM's agent is told, with an ordinary VM: this machine
@@ -923,28 +1014,12 @@ fn talks_to_a_windows_agent_without_hcs() {
 fn gives_the_agent_a_security_policy() {
     use hcs_rs::guest::GuestListener;
     use hcs_rs::utility_vm::confidential::SecurityPolicy;
-    use std::sync::{Arc, Mutex};
-
-    #[derive(Clone, Default)]
-    struct Log(Arc<Mutex<Vec<u8>>>);
-    impl Write for Log {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().write(bytes)
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
 
     let Some(folder) = linux_guest() else { return };
     let id = format!("hcs-rs-test-policy-{}", std::process::id());
     let vm = UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
         .external_guest_connection()
-        .configure(|machine| {
-            let kernel = machine.chipset.linux_kernel_direct.as_mut().unwrap();
-            let line = &mut kernel.kernel_cmd_line;
-            *line = line.replace("-- /bin/gcs", "-- -e 1 /bin/vsockexec -e 109 /bin/gcs");
-        })
+        .guest_log()
         .create()
         .unwrap();
     let log = Log::default();
@@ -966,9 +1041,7 @@ fn gives_the_agent_a_security_policy() {
     assert!(guest.command("true").status().unwrap().success());
 
     vm.close().unwrap();
-    let log = log.0.lock().unwrap();
-    println!("{}", String::from_utf8_lossy(&log));
-    assert!(!log.is_empty());
+    log.print();
 }
 
 #[cfg(feature = "confidential")]
@@ -1015,6 +1088,7 @@ fn saves_and_restores_a_linux_vm() {
         UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
             .memory_mb(512)
             .external_guest_connection()
+            .guest_log()
             .savable()
     };
     let booting = std::time::Instant::now();
@@ -1026,17 +1100,29 @@ fn saves_and_restores_a_linux_vm() {
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
 
+    // The connection and the streams of processes outlast a pause.
+    let mut cat = guest
+        .command("cat")
+        .stdin(Stdio::Piped)
+        .stdout(Stdio::Piped)
+        .spawn()
+        .unwrap();
     let before = count(&guest);
     vm.pause().unwrap();
     std::thread::sleep(Duration::from_secs(3));
     vm.resume().unwrap();
-    // The connection doesn't outlast the pause.
-    drop((counter, guest));
-    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+    println!("after the pause: {:?}", guest.command("true").status());
     let after = count(&guest);
     println!("paused: {before} to {after}");
     // It would have counted to 30 more.
     assert!((before..before + 20).contains(&after));
+    cat.stdin
+        .as_mut()
+        .unwrap()
+        .write_all(b"still here")
+        .unwrap();
+    let output = cat.wait_with_output().unwrap();
+    assert_eq!(text(&output.stdout), "still here");
 
     let before = count(&guest);
     let saving = std::time::Instant::now();
@@ -1046,7 +1132,7 @@ fn saves_and_restores_a_linux_vm() {
         std::fs::metadata(&state).unwrap().len(),
         saving.elapsed()
     );
-    drop(guest);
+    drop((counter, guest));
     vm.close().unwrap();
     let needs = processor_compatibility_from_saved_state(&state).unwrap();
     println!("the processor needs {needs}");
@@ -1057,7 +1143,8 @@ fn saves_and_restores_a_linux_vm() {
     for name in ["restored-1", "restored-2"] {
         let restoring = std::time::Instant::now();
         let vm = describe(name).restored_from(&state).create().unwrap();
-        let mut listener = GuestListener::bind(&vm).unwrap();
+        let log = Log::default();
+        let mut listener = GuestListener::bind_with_log(&vm, log.clone()).unwrap();
         vm.start().unwrap();
         println!("{name} runs after {:?}", restoring.elapsed());
         let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
@@ -1070,6 +1157,7 @@ fn saves_and_restores_a_linux_vm() {
         std::thread::sleep(Duration::from_secs(1));
         assert!(count(&guest) > now);
         vm.close().unwrap();
+        log.print();
     }
     std::fs::remove_dir_all(&dir).unwrap();
 }

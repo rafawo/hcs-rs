@@ -12,12 +12,13 @@
 
 use core::ffi::c_void;
 use core::fmt;
-use core::future::Future;
-use core::pin::Pin;
+use core::future::{Future, poll_fn};
+use core::pin::{Pin, pin};
 use core::task::{Context, Poll, Waker};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::task::Wake;
 
 /// Locks `mutex`, also after a panic: nothing here is left half changed by
 /// one.
@@ -201,11 +202,66 @@ impl<T> Drop for Wait<T> {
     }
 }
 
+/// Resolves to what the future that is ready first resolves to, or to what
+/// `first` does if both are.
+pub(crate) async fn race<T>(first: impl Future<Output = T>, second: impl Future<Output = T>) -> T {
+    let mut first = pin!(first);
+    let mut second = pin!(second);
+    poll_fn(|context| match first.as_mut().poll(context) {
+        Poll::Pending => second.as_mut().poll(context),
+        ready => ready,
+    })
+    .await
+}
+
+/// Runs `future` in the background, without a runtime or a thread for it:
+/// whoever wakes it polls it. It must not block, as that can be a callback of
+/// Windows.
+pub(crate) fn detach(future: impl Future<Output = ()> + Send + 'static) {
+    let task = Detached {
+        future: Mutex::new(Some(Box::pin(future))),
+        wakes: AtomicUsize::new(0),
+    };
+    Arc::new(task).wake();
+}
+
+/// A future that runs in the background.
+struct Detached {
+    /// `None` once it is done.
+    future: Mutex<Option<Pin<Box<dyn Future<Output = ()> + Send>>>>,
+    /// How often it was woken since whoever polls it began to.
+    wakes: AtomicUsize,
+}
+
+impl Wake for Detached {
+    fn wake(self: Arc<Self>) {
+        // Whoever polls it now does so again because of this. Waiting for them
+        // instead would never end if the future wakes itself.
+        if self.wakes.fetch_add(1, Ordering::AcqRel) != 0 {
+            return;
+        }
+        let waker = Waker::from(Arc::clone(&self));
+        let mut context = Context::from_waker(&waker);
+        loop {
+            let seen = self.wakes.load(Ordering::Acquire);
+            {
+                let mut future = lock(&self.future);
+                let done = future
+                    .as_mut()
+                    .is_some_and(|future| future.as_mut().poll(&mut context).is_ready());
+                if done {
+                    *future = None;
+                }
+            }
+            if self.wakes.fetch_sub(seen, Ordering::AcqRel) == seen {
+                return;
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use core::pin::pin;
-    use std::task::Wake;
-
     use super::*;
 
     #[test]
@@ -277,5 +333,85 @@ mod tests {
         assert_eq!(task.0.load(Ordering::Relaxed), 1);
         assert_eq!(Arc::strong_count(&task), idle);
         assert!(left.is_ready());
+    }
+
+    #[test]
+    fn a_race_ends_with_the_first() {
+        let [first, second] = [Promise::new(), Promise::new()];
+        let mut task = Context::from_waker(Waker::noop());
+        let mut raced = pin!(race(first.wait(), second.wait()));
+        assert!(raced.as_mut().poll(&mut task).is_pending());
+        second.set(2);
+        assert_eq!(raced.poll(&mut task), Poll::Ready(2));
+        first.set(1);
+        let both = pin!(race(first.wait(), second.wait()));
+        assert_eq!(both.poll(&mut task), Poll::Ready(1));
+    }
+
+    #[test]
+    fn a_detached_future_runs_where_it_is_woken() {
+        let [first, second, done] = [Promise::new(), Promise::new(), Promise::new()];
+        let waits = [first.wait(), second.wait()];
+        let owned = Arc::new(());
+        let (held, finished) = (Arc::clone(&owned), done.clone());
+        detach(async move {
+            let _held = held;
+            for wait in waits {
+                wait.await;
+            }
+            finished.set(());
+        });
+        first.set(());
+        assert!(!done.is_set());
+        std::thread::spawn(move || second.set(())).join().unwrap();
+        assert!(done.is_set());
+        // What it owned went with it.
+        assert_eq!(Arc::strong_count(&owned), 1);
+    }
+
+    #[test]
+    fn a_detached_future_can_wake_itself() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&polls);
+        detach(poll_fn(move |context| {
+            if count.fetch_add(1, Ordering::Relaxed) == 3 {
+                return Poll::Ready(());
+            }
+            context.waker().wake_by_ref();
+            Poll::Pending
+        }));
+        assert_eq!(polls.load(Ordering::Relaxed), 4);
+    }
+
+    #[test]
+    fn a_detached_future_misses_no_wake_up() {
+        const THREADS: usize = 4;
+        for _ in 0..1000 {
+            let woken = Arc::new(AtomicUsize::new(0));
+            let waker = Arc::new(Mutex::new(None));
+            let done = Promise::new();
+            let (count, slot, finished) = (Arc::clone(&woken), Arc::clone(&waker), done.clone());
+            detach(poll_fn(move |context| {
+                lock(&slot).get_or_insert_with(|| context.waker().clone());
+                let woken = count.load(Ordering::Relaxed);
+                // Others may wake it between this and the end of the poll.
+                std::thread::yield_now();
+                if woken < THREADS {
+                    return Poll::Pending;
+                }
+                finished.set(());
+                Poll::Ready(())
+            }));
+            let waker: Waker = lock(&waker).take().unwrap();
+            std::thread::scope(|scope| {
+                for _ in 0..THREADS {
+                    scope.spawn(|| {
+                        woken.fetch_add(1, Ordering::Relaxed);
+                        waker.wake_by_ref();
+                    });
+                }
+            });
+            assert!(done.is_set());
+        }
     }
 }
