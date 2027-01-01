@@ -48,7 +48,7 @@
 mod ext4;
 #[cfg(windows)]
 mod scratch;
-#[cfg(any(windows, feature = "pull"))]
+#[cfg(any(windows, feature = "dkreg"))]
 mod verity;
 mod vhd;
 
@@ -124,7 +124,7 @@ pub struct ExportedLinuxLayer {
 #[derive(Debug, Clone)]
 pub struct LinuxLayerImport {
     max_disk_size: u64,
-    #[cfg(any(windows, feature = "pull"))]
+    #[cfg(any(windows, feature = "dkreg"))]
     dm_verity: bool,
 }
 
@@ -132,7 +132,7 @@ impl Default for LinuxLayerImport {
     fn default() -> Self {
         Self {
             max_disk_size: 16 << 30,
-            #[cfg(any(windows, feature = "pull"))]
+            #[cfg(any(windows, feature = "dkreg"))]
             dm_verity: false,
         }
     }
@@ -169,17 +169,17 @@ impl LinuxLayerImport {
     /// Other programs, and maybe other versions, put the files in other places
     /// on the disk, so theirs differ.
     ///
-    /// On other systems than Windows, this needs the `pull` feature, which
-    /// brings SHA-256. **Not tested** in a VM. The tests compare the hashes
+    /// On other systems than Windows, this needs the feature `pull` or `dkreg`,
+    /// which bring SHA-256. **Not tested** in a VM. The tests compare the hashes
     /// with those of [hcsshim](https://github.com/microsoft/hcsshim).
-    #[cfg(any(windows, feature = "pull"))]
+    #[cfg(any(windows, feature = "dkreg"))]
     pub fn dm_verity(mut self, add: bool) -> Self {
         self.dm_verity = add;
         self
     }
 
     /// The name of the file with the disk for the layer with the digest `hex`.
-    #[cfg(feature = "pull")]
+    #[cfg(feature = "dkreg")]
     pub(super) fn disk_name(&self, hex: &str) -> String {
         // A disk without hashes must not be taken for one that has them.
         let extension = if self.dm_verity { "verity.vhd" } else { "vhd" };
@@ -213,7 +213,7 @@ impl LinuxLayerImport {
         let max_size = self.max_disk_size.saturating_sub(vhd::FOOTER_SIZE);
         let (mut imported, size, disk) = write_ext4(disk, archive, max_size)?;
         let mut disk = disk.into_inner()?;
-        #[cfg(any(windows, feature = "pull"))]
+        #[cfg(any(windows, feature = "dkreg"))]
         let size = if self.dm_verity {
             let (root_hash, size) = verity::append(&mut disk, size, max_size)?;
             imported.root_hash = Some(root_hash);
@@ -238,7 +238,7 @@ pub fn import_layer(disk: &Path, archive: impl Read) -> Result<ImportedLinuxLaye
 /// Reads the root hash from a disk with [dm-verity](LinuxLayerImport::dm_verity)
 /// hashes, as it is in a security policy. It doesn't check that the rest of the
 /// disk matches it, which the VM does.
-#[cfg(any(windows, feature = "pull"))]
+#[cfg(any(windows, feature = "dkreg"))]
 pub fn root_hash(disk: &Path) -> Result<[u8; 32]> {
     let read = || {
         let file = File::open(disk)?;
@@ -250,7 +250,7 @@ pub fn root_hash(disk: &Path) -> Result<[u8; 32]> {
 
 /// Whether the layer on a disk has
 /// [`hides_layers_below`](ImportedLinuxLayer::hides_layers_below).
-#[cfg(feature = "pull")]
+#[cfg(feature = "dkreg")]
 pub(super) fn hides_layers_below(disk: &Path) -> Result<bool> {
     let read = || Ok(is_opaque(&Reader::open(File::open(disk)?)?.root()?));
     read().map_err(|error| io_error(error, disk.display()))

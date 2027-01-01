@@ -24,7 +24,7 @@ use windows_sys::Win32::Foundation::{
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_ATTRIBUTE_READONLY, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    CreateFileW, DELETE, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -43,15 +43,16 @@ use crate::ffi::{WideArg, check_bool};
 /// `ACCESS_SYSTEM_SECURITY`: read and write the SACL.
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
 
-/// Sets the times and attributes of `handle`. The reparse point attribute
-/// is left to the reparse data itself.
+/// Sets the times and attributes of `handle`. Zero leaves the attributes as
+/// they are, and Windows ignores those that it can't set, such as the one of a
+/// link.
 pub(crate) fn set_basic_info(handle: &OwnedHandle, info: &BasicInfo) -> Result<()> {
     let raw = FILE_BASIC_INFO {
         CreationTime: info.creation_time,
         LastAccessTime: info.last_access_time,
         LastWriteTime: info.last_write_time,
         ChangeTime: info.change_time,
-        FileAttributes: info.attributes & !FILE_ATTRIBUTE_REPARSE_POINT,
+        FileAttributes: info.attributes,
     };
     // SAFETY: the handle is open with FILE_WRITE_ATTRIBUTES and `raw` is a
     // FILE_BASIC_INFO of the size passed.
@@ -123,12 +124,16 @@ pub(crate) struct Root {
     handle: OwnedHandle,
 }
 
-/// How [`Root::open`] opens the last component.
+/// How [`Root::open_relative`] opens the last component.
 #[derive(Clone, Copy)]
 pub(crate) enum Open {
-    /// Create a new file or directory with these attributes; fail if it
-    /// exists.
-    Create { attributes: u32 },
+    /// Create a new file, or a new directory; fail if it exists. Its
+    /// attributes are set when it is finished: a read-only file couldn't take
+    /// its alternate data streams, and one that is created as an encrypted
+    /// file really is encrypted.
+    Create { directory: bool },
+    /// Open what is there to read its attributes, whoever else has it open.
+    Attributes,
     /// Open an existing directory to update its attributes.
     Directory,
     /// Open an existing directory to create entries in it.
@@ -179,7 +184,6 @@ fn nt_open(
     parent: &OwnedHandle,
     name: &str,
     access: u32,
-    attributes: u32,
     disposition: u32,
     options: u32,
 ) -> Result<OwnedHandle> {
@@ -210,7 +214,7 @@ fn nt_open(
             &object,
             &mut status,
             ptr::null(),
-            attributes,
+            0,
             // Other handles to the folders stay usable: creating a link
             // in a folder opens it for adding a file.
             FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -235,10 +239,11 @@ const RESTORE_ACCESS: u32 =
 impl Open {
     fn access_and_options(self) -> (u32, u32) {
         match self {
-            Self::Create { attributes } if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 => {
-                (RESTORE_ACCESS, FILE_NON_DIRECTORY_FILE)
+            Self::Create { directory: false } => (RESTORE_ACCESS, FILE_NON_DIRECTORY_FILE),
+            Self::Create { directory: true } | Self::Restore => {
+                (RESTORE_ACCESS, FILE_DIRECTORY_FILE)
             }
-            Self::Create { .. } | Self::Restore => (RESTORE_ACCESS, FILE_DIRECTORY_FILE),
+            Self::Attributes => (FILE_READ_ATTRIBUTES | SYNCHRONIZE, 0),
             Self::Directory => (FILE_WRITE_ATTRIBUTES | SYNCHRONIZE, FILE_DIRECTORY_FILE),
             Self::Parent => (
                 FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
@@ -295,25 +300,17 @@ impl Root {
         for component in parents {
             let (access, options) = Open::Parent.access_and_options();
             let within = parent.as_ref().unwrap_or(&self.handle);
-            let dir = nt_open(within, component, access, 0, FILE_OPEN, options)?;
+            let dir = nt_open(within, component, access, FILE_OPEN, options)?;
             not_a_link(&dir, components)?;
             parent = Some(dir);
         }
         let parent = parent.as_ref().unwrap_or(&self.handle);
         let (access, options) = open.access_and_options();
-        let (attributes, disposition) = match open {
-            // Read-only is set when the file is finished: a read-only file
-            // can't take its alternate data streams.
-            Open::Create { attributes } => (
-                attributes
-                    & !(FILE_ATTRIBUTE_DIRECTORY
-                        | FILE_ATTRIBUTE_REPARSE_POINT
-                        | FILE_ATTRIBUTE_READONLY),
-                FILE_CREATE,
-            ),
-            _ => (0, FILE_OPEN),
+        let disposition = match open {
+            Open::Create { .. } => FILE_CREATE,
+            _ => FILE_OPEN,
         };
-        nt_open(parent, last, access, attributes, disposition, options)
+        nt_open(parent, last, access, disposition, options)
     }
 
     /// The layer folder itself.
@@ -323,7 +320,7 @@ impl Root {
 
     /// The attributes of `components`, or `None` if nothing is there.
     pub(crate) fn attributes(&self, components: &[&str]) -> Result<Option<u32>> {
-        match self.open_relative(components, Open::Read) {
+        match self.open_relative(components, Open::Attributes) {
             Ok(handle) => attributes(&handle).map(Some),
             Err(error) if is_not_found(&error) => Ok(None),
             Err(error) => Err(error),
@@ -382,14 +379,12 @@ impl Root {
                     (
                         (*info).NextEntryOffset,
                         (*info).FileAttributes,
-                        String::from_utf16(name),
+                        String::from_utf16(name).map_err(|_| String::from_utf16_lossy(name)),
                     )
                 };
-                let name = name.map_err(|_| {
-                    invalid(format!(
-                        "{} has a name that is not UTF-16",
-                        components.join("/")
-                    ))
+                let name = name.map_err(|name| {
+                    let folder = components.join("/");
+                    invalid(format!("{folder}/{name}: the name is not valid UTF-16"))
                 })?;
                 if name != "." && name != ".." {
                     entries.push(DirEntry { name, attributes });

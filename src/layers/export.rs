@@ -8,7 +8,7 @@
 
 //! Exporting layers to tar archives.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::io::OwnedHandle;
 use std::path::Path;
@@ -16,6 +16,7 @@ use std::path::Path;
 use tar::{EntryType, Header};
 use winerror_rs::{Error, Result, codes};
 
+use super::archive::pax_header;
 use super::backup::{self, BackupReader, FileData, StreamMetadata};
 use super::backup_api::FileBackup;
 use super::files::{Open, Root, basic_info, hard_link_id};
@@ -25,12 +26,13 @@ use super::layer_data;
 use super::privileges::with_backup_privileges;
 use super::unpack::format_error;
 use crate::computestorage;
-use crate::error::{invalid, unexpected};
+use crate::error::{invalid, is_not_found, unexpected};
 use crate::json::to_json;
+use crate::schema::layer_management::LayerData;
 use crate::schema::options::ExportLayerOptions;
 use crate::storage::Sandbox;
 
-/// What [`export_layer`] or [`export_sandbox`] exported.
+/// What [`export_base_layer`], [`export_layer`] or [`export_sandbox`] exported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub struct ExportedLayer {
@@ -42,28 +44,61 @@ pub struct ExportedLayer {
     pub deleted: u64,
 }
 
-/// Writes the layer at `layer` to `archive` as an uncompressed tar, in the
-/// format [`import_layer`](super::import_layer) reads. `parents` are the
-/// folders of the layers below it, from the topmost down to the base layer,
-/// or empty for a base layer.
+/// Writes the base layer in the folder `layer` to `archive` as an
+/// uncompressed tar, in the format that
+/// [`import_base_layer`](super::import_base_layer) reads.
+///
+/// To compress it, pass `&mut` of an encoder, and finish the encoder
+/// afterwards. After an error, `archive` has only a part of the layer.
+pub fn export_base_layer(layer: &Path, archive: impl Write) -> Result<ExportedLayer> {
+    with_backup_privileges(|| {
+        let mut export = Export::new(Root::open(layer)?, false, archive);
+        export.add_tree(&["Files"])?;
+        if has_utility_vm(&export.root)? {
+            export.add(&["UtilityVM"])?;
+            export.add_tree(&["UtilityVM", "Files"])?;
+        }
+        export.finish()
+    })
+}
+
+/// Writes the layer in the folder `layer` to `archive` as an uncompressed tar,
+/// in the format that [`import_layer`](super::import_layer) reads. `parents`
+/// are the folders of the layers below it, from the topmost down to the base
+/// layer.
+///
+/// Fails with `ERROR_NOT_SUPPORTED` for what HCS doesn't export: a layer that
+/// has no changes to the registry, because its archive had no `Hives/*_Delta`
+/// files, and one with a utility VM image of its own. See
+/// [`export_base_layer`] for how to compress the archive.
+///
+/// HCS exports to a temporary folder next to `layer` first. If the program is
+/// killed meanwhile, this folder stays, such as `<layer>.export-1234-0`, and can
+/// be deleted.
 pub fn export_layer<P: AsRef<Path>>(
     layer: &Path,
     parents: &[P],
     archive: impl Write,
 ) -> Result<ExportedLayer> {
     if parents.is_empty() {
-        return with_backup_privileges(|| {
-            let mut export = Export::new(Root::open(layer)?, false, archive);
-            export.add_tree(&["Files"])?;
-            if export.root.attributes(&["UtilityVM", "Files"])?.is_some() {
-                export.add(&["UtilityVM"])?;
-                export.add_tree(&["UtilityVM", "Files"])?;
-            }
-            export.finish()
-        });
+        return Err(invalid(
+            "a layer without parents is a base layer; use export_base_layer",
+        ));
     }
     let staging = Staging::new(layer, "export")?;
-    export_through(layer, &staging, parents, false, archive)
+    let staged = stage(layer, &staging, &layer_data(parents)?, false);
+    with_backup_privileges(|| {
+        let layer = Root::open(layer)?;
+        let unsupported = |why| Err(Error::with_detail(codes::ERROR_NOT_SUPPORTED, why));
+        if staged.is_err() && layer.attributes(&["Hives", "System_Delta"])?.is_none() {
+            return unsupported("HcsExportLayer needs registry hives, and the layer has none");
+        }
+        staged?;
+        if has_utility_vm(&layer)? && !has_utility_vm(&Root::open(&staging.path)?)? {
+            return unsupported("HcsExportLayer left out the layer's utility VM image");
+        }
+        export_staged(&staging, archive)
+    })
 }
 
 /// Writes the changes in a container's `sandbox` to `archive`, as
@@ -72,6 +107,11 @@ pub fn export_layer<P: AsRef<Path>>(
 /// to the base layer.
 ///
 /// The sandbox must not be mounted: stop the container and unmount it first.
+/// One that was never mounted is mounted on `parents` for a moment. Symbolic
+/// links that WSL or MSYS2 made become ordinary ones.
+///
+/// HCS can't export a folder that took the place of a file of `parents`, and
+/// fails with `ERROR_DIRECTORY`.
 pub fn export_sandbox<P: AsRef<Path>>(
     sandbox: &Sandbox,
     parents: &[P],
@@ -80,56 +120,82 @@ pub fn export_sandbox<P: AsRef<Path>>(
     if parents.is_empty() {
         return Err(invalid("a sandbox is always mounted on a layer"));
     }
-    let staging = Staging::new(sandbox.vhd(), "export")?;
-    // With the storage filter attached, the parents' files look like the
-    // sandbox's own and would all be exported.
-    sandbox.with_volume(|volume| export_through(volume, &staging, parents, true, archive))
+    let layers = layer_data(parents)?;
+    let export = || -> Result<Staging> {
+        let staging = Staging::new(sandbox.vhd(), "export")?;
+        // With the storage filter attached, the parents' files look like the
+        // sandbox's own and would all be exported.
+        sandbox.with_volume(|volume| stage(volume, &staging, &layers, true))?;
+        Ok(staging)
+    };
+    let staging = match export() {
+        // It was never mounted, which also sets up what HCS looks for.
+        Err(error) if is_not_found(&error) => {
+            sandbox.mount(&layers)?.unmount()?;
+            export()?
+        }
+        staging => staging?,
+    };
+    with_backup_privileges(|| export_staged(&staging, archive))
 }
 
-fn export_through<P: AsRef<Path>>(
+/// Lets HCS export what `layer` has on top of `parents` to `staging`.
+fn stage(
     layer: &Path,
     staging: &Staging,
-    parents: &[P],
+    parents: &LayerData,
     is_writable_layer: bool,
-    archive: impl Write,
-) -> Result<ExportedLayer> {
-    let parents = to_json(&layer_data(parents)?);
+) -> Result<()> {
+    let parents = to_json(parents);
     let options = to_json(&ExportLayerOptions { is_writable_layer });
     with_backup_privileges(|| {
         computestorage::export_layer(layer, &staging.path, &parents, Some(&options))
-            .map_err(|error| error.context("HcsExportLayer failed"))?;
-        let path = staging.path.join(TOMBSTONES);
-        let tombstones = std::fs::read_to_string(&path).map_err(|error| io_error(error, &path))?;
-        let tombstones = format::parse_tombstones(&tombstones)
-            .map_err(|error| format_error(TOMBSTONES, error))?;
-
-        let mut export = Export::new(Root::open(&staging.path)?, true, archive);
-        for deleted in tombstones {
-            let path = format!("Files/{deleted}");
-            let (folder, name) = path.rsplit_once('/').expect("starts with Files/");
-            export
-                .tombstones
-                .entry(folder.to_lowercase())
-                .or_default()
-                .push(name.to_owned());
-        }
-        for entry in export.root.list(&[])? {
-            if entry.name == TOMBSTONES || entry.name.ends_with(METADATA_SUFFIX) {
-                continue;
-            }
-            if entry.is_real_dir() {
-                export.add_tree(&[&entry.name])?;
-            } else {
-                export.add(&[&entry.name])?;
-            }
-        }
-        if let Some(folder) = export.tombstones.keys().next() {
-            return Err(unexpected(format!(
-                "files were deleted from {folder}, which HcsExportLayer left out"
-            )));
-        }
-        export.finish()
+            .map_err(|error| error.context("HcsExportLayer failed"))
     })
+}
+
+/// Writes what HCS exported to `staging` to `archive`.
+fn export_staged(staging: &Staging, archive: impl Write) -> Result<ExportedLayer> {
+    let path = staging.path.join(TOMBSTONES);
+    let tombstones = std::fs::read_to_string(&path).map_err(|error| io_error(error, &path))?;
+    let tombstones =
+        format::parse_tombstones(&tombstones).map_err(|error| format_error(TOMBSTONES, error))?;
+
+    let mut export = Export::new(Root::open(&staging.path)?, true, archive);
+    // What the archive has no entries for.
+    let mut gone = HashSet::from(["files/$recycle.bin".to_owned()]);
+    for deleted in tombstones {
+        let path = format!("Files/{deleted}");
+        gone.insert(path.to_lowercase());
+        let (folder, name) = path.rsplit_once('/').expect("starts with Files/");
+        export
+            .tombstones
+            .entry(folder.to_lowercase())
+            .or_default()
+            .push(name.to_owned());
+    }
+    for entry in export.root.list(&[])? {
+        if entry.name == TOMBSTONES || entry.name.ends_with(METADATA_SUFFIX) {
+            continue;
+        }
+        if entry.is_real_dir() {
+            export.add_tree(&[&entry.name])?;
+        } else {
+            export.add(&[&entry.name])?;
+        }
+    }
+    // A deleted folder takes everything in it along.
+    let mut left_out = export.tombstones.keys();
+    if let Some(folder) = left_out.find(|folder| !format::is_gone(folder, &gone)) {
+        return Err(unexpected(format!(
+            "files were deleted from {folder}, which HcsExportLayer left out"
+        )));
+    }
+    export.finish()
+}
+
+fn has_utility_vm(layer: &Root) -> Result<bool> {
+    Ok(layer.attributes(&["UtilityVM", "Files"])?.is_some())
 }
 
 /// The file in which `HcsExportLayer` lists deleted paths.
@@ -153,7 +219,7 @@ struct Export<W: Write> {
     root: Root,
     /// Whether `root` is what `HcsExportLayer` wrote, not a base layer.
     staged: bool,
-    archive: tar::Builder<W>,
+    archive: W,
     exported: ExportedLayer,
     /// Deleted names by lowercase folder.
     tombstones: HashMap<String, Vec<String>>,
@@ -176,15 +242,19 @@ impl<W: Write> Export<W> {
         Self {
             root,
             staged,
-            archive: tar::Builder::new(archive),
+            archive,
             exported: ExportedLayer::default(),
             tombstones: HashMap::new(),
             links: HashMap::new(),
         }
     }
 
+    /// Writes the end of the archive. After an error, it isn't there.
     fn finish(mut self) -> Result<ExportedLayer> {
-        self.archive.finish().map_err(archive_error)?;
+        self.archive
+            .write_all(&[0; 1024])
+            .and_then(|()| self.archive.flush())
+            .map_err(|error| crate::error::io_error(error, "could not write the layer archive"))?;
         Ok(self.exported)
     }
 
@@ -305,9 +375,8 @@ impl<W: Write> Export<W> {
                 if path == ["Files"] || path == ["Hives"] {
                     // These two folders have the time of the export itself,
                     // so take that of a hive, which stays the same.
-                    let hive = self
-                        .root
-                        .open_relative(&["Hives", "System_Delta"], Open::Read)?;
+                    let hive = ["Hives", "System_Delta"];
+                    let hive = self.root.open_relative(&hive, Open::Read)?;
                     info.last_write_time = basic_info(&hive)?.last_write_time;
                     info.change_time = info.last_write_time;
                 }
@@ -370,14 +439,9 @@ impl<W: Write> Export<W> {
         Ok(())
     }
 
-    fn append(&mut self, entry: Entry, data: impl Read) -> Result<()> {
+    fn append(&mut self, entry: Entry, mut data: impl Read) -> Result<()> {
         let long_names = format::long_name_records(entry.name, entry.link);
-        if !entry.records.is_empty() || !long_names.is_empty() {
-            let records = entry.records.iter().chain(&long_names);
-            self.archive
-                .append_pax_extensions(records.map(|(key, value)| (key.as_str(), value.as_slice())))
-                .map_err(archive_error)?;
-        }
+        let records = [entry.records, &long_names].concat();
         let mut header = Header::new_ustar();
         header.set_entry_type(entry.kind);
         copy_name(&mut header.as_old_mut().name, entry.name);
@@ -393,12 +457,20 @@ impl<W: Write> Export<W> {
         });
         header.set_mtime(entry.mtime);
         header.set_cksum();
-        self.archive.append(&header, data).map_err(archive_error)
-    }
-}
 
-fn archive_error(error: io::Error) -> Error {
-    crate::error::io_error(error, "could not write the layer archive")
+        let mut write = || {
+            if !records.is_empty() {
+                self.archive.write_all(&pax_header(&records))?;
+            }
+            self.archive.write_all(header.as_bytes())?;
+            if io::copy(&mut data, &mut self.archive)? != entry.size {
+                return Err(io::Error::other("the file changed while it was read"));
+            }
+            let padding = entry.size.next_multiple_of(512) - entry.size;
+            self.archive.write_all(&[0; 512][..padding as usize])
+        };
+        write().map_err(|error| io_error(error, Path::new(entry.name)))
+    }
 }
 
 /// Copies as much of `name` as fits. A PAX record has the whole name when

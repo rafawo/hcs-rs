@@ -113,7 +113,7 @@ impl<R: Read + Seek> Reader<R> {
     }
 
     /// The size of the file system, which the disk can be larger than.
-    #[cfg(any(windows, feature = "pull"))]
+    #[cfg(any(windows, feature = "dkreg"))]
     pub(crate) fn size(&self) -> u64 {
         self.blocks * self.block_size
     }

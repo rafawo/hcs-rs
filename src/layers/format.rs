@@ -15,6 +15,8 @@
 // Only the tests use this off Windows.
 #![cfg_attr(not(windows), allow(dead_code))]
 
+use std::collections::HashSet;
+
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as BASE64;
 
@@ -151,6 +153,8 @@ impl WindowsMetadata {
                 core::str::from_utf8(value).map_err(|_| FormatError(format!("{key} is not UTF-8")))
             };
             match key {
+                // Leaves what the header says.
+                PAX_CREATION_TIME | "atime" | "ctime" | "mtime" if value.is_empty() => {}
                 PAX_FILE_ATTRIBUTES => {
                     let attributes = text()?
                         .parse()
@@ -270,10 +274,17 @@ pub(crate) fn parse_tombstones(text: &str) -> Result<Vec<String>, FormatError> {
         .collect())
 }
 
+/// Whether `gone` has `path` or a folder that it is in. All are lowercase.
+pub(crate) fn is_gone(path: &str, gone: &HashSet<String>) -> bool {
+    let folders = path.match_indices('/').map(|(end, _)| &path[..end]);
+    folders.chain([path]).any(|path| gone.contains(path))
+}
+
 /// A tar entry name, checked and split into components. Leading `./` and
 /// trailing `/` are dropped. Names that are empty, absolute, or contain
 /// `.`, `..`, `\` or `:` in a component are rejected, so no entry can reach
-/// outside the layer.
+/// outside the layer. So are names outside of a Windows layer's folders, as no
+/// container would see these files.
 pub(crate) fn split_name(name: &str) -> Result<Vec<&str>, FormatError> {
     let trimmed = name.trim_start_matches("./").trim_end_matches('/');
     let bad = || FormatError(format!("unsafe entry name {name:?}"));
@@ -289,6 +300,11 @@ pub(crate) fn split_name(name: &str) -> Result<Vec<&str>, FormatError> {
         {
             return Err(bad());
         }
+    }
+    if !["Files", "Hives", "UtilityVM"].contains(&components[0]) {
+        return Err(FormatError(
+            "not in Files, Hives or UtilityVM, so this is not a Windows layer".to_owned(),
+        ));
     }
     Ok(components)
 }
@@ -385,6 +401,7 @@ mod tests {
             ("MSWINDOWS.mountpoint", b"1".as_slice()),
             ("LIBARCHIVE.creationtime", b"5".as_slice()),
             ("mtime", b"7.5".as_slice()),
+            ("atime", b"".as_slice()),
             ("path", b"ignored".as_slice()),
         ];
         let meta = WindowsMetadata::from_pax(records).unwrap();
@@ -449,7 +466,9 @@ mod tests {
             "Files/./x",
             r"Files\x",
             "Files//x",
-            "a:b",
+            "Files/a:b",
+            "etc/passwd",
+            "tombstones.txt",
         ] {
             assert!(split_name(bad).is_err(), "{bad}");
         }
@@ -492,5 +511,13 @@ mod tests {
             ["a/b.txt", "c"]
         );
         assert!(parse_tombstones("Version 2.0\n").is_err());
+
+        let gone = ["files/a/b", "files/c"].map(str::to_owned).into();
+        for path in ["files/a/b", "files/a/b/c/d", "files/c/d"] {
+            assert!(is_gone(path, &gone), "{path}");
+        }
+        for path in ["files", "files/a", "files/a/bc", "files/b"] {
+            assert!(!is_gone(path, &gone), "{path}");
+        }
     }
 }

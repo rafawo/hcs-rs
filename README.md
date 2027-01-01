@@ -19,10 +19,10 @@ use hcs_rs::layers::LayerStore;
 let store = LayerStore::open(Path::new(r"C:\layers"))?;
 let image = store.pull("mcr.microsoft.com/windows/nanoserver:ltsc2025")?;
 
-let sandbox = image.create_sandbox(Path::new(r"C:\containers\one.vhdx"))?;
+let sandbox = image.layer.create_sandbox(Path::new(r"C:\containers\one.vhdx"))?;
 let container = Container::builder("one")
     .memory_mb(512)
-    .create(sandbox.mount(&image.layer_data()?)?)?;
+    .create(sandbox.mount(&image.layer.layer_data()?)?)?;
 container.start()?;
 
 let output = container.command("cmd").args(["/c", "ver"]).output()?;
@@ -82,7 +82,7 @@ These are built on the others.
 
 ## Features
 
-Only `schema` is on by default. All but `schema`, and the Linux part of `layers` and `pull`, are for Windows only.
+Only `schema` is on by default. All but `schema`, and the Linux part of `layers`, `pull` and `dkreg`, are for Windows only.
 
 | Feature | What it adds | Turns on | New dependencies |
 | --- | --- | --- | --- |
@@ -90,7 +90,8 @@ Only `schema` is on by default. All but `schema`, and the Linux part of `layers`
 | `storage` | `storage` | `schema` | virtdisk-rs |
 | `layers` | `layers`, and `layers::linux` on any OS | `storage` | tar, flate2 |
 | `cimfs` | `cimfs`, and `layers::cim`. Needs Windows Server 2022, with an update since October 2023. | `layers` | |
-| `pull` | `LayerStore::pull`, and `layers::pull_linux` on any OS | `layers` | dkreg |
+| `pull` | `LayerStore::pull`, and `layers::pull_linux` on any OS, with the system's TLS | `dkreg` | |
+| `dkreg` | What `pull` has, without a TLS library. For rustls, the program also depends on dkreg with the feature `rustls`. | `layers` | dkreg |
 | `containers` | `container` and `utility_vm` | `storage` | |
 | `images` | `wim` | `storage` | |
 | `sockets` | `sockets` | | |
@@ -117,7 +118,7 @@ Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such a
 
 ## What is tested
 
-CI runs the crate on Windows Server 2022 and 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested.
+CI runs the crate on Windows Server 2022 and 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested. Neither are images with several Windows layers, as the usual ones are too large for CI, except for a small one that the tests make from Nano Server.
 
 A few features need hardware, a Windows version or a domain that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and only the documents they write are checked:
 
@@ -218,7 +219,7 @@ Images and layers:
 
 - New feature `layers`: imports and exports Windows image layers as tar archives, without other tools. Metadata, links and streams are kept, and an archive can't write outside the layer's folder. `LayerStore` shares unpacked layers between images.
 - `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS. `LinuxLayerImport` limits how large such a disk gets, and adds the dm-verity hashes that confidential VMs need.
-- New feature `pull`: pulls Windows and Linux images from registries, and checks what is in their layers against the images' digests.
+- New feature `pull`: pulls Windows and Linux images from registries, with their configuration, and checks what is in their layers against the images' digests. The feature `dkreg` does the same without a TLS library, for programs that bring their own.
 - New feature `storage`: sets up base images, and the disks that containers and VMs write to.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
 - New feature `images`: reads, applies and captures WIM files, and installs one as a utility VM's image.

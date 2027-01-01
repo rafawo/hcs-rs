@@ -47,6 +47,10 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
             file.finish()?;
         }
 
+        // The layer's own folder, which `tar -C layer -c .` begins with.
+        if kind == EntryType::Directory && name.trim_end_matches('/') == "." {
+            continue;
+        }
         if let Some(deleted) = format::whiteout_target(&name) {
             target.delete(&deleted_path(&name, &deleted)?)?;
             continue;
@@ -56,6 +60,10 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
             EntryType::Link => {
                 target.link(&components, &split_name(utf8(&entry.target)?)?)?;
                 imported.files += 1;
+            }
+            // HCS could follow it out of the layer.
+            EntryType::Symlink if components.len() == 1 || components[0] == "Hives" => {
+                return Err(invalid(format!("{name} is a link, which HCS could follow")));
             }
             EntryType::Directory
             | EntryType::Regular
@@ -80,7 +88,10 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
                 });
             }
             other => {
-                return Err(invalid(format!("{name}: unsupported entry type {other:?}")));
+                let kind = other.as_byte().escape_ascii();
+                return Err(invalid(format!(
+                    "{name}: entries of type {kind} are not supported"
+                )));
             }
         }
     }

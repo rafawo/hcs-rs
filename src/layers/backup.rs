@@ -35,6 +35,8 @@ pub(crate) const STREAM_SPARSE_ATTRIBUTE: u32 = 8;
 
 const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
 const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+/// A symbolic link of Linux, as WSL and MSYS2 make them.
+const IO_REPARSE_TAG_LX_SYMLINK: u32 = 0xA000_001D;
 const SYMLINK_FLAG_RELATIVE: u32 = 1;
 
 /// An extended attribute.
@@ -168,7 +170,8 @@ pub(crate) fn encode_reparse_point(
 
 /// Decodes a `REPARSE_DATA_BUFFER` into its target, as the user sees it,
 /// and whether it is a mount point. Only symbolic links and mount points
-/// can be stored in a layer archive.
+/// can be stored in a layer archive, where links of Linux become ordinary
+/// ones.
 pub(crate) fn decode_reparse_point(bytes: &[u8]) -> Result<(String, bool), FormatError> {
     let bad = || FormatError("malformed reparse point".to_owned());
     let u16_at = |at: usize| {
@@ -182,6 +185,15 @@ pub(crate) fn decode_reparse_point(bytes: &[u8]) -> Result<(String, bool), Forma
     let (mount_point, names) = match tag {
         IO_REPARSE_TAG_MOUNT_POINT => (true, 16),
         IO_REPARSE_TAG_SYMLINK => (false, 20),
+        IO_REPARSE_TAG_LX_SYMLINK => {
+            // Behind a version, and with or without a null at its end.
+            let target = bytes.get(12..).ok_or_else(bad)?;
+            let target = target.split(|&byte| byte == 0).next().unwrap_or_default();
+            return match core::str::from_utf8(target) {
+                Ok(target) if !target.is_empty() => Ok((target.to_owned(), false)),
+                _ => Err(bad()),
+            };
+        }
         _ => {
             return Err(FormatError(format!(
                 "reparse tag {tag:#010x} can't be stored in a layer archive"
@@ -572,6 +584,27 @@ mod tests {
             bytes[10..12].fill(0);
             assert!(decode_reparse_point(&bytes).is_err());
         }
+    }
+
+    #[test]
+    fn links_of_linux_have_their_target_in_utf_8() {
+        let link = |target: &[u8]| {
+            let length = (4 + target.len() as u16).to_le_bytes();
+            let header = [
+                &IO_REPARSE_TAG_LX_SYMLINK.to_le_bytes()[..],
+                &length,
+                &[0; 2],
+            ];
+            let bytes = [&header.concat()[..], &2u32.to_le_bytes(), target].concat();
+            decode_reparse_point(&bytes)
+        };
+        for target in [&b"../caf\xC3\xA9"[..], b"../caf\xC3\xA9\0\0"] {
+            assert_eq!(link(target).unwrap(), ("../caf\u{e9}".to_owned(), false));
+        }
+        for bad in [&b""[..], b"\xFF"] {
+            assert!(link(bad).is_err());
+        }
+        assert!(decode_reparse_point(&IO_REPARSE_TAG_LX_SYMLINK.to_le_bytes()).is_err());
     }
 
     fn record(id: u32, attributes: u32, offset: u64, name: &str, content: &[u8]) -> Vec<u8> {

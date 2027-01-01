@@ -22,13 +22,16 @@ fn pulls_a_linux_image() {
     let folder = temp_dir("pull-linux");
     // Two at once, which want the same disks.
     let pull = || layers::pull_linux(&folder, LINUX_IMAGE).unwrap();
-    let (disks, other) = std::thread::scope(|scope| {
+    let (pulled, other) = std::thread::scope(|scope| {
         let other = scope.spawn(pull);
         (pull(), other.join().unwrap())
     });
+    println!("{} {}", pulled.image.digest(), pulled.config);
+    assert_eq!(pulled.config["config"]["Entrypoint"][0], "/pause");
+    let disks = &pulled.disks;
     println!("{disks:?}");
     assert!(!disks.is_empty());
-    assert_eq!(other, disks);
+    assert_eq!(other, pulled);
     // Nothing else is left of either.
     let left = std::fs::read_dir(&folder)
         .unwrap()
@@ -40,8 +43,8 @@ fn pulls_a_linux_image() {
 
     // Nothing to do the second time.
     let again = layers::pull_linux(&folder, LINUX_IMAGE).unwrap();
-    assert_eq!(again, disks);
-    assert_eq!(again.iter().map(modified).collect::<Vec<_>>(), times);
+    assert_eq!(again, pulled);
+    assert_eq!(disks.iter().map(modified).collect::<Vec<_>>(), times);
 
     let error = layers::pull_linux(&folder, "Not An Image").unwrap_err();
     println!("{error:#}");
@@ -53,13 +56,15 @@ fn pulls_a_linux_image() {
 fn pulls_a_windows_image() {
     let folder = temp_dir("pull-windows");
     let store = layers::LayerStore::open(&folder).unwrap();
-    let image = common::nanoserver().name().to_string();
-    let layer = store.pull(&image).unwrap();
-    assert!(layer.path().join(r"Files\Windows").is_dir());
-    assert!(layer.has_utility_vm());
+    let name = common::nanoserver().name().to_string();
+    let pulled = store.pull(&name).unwrap();
+    println!("{} {}", pulled.image.digest(), pulled.config);
+    assert_eq!(pulled.config["os"], "windows");
+    assert!(pulled.layer.path().join(r"Files\Windows").is_dir());
+    assert!(pulled.layer.has_utility_vm());
     let started = std::time::Instant::now();
-    assert_eq!(store.pull(&image).unwrap(), layer);
+    assert_eq!(store.pull(&name).unwrap(), pulled);
     println!("again: {:?}", started.elapsed());
-    store.remove(&layer).unwrap();
+    store.remove(&pulled.layer).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }

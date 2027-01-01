@@ -31,8 +31,12 @@ layers = ["storage", "dep:tar", "dep:flate2"]
 # CimFS images, and Windows layers in them. Needs Windows Server 2022, with an
 # update since October 2023.
 cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
-# Pulling images from registries into layer stores. Adds dkreg.
-pull = ["layers", "dep:dkreg"]
+# Pulling images from registries into layer stores, with the TLS of the system.
+# Adds dkreg.
+pull = ["dkreg", "dkreg?/native-tls"]
+# What `pull` has, without a TLS library. For rustls, the program also depends
+# on dkreg itself, with the feature `rustls`.
+dkreg = ["layers", "dep:dkreg", "dkreg?/oci-client"]
 # Windows containers, process isolated or in utility VMs, and the commands run
 # in them. Windows only.
 containers = [
@@ -63,7 +67,7 @@ tokio = ["dep:tokio"]
 bitflags = "2"
 base64 = { version = "0.22", optional = true }
 chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
-dkreg = { version = "0.1", optional = true }
+dkreg = { version = "0.1", default-features = false, optional = true }
 flate2 = { version = "1", optional = true }
 hex = { version = "0.4", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }

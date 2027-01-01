@@ -84,7 +84,7 @@ mod system {
     }
 }
 
-/// SHA-256 through dkreg. Only `pull` needs digests off Windows.
+/// SHA-256 through dkreg. Without it, nothing needs digests off Windows.
 #[cfg(not(windows))]
 mod system {
     use winerror_rs::Result;
