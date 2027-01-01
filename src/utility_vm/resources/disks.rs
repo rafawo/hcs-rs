@@ -72,6 +72,8 @@ impl DiskSlot {
 pub(super) struct Disks {
     controllers: Vec<u8>,
     used: BTreeSet<DiskSlot>,
+    /// The ones that had a disk before.
+    used_before: BTreeSet<DiskSlot>,
 }
 
 impl Disks {
@@ -79,6 +81,7 @@ impl Disks {
         let mut disks = Self {
             controllers: Vec::new(),
             used: BTreeSet::new(),
+            used_before: BTreeSet::new(),
         };
         for (controller, id) in (0..).zip(SCSI_CONTROLLERS) {
             if let Some(scsi) = scsi.get(id) {
@@ -92,7 +95,8 @@ impl Disks {
         disks
     }
 
-    /// Reserves the first free place, of those that were asked for.
+    /// Reserves the first free place of those that were asked for, one that
+    /// never had a disk if possible.
     fn take(&mut self, controller: Option<u8>, lun: Option<u32>) -> Result<DiskSlot> {
         let slots = self.controllers.iter().flat_map(|&controller| {
             (0..DISKS_PER_CONTROLLER).map(move |lun| DiskSlot { controller, lun })
@@ -100,7 +104,8 @@ impl Disks {
         let free = slots
             .filter(|slot| controller.is_none_or(|controller| controller == slot.controller))
             .filter(|slot| lun.is_none_or(|lun| lun == slot.lun))
-            .find(|slot| !self.used.contains(slot));
+            .filter(|slot| !self.used.contains(slot))
+            .min_by_key(|slot| self.used_before.contains(slot));
         let slot = free.ok_or_else(|| {
             Error::from_win32(ERROR_NO_MORE_ITEMS).set_detail(match (controller, lun) {
                 (None, None) => "the utility VM has no room for another disk".to_owned(),
@@ -118,6 +123,7 @@ impl Disks {
 
     pub(super) fn free(&mut self, slot: DiskSlot) {
         self.used.remove(&slot);
+        self.used_before.insert(slot);
     }
 }
 
@@ -225,11 +231,11 @@ impl Resources {
     }
 
     async fn add_disk(&mut self, path: &Path, options: &DiskOptions) -> Result<DiskSlot> {
-        let slot = self
-            .machine
-            .devices()
-            .disks
-            .take(options.controller, options.lun)?;
+        let (slot, used_before) = {
+            let disks = &mut self.machine.devices().disks;
+            let slot = disks.take(options.controller, options.lun)?;
+            (slot, disks.used_before.contains(&slot))
+        };
         self.undo.push(Undo::Disk(slot));
         self.grant_access(path)?;
         let attachment = Attachment {
@@ -240,18 +246,32 @@ impl Resources {
         let resource = slot.resource_path();
         let add = on_host(ModifyRequestType::Add, &resource, to_value(&attachment));
         let remove = on_host(ModifyRequestType::Remove, &resource, Value::Null);
-        // Linux doesn't always notice that a disk is gone, and would use the
-        // old one when another disk gets its place.
-        let unplug = (self.machine.guest == Guest::Linux).then(|| {
-            let settings = json!({ "Controller": slot.controller, "Lun": slot.lun });
-            in_guest(
-                ModifyRequestType::Remove,
-                ModifyResourceType::SCSIDevice,
-                settings,
-            )
-        });
-        self.change(&add, [Some(remove), unplug].into_iter().flatten())
-            .await?;
+        if self.machine.guest == Guest::Windows {
+            self.change(&add, [remove]).await?;
+            return Ok(slot);
+        }
+
+        // Linux looks for disks in its own time, and doesn't always notice that
+        // one is gone. It would use the old one when another gets its place. So
+        // it has to find a disk first, which its agent waits for when it gets
+        // one without a folder to mount it in, and then to let go of it.
+        let place = json!({ "Controller": slot.controller, "Lun": slot.lun });
+        let find = in_guest(
+            ModifyRequestType::Add,
+            ModifyResourceType::MappedVirtualDisk,
+            place.clone(),
+        );
+        let unplug = in_guest(
+            ModifyRequestType::Remove,
+            ModifyResourceType::SCSIDevice,
+            place,
+        );
+        if used_before {
+            // It can have found the last one again, between that and its removal.
+            // If this fails, what needs the guest next says why.
+            let _ = self.modify(&unplug).await;
+        }
+        self.change(&add, [remove, unplug, find]).await?;
         Ok(slot)
     }
 
@@ -490,6 +510,19 @@ mod tests {
         assert!(disks.take(None, Some(DISKS_PER_CONTROLLER)).is_err());
         disks.free(slot(0, 2));
         assert_eq!(disks.take(Some(0), Some(2)).unwrap(), slot(0, 2));
+    }
+
+    #[test]
+    fn places_are_used_again_last() {
+        let scsi = HashMap::from([(SCSI_CONTROLLERS[0].to_owned(), Scsi::default())]);
+        let mut disks = Disks::new(&scsi);
+        assert_eq!(disks.take(None, None).unwrap(), slot(0, 0));
+        disks.free(slot(0, 0));
+        for lun in 1..DISKS_PER_CONTROLLER {
+            assert_eq!(disks.take(None, None).unwrap(), slot(0, lun));
+        }
+        assert_eq!(disks.take(None, None).unwrap(), slot(0, 0));
+        assert!(disks.take(None, None).is_err());
     }
 
     #[test]

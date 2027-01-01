@@ -26,7 +26,7 @@ use serde_json::Value;
 use winerror_rs::{Result, codes};
 
 use super::Machine;
-use crate::computecore::{block_on, grant_vm_access, revoke_vm_access};
+use crate::computecore::{OperationFuture, block_on, grant_vm_access, revoke_vm_access};
 use crate::error::invalid;
 use crate::json::{to_json, to_value};
 use crate::schema;
@@ -127,6 +127,8 @@ enum Undo {
 pub(crate) struct Resources {
     pub(super) machine: Arc<Machine>,
     undo: Vec<Undo>,
+    /// The change that is being made, and how much of `undo` is from before it.
+    change: Option<(OperationFuture, usize)>,
 }
 
 impl Resources {
@@ -134,6 +136,7 @@ impl Resources {
         Self {
             machine,
             undo: Vec::new(),
+            change: None,
         }
     }
 
@@ -152,15 +155,28 @@ impl Resources {
         add: &ModifySettingRequest,
         remove: impl IntoIterator<Item = ModifySettingRequest>,
     ) -> Result<()> {
-        let before = self.undo.len();
+        let add = to_json(add);
+        let system = &self.machine.system;
+        let change = OperationFuture::start(|operation| system.modify_with(operation, &add, None))?;
         // Now, and not after the answer: if the caller stops waiting for it,
         // the VM changes all the same.
+        self.change = Some((change, self.undo.len()));
         self.undo.extend(remove.into_iter().map(Undo::Request));
-        let added = self.modify(add).await;
-        if added.is_err() {
+        self.finish_change().await
+    }
+
+    /// Waits for the change that is being made, if any. There is nothing to
+    /// undo if it fails.
+    async fn finish_change(&mut self) -> Result<()> {
+        let Some((change, before)) = &mut self.change else {
+            return Ok(());
+        };
+        let (result, before) = (change.await, *before);
+        self.change = None;
+        if result.is_err() {
             self.undo.truncate(before);
         }
-        added
+        result.map(drop)
     }
 
     /// Adds `settings` to the VM. `removal` is what identifies them later.
@@ -238,6 +254,8 @@ impl Resources {
     /// Removes everything, last first, even if something fails. Returns the
     /// first error. Nothing has to be removed from a VM that stopped.
     pub(crate) async fn release(&mut self) -> Result<()> {
+        // The caller stopped waiting for this one, and for its error.
+        let _ = self.finish_change().await;
         let mut result = Ok(());
         while let Some(undo) = self.undo.pop() {
             let undone = match undo {
