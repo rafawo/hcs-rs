@@ -28,7 +28,8 @@ storage = ["schema", "dep:virtdisk-rs"]
 # Native import and export of image layers as tar archives: Windows layers on
 # Windows, Linux layers on any OS. Adds tar and flate2.
 layers = ["storage", "dep:tar", "dep:flate2"]
-# CimFS images, and Windows layers in them. Windows Server 2025 only.
+# CimFS images, and Windows layers in them. Needs Windows Server 2022, with an
+# update since October 2023.
 cimfs = ["layers", "windows-sys/Wdk_System_OfflineRegistry"]
 # Pulling images from registries into layer stores. Adds dkreg.
 pull = ["layers", "dep:dkreg"]

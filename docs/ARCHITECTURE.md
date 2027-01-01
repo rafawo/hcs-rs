@@ -60,7 +60,7 @@ The code has comments where Windows is surprising. These concern more than one p
 
 Each `dll_functions!` has a unit test that compares what the documentation says about versions of Windows with the DLL that is there.
 
-GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on `windows-latest`. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
+GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on Windows Server 2022 and 2025. Where the two differ, the tests ask `common::windows_build()` and check both. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
 
 The Linux VMs need a kernel and an initrd. `scripts/linux-guest.sh <folder>` builds them with Docker, on Linux: WSL 2's kernel, and Alpine with the guest agent from hcsshim. Set `HCS_RS_LINUX_GUEST` to the folder. Without it those tests do nothing, as in the job for the minimum Rust version.
 

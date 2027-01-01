@@ -19,7 +19,7 @@ use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
 use windows_sys::Win32::System::HostComputeSystem::*;
 use windows_sys::core::{HRESULT, PCWSTR, PWSTR};
 
-static COMPUTECORE: Dll = Dll::new(
+pub(super) static COMPUTECORE: Dll = Dll::new(
     "computecore.dll",
     "the Windows Containers or Hyper-V feature (Windows 10 1809 / Server 2019 or later)",
 );

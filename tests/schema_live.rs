@@ -10,6 +10,8 @@
 
 #![cfg(all(windows, feature = "schema"))]
 
+mod common;
+
 use hcs_rs::computecore::{self, ComputeSystem};
 use hcs_rs::schema::processors::{CpuGroupConfigurations, ProcessorTopology};
 use hcs_rs::schema::requests::{service, system};
@@ -82,7 +84,8 @@ fn machine_with_newer_fields() {
             },
             processor: Processor {
                 count: 1,
-                maximum_frequency_mhz: Some(0),
+                // Windows Server 2022 refuses this, with any value.
+                maximum_frequency_mhz: (common::windows_build() >= 26100).then_some(0),
                 enable_page_shattering: Some(false),
                 ..Processor::default()
             },

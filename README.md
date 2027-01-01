@@ -89,7 +89,7 @@ Only `schema` is on by default. All but `schema`, and the Linux part of `layers`
 | `schema` | `schema` and `netschema`, and typed calls in `computenetwork` | | serde, serde_json, chrono, base64, hex |
 | `storage` | `storage` | `schema` | virtdisk-rs |
 | `layers` | `layers`, and `layers::linux` on any OS | `storage` | tar, flate2 |
-| `cimfs` | `cimfs`, and `layers::cim`. Needs Windows Server 2025. | `layers` | |
+| `cimfs` | `cimfs`, and `layers::cim`. Needs Windows Server 2022, with an update since October 2023. | `layers` | |
 | `pull` | `LayerStore::pull`, and `layers::pull_linux` on any OS | `layers` | dkreg |
 | `containers` | `container` and `utility_vm` | `storage` | |
 | `images` | `wim` | `storage` | |
@@ -117,7 +117,7 @@ Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such a
 
 ## What is tested
 
-CI runs the crate on Windows Server 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested.
+CI runs the crate on Windows Server 2022 and 2025, with real containers, Windows and Linux VMs, networks, and images from registries. Older versions of Windows aren't tested.
 
 A few features need hardware, a Windows version or a domain that CI doesn't have. They do what [hcsshim](https://github.com/microsoft/hcsshim) does (version 0.16.0-rc.1, which the rest of the crate was compared with too), and only the documents they write are checked:
 
@@ -209,7 +209,7 @@ Images and layers:
 
 Project:
 
-- Tests run on Linux, and on Windows with real containers and VMs. CI also checks formatting, clippy, the documentation and the minimum Rust version.
+- Tests run on Linux, and on Windows Server 2022 and 2025 with real containers and VMs. CI also checks formatting, clippy, the documentation and the minimum Rust version.
 - Dependencies are current. winapi and widestring are gone.
 - MIT OR Apache-2.0 in the manifest, as the license files say.
 

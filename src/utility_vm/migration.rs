@@ -13,7 +13,7 @@ use std::os::windows::io::AsSocket;
 use winerror_rs::Result;
 
 use super::{UtilityVm, UtilityVmBuilder};
-use crate::computecore::{LIVE_MIGRATION_SOCKET, OperationFuture, block_on};
+use crate::computecore::{ComputeSystem, LIVE_MIGRATION_SOCKET, OperationFuture, block_on};
 use crate::error::unexpected;
 use crate::json::to_json;
 use crate::schema::migration::{
@@ -95,6 +95,8 @@ impl UtilityVm {
     /// Prepares the VM as [`prepare_migration`](Self::prepare_migration)
     /// does.
     pub async fn prepare_migration_async(&self) -> Result<CompatibilityInfo> {
+        // An older HCS doesn't know the query either, and doesn't say so.
+        ComputeSystem::require_live_migration()?;
         const QUERY: &str = "CompatibilityInfo";
         let query = format!(r#"{{"Queries":{{"{QUERY}":null}}}}"#);
         let properties = self.system().properties_async(Some(&query)).await?;

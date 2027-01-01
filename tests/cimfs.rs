@@ -12,9 +12,11 @@
 
 mod common;
 
+use std::fs::File;
 use std::io::Write;
-use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::os::windows::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use common::{nanoserver, temp_dir};
 use hcs_rs::cimfs::{
@@ -208,7 +210,25 @@ fn run(folder: &Path, name: &str, commands: &[&str]) -> Vec<String> {
         .collect();
     container.close().unwrap();
     image.dismount().unwrap();
+    wait_until_unused(folder);
     outputs
+}
+
+/// Windows Server 2022 uses an image for a moment after it was dismounted, and
+/// can use it for good if it's mounted again meanwhile.
+fn wait_until_unused(images: &Path) {
+    const DELETE: u32 = 0x10000;
+    let in_use = |path: PathBuf| File::options().access_mode(DELETE).open(path).is_err();
+    let any_in_use = || {
+        let mut files = std::fs::read_dir(images).unwrap();
+        files.any(|file| in_use(file.unwrap().path()))
+    };
+    let start = Instant::now();
+    while any_in_use() {
+        assert!(start.elapsed() < Duration::from_secs(20), "still in use");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    println!("unused after {:?}", start.elapsed());
 }
 
 /// Nano Server and a layer with changed files and registry, from images.
@@ -251,6 +271,7 @@ fn runs_containers_from_images() {
     assert!(imported.files > 1000);
     let imported = cim::import_layer(&images, "top.cim", Some("base.cim"), change.as_slice());
     println!("{:?}", imported.unwrap());
+    wait_until_unused(&images);
 
     let commands = [
         "ver",
@@ -272,6 +293,8 @@ fn runs_containers_from_images() {
     assert_eq!(outputs[3], "");
     assert_eq!(outputs[4], "written");
 
+    remove_image(&images, "top.cim").unwrap();
+    remove_image(&images, "base.cim").unwrap();
     store.remove(&base).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }

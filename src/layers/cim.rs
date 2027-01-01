@@ -33,7 +33,8 @@
 //! # }
 //! ```
 //!
-//! Needs Windows Server 2025. Utility VMs can't boot from these layers.
+//! Needs a Windows that has CimFS, see [`cimfs`](crate::cimfs). Utility VMs
+//! can't boot from these layers.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -44,6 +45,7 @@ use std::rc::Rc;
 
 use windows_sys::Wdk::System::OfflineRegistry::ORHKEY;
 use windows_sys::Win32::Foundation::WIN32_ERROR;
+use windows_sys::Win32::Storage::FileSystem::{COPY_FILE_NO_BUFFERING, CopyFileExW};
 use windows_sys::core::PCWSTR;
 use winerror_rs::{Error, Result, codes};
 
@@ -216,18 +218,34 @@ impl Target for CimLayer<'_> {
     }
 }
 
+/// Copies a file of a mounted image, past the cache: Windows Server 2022 would
+/// keep the image in use for a while after it's dismounted.
+fn copy_uncached(from: &Path, to: &Path) -> Result<()> {
+    let (from_arg, to_arg) = (WideArg::path(from)?, WideArg::path(to)?);
+    // SAFETY: the paths live across the call, and there is no callback.
+    let copied = unsafe {
+        CopyFileExW(
+            from_arg.as_ptr(),
+            to_arg.as_ptr(),
+            None,
+            core::ptr::null(),
+            core::ptr::null_mut(),
+            COPY_FILE_NO_BUFFERING,
+        )
+    };
+    match copied {
+        0 => Err(Error::from_last_error().context(from.display())),
+        _ => Ok(()),
+    }
+}
+
 /// The registry hive `name` of the layers in `images`, the topmost first.
 /// Only the layers that change a hive have one.
 fn copy_hive(images: &[MountedImage], name: &str, to: &Path) -> Result<()> {
-    let copy = |image: &MountedImage| {
-        let source = image.path().join(name);
-        std::fs::copy(&source, to).map_err(|error| (error, source))
-    };
     for image in images {
-        match copy(image) {
-            Ok(_) => return Ok(()),
-            Err((error, _)) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err((error, source)) => return Err(io_error(error, &source)),
+        match copy_uncached(&image.path().join(name), to) {
+            Err(error) if is_not_found(&error) => {}
+            result => return result,
         }
     }
     Err(Error::with_detail(

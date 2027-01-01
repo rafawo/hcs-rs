@@ -62,6 +62,9 @@ impl Process {
     options_call!(
         /// Sends the process a signal. `options` is a `SignalProcessOptions`
         /// document, such as `{"Signal": "CtrlC"}`.
+        ///
+        /// In a process-isolated container, signals only reach a process without
+        /// a console. For one with a console, this does nothing and succeeds.
         signal,
         signal_with,
         signal_async,

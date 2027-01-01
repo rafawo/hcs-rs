@@ -251,19 +251,44 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     let vm = UtilityVm::windows(&id, &top.utility_vm().unwrap(), &scratch);
     let vm = vm.create().unwrap();
     vm.start().unwrap();
-    let start = |name: &str, build: &dyn Fn(ContainerBuilder) -> ContainerBuilder| {
+    type Build<'a> = &'a dyn Fn(ContainerBuilder) -> ContainerBuilder;
+    let start = |name: &str, build: Build| -> hcs_rs::Result<Container> {
         let sandbox = top.create_sandbox(&dir.join(name).with_extension("vhdx"));
         let builder = build(Container::builder(&format!("{id}-{name}")));
         let layers = top.layer_data().unwrap();
-        let container = builder.create_in(&vm, &sandbox.unwrap(), &layers).unwrap();
-        container.start().unwrap();
-        container
+        let container = builder.create_in(&vm, &sandbox.unwrap(), &layers)?;
+        container.start()?;
+        Ok(container)
     };
+
+    // A program on the host connects to one in the container.
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    socket::copy_program(&shared);
+    vm.set_socket_service(socket::SERVICE, &socket::config())
+        .unwrap();
+    let listening = start("socket", &|builder| {
+        builder.map_directory(&shared, r"C:\test", true)
+    });
+    let listening = listening.unwrap();
+    socket::check(&listening);
+    listening.close().unwrap();
+    vm.remove_socket_service(socket::SERVICE).unwrap();
+
+    let host_process = start("host-process", &|builder| builder.host_process());
+    if common::windows_build() < 26100 {
+        // The agent in this image is too old for them.
+        let error = host_process.unwrap_err();
+        assert_eq!(error.code(), codes::HCS_E_INVALID_JSON);
+        vm.close().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        return;
+    }
 
     // The image's files are in a folder of the VM. The container runs for as
     // long as this process does, which waits for its input. Without an output,
     // it would end at once.
-    let host_process = start("host-process", &|builder| builder.host_process());
+    let host_process = host_process.unwrap();
     let first = host_process.command("cmd").stdin(Stdio::Piped);
     let first = first.stdout(Stdio::Piped).stderr(Stdio::Piped);
     let mut first = first.spawn().unwrap();
@@ -287,22 +312,10 @@ fn runs_host_processes_and_sockets_in_a_vm() {
             *root = Some(r"C:\files".to_owned());
         })
     });
+    let elsewhere = elsewhere.unwrap();
     let look = r"/c if exist C:\files\Windows\System32\cmd.exe echo files";
     assert_eq!(run(&elsewhere, look), "files");
     elsewhere.close().unwrap();
-
-    // A program on the host connects to one in the container.
-    let shared = dir.join("shared");
-    std::fs::create_dir(&shared).unwrap();
-    socket::copy_program(&shared);
-    vm.set_socket_service(socket::SERVICE, &socket::config())
-        .unwrap();
-    let listening = start("socket", &|builder| {
-        builder.map_directory(&shared, r"C:\test", true)
-    });
-    socket::check(&listening);
-    listening.close().unwrap();
-    vm.remove_socket_service(socket::SERVICE).unwrap();
 
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
@@ -1181,7 +1194,8 @@ fn saves_and_restores_a_windows_vm() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Moves a Linux VM to another one, on the same host.
+/// Moves a Linux VM to another one, on the same host. Windows Server 2022
+/// can't.
 #[cfg(feature = "guest")]
 #[test]
 fn migrates_a_running_vm() {
@@ -1206,7 +1220,13 @@ fn migrates_a_running_vm() {
     let before = count(&guest);
 
     // On another host, this and the connection would go over the network.
-    let info = source.prepare_migration().unwrap();
+    let info = source.prepare_migration();
+    if common::windows_build() < 26100 {
+        assert_eq!(info.unwrap_err().code(), codes::ERROR_PROC_NOT_FOUND);
+        source.close().unwrap();
+        return;
+    }
+    let info = info.unwrap();
     let info = serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
     let destination = describe("destination")
         .migrated_from(info)

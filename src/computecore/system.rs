@@ -368,6 +368,12 @@ impl ComputeSystem {
         handle
     );
 
+    /// Fails if this version of Windows has no live migration.
+    #[cfg(feature = "containers")]
+    pub(crate) fn require_live_migration() -> Result<()> {
+        ffi::COMPUTECORE.require("HcsInitializeLiveMigrationOnSource")
+    }
+
     options_call!(
         /// Prepares a running VM to migrate to another host. `options` is a
         /// `MigrationInitializeOptions` document. Not in Microsoft's
