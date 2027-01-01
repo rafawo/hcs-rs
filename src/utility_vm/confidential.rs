@@ -492,11 +492,11 @@ mod tests {
     #[test]
     fn describes_a_windows_vm() {
         let files = ConfidentialWindowsFiles {
-            guest_state: Path::new("state"),
-            boot: Path::new("boot"),
-            image: Path::new("image"),
-            scratch: Path::new("scratch"),
-            empty_folder: Path::new("empty"),
+            guest_state: Path::new(r"C:\vm\state"),
+            boot: Path::new(r"C:\vm\boot"),
+            image: Path::new(r"C:\vm\image"),
+            scratch: Path::new(r"C:\vm\scratch"),
+            empty_folder: Path::new(r"C:\vm\empty"),
         };
         let builder = UtilityVm::confidential_windows("vm", &files, &policy())
             .isolation_type(IsolationType::GuestStateOnly);
@@ -515,7 +515,10 @@ mod tests {
         assert_eq!(document["Version"], json!({ "Major": 12, "Minor": 0 }));
         assert_eq!(document["GuestState"]["GuestStateFileType"], "BlockStorage");
         let disks = &document["Devices"]["Scsi"][SCSI_CONTROLLER]["Attachments"];
-        for (number, path) in ["scratch", "boot", "image"].into_iter().enumerate() {
+        for (number, path) in [r"C:\vm\scratch", r"C:\vm\boot", r"C:\vm\image"]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(disks[number.to_string()]["Path"], path);
         }
         assert_eq!(disks["0"]["ReadOnly"], false);
