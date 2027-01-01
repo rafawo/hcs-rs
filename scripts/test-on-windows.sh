@@ -10,6 +10,13 @@ set -uo pipefail
 minutes=${TEST_MINUTES:-14}
 log=${TEST_LOG:-$(mktemp)}
 
+# GitHub's Windows images start KtlLogger, a driver of Azure Service Fabric.
+# When a container ends, it sometimes reads through a null pointer, and then
+# Windows crashes and the machine is lost without a log. No test needs it.
+if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+  sc.exe stop KtlLogger
+fi
+
 cargo test "$@" >"$log" 2>&1 &
 tests=$!
 tail -n +1 -f "$log" &
