@@ -58,15 +58,37 @@ dll_functions! {
     fn CimDeletePath(image: ImageHandle, path: PCWSTR) -> HRESULT;
     fn CimCreateHardLink(image: ImageHandle, new: PCWSTR, existing: PCWSTR) -> HRESULT;
     fn CimCreateAlternateStream(image: ImageHandle, path: PCWSTR, size: u64, stream: *mut StreamHandle) -> HRESULT;
+    fn CimMergeMountImage(count: u32, paths: *const CimfsImagePath, flags: u32, volume: *const GUID) -> HRESULT;
+
+    // Windows Server 2025 has this, Windows Server 2022 doesn't.
+    fn CimCreateImage2(path: PCWSTR, flags: u32, existing: PCWSTR, new: PCWSTR, image: *mut ImageHandle) -> HRESULT;
 
     // Newer than Windows Server 2025.
-    fn CimCreateImage2(path: PCWSTR, flags: u32, existing: PCWSTR, new: PCWSTR, image: *mut ImageHandle) -> HRESULT;
     fn CimAddFsToMergedImage2(image: ImageHandle, path: PCWSTR, flags: u32) -> HRESULT;
-    fn CimMergeMountImage(count: u32, paths: *const CimfsImagePath, flags: u32, volume: *const GUID) -> HRESULT;
     fn CimMountVerifiedImage(path: PCWSTR, name: PCWSTR, flags: u32, volume: *const GUID, hash_size: u16, hash: *const u8) -> HRESULT;
     fn CimMergeMountVerifiedImage(count: u32, paths: *const CimfsImagePath, flags: u32, volume: *const GUID, hash_size: u16, hash: *const u8) -> HRESULT;
     fn CimTombstoneFile(image: ImageHandle, path: PCWSTR) -> HRESULT;
     fn CimCreateMergeLink(image: ImageHandle, new: PCWSTR, existing: PCWSTR) -> HRESULT;
     fn CimSealImage(path: PCWSTR, hash_size: *mut u64, header_size: *mut u64, hash: *mut u8) -> HRESULT;
     fn CimGetVerificationInformation(path: PCWSTR, sealed: *mut u32, hash_size: *mut u64, signature_size: *mut u64, header_size: *mut u64, hash: *mut u8, signature: *mut u8) -> HRESULT;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        let newer = [
+            ("CimAddFsToMergedImage2", None),
+            ("CimCreateImage2", Some(26100)),
+            ("CimCreateMergeLink", None),
+            ("CimGetVerificationInformation", None),
+            ("CimMergeMountVerifiedImage", None),
+            ("CimMountVerifiedImage", None),
+            ("CimSealImage", None),
+            ("CimTombstoneFile", None),
+        ];
+        CIMFS.check_versions(&[UNDECLARED], &newer);
+    }
 }

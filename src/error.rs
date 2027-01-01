@@ -27,6 +27,16 @@ pub(crate) fn unexpected(detail: impl Into<String>) -> Error {
     Error::with_detail(codes::E_UNEXPECTED, detail.into())
 }
 
+/// An error's code in a document of HCS, or from a guest's agent. They write
+/// HCS's own codes as Windows' other functions do: 0xC0370107, where HCS's
+/// functions return `HCS_E_TERMINATED`, 0x80370107.
+pub(crate) fn from_document(code: i32) -> HResult {
+    HResult::from(match code as u32 {
+        other @ 0xC037_0000..=0xC037_FFFF => (other & !0x4000_0000) as i32,
+        _ => code,
+    })
+}
+
 /// Whether a file, or the folder that it would be in, doesn't exist.
 pub(crate) fn is_not_found(error: &Error) -> bool {
     [codes::ERROR_FILE_NOT_FOUND, codes::ERROR_PATH_NOT_FOUND].contains(&error.code())

@@ -43,6 +43,7 @@ system.set_callback(EventOptions::empty(), |event| {
     }
 })?;
 system.shutdown(None)?;
+system.wait_for_exit(None)?;
 # Ok::<(), hcs_rs::Error>(())
 ```
 
@@ -50,7 +51,7 @@ The [documentation](https://docs.rs/hcs-rs) of each module has more.
 
 ## Modules
 
-These wrap a Windows API. The first four have a Rust counterpart for every function of their DLL. The C declarations are private to the crate.
+These wrap a Windows API. The first four have a Rust counterpart for every function of their DLL, except for three of computecore.dll that closures replace. The C declarations are private to the crate.
 
 | Module | Windows API | DLL |
 | --- | --- | --- |
@@ -98,7 +99,7 @@ Only `schema` is on by default. All but `schema`, and the Linux part of `layers`
 | `async` | futures-io's `AsyncRead` and `AsyncWrite` for pipes and sockets | | futures-io |
 | `tokio` | tokio's `AsyncRead` and `AsyncWrite` for pipes and sockets | | tokio |
 
-Awaiting HCS calls needs neither `async` nor `tokio`: every call that takes time has an `*_async` form, which works with any runtime.
+Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such as starting a container or a process, or waiting for its exit, has an `*_async` form, which works with any runtime. Calls for layers, storage and networks only block, as in Windows.
 
 ## Good to know
 
@@ -125,6 +126,8 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 - Confidential VMs (`utility_vm::confidential`).
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
+
+These wrap functions of Windows that no test calls: `Operation::add_resource`, `submit_wer_report`, and `ComputeSystem::cancel_live_migration`, which Windows Server 2025 doesn't have yet.
 
 [docs/ARCHITECTURE.md](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md) says how the crate is built and tested.
 
@@ -167,9 +170,9 @@ Breaking changes:
 
 The wrappers:
 
-- Every function of computecore.dll, computenetwork.dll, computestorage.dll and vmdevicehost.dll is wrapped, also those for live migration that Microsoft's reference doesn't have yet.
+- Every function of computecore.dll, computenetwork.dll, computestorage.dll and vmdevicehost.dll is wrapped, also those for live migration that Microsoft's reference doesn't have yet. Closures replace the three functions that set an operation's callback and context.
 - The DLLs are loaded at run time, so a program starts on any Windows. Calling a function that isn't there is an error.
-- Every call that takes time can be awaited (`*_async`), with any runtime. So can the exit of a compute system or process.
+- Every call that HCS answers later can be awaited (`*_async`), with any runtime. So can the exit of a compute system or process.
 - A text or a path with a NUL character in it is an error. Windows would use only the part before it.
 - `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits.
 - New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s.

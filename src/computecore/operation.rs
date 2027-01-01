@@ -16,8 +16,8 @@ use std::os::windows::io::{
     AsRawHandle, AsRawSocket, BorrowedHandle, BorrowedSocket, FromRawHandle, OwnedHandle,
 };
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{HANDLE, INVALID_HANDLE_VALUE};
@@ -28,8 +28,6 @@ use winerror_rs::{Error, Result, codes};
 use super::event::{Event, EventContext, event_callback, register_callback};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::pipe::{PipeReader, PipeWriter};
-use super::process::Process;
-use super::system::ComputeSystem;
 use crate::handle::{Borrowed, RawHcsHandle};
 use crate::sync::{Registration, Registry, lock};
 
@@ -71,9 +69,14 @@ pub enum OperationType {
     ModifyProcess,
     /// `HcsCrashComputeSystem`.
     Crash,
+    /// A step of a live migration.
+    LiveMigration,
     /// A value this crate doesn't know.
     Other(i32),
 }
+
+/// Of Microsoft's newer headers.
+const LIVE_MIGRATION: HCS_OPERATION_TYPE = 19;
 
 impl OperationType {
     fn from_raw(value: HCS_OPERATION_TYPE) -> Self {
@@ -95,6 +98,7 @@ impl OperationType {
             HcsOperationTypeGetProcessProperties => Self::GetProcessProperties,
             HcsOperationTypeModifyProcess => Self::ModifyProcess,
             HcsOperationTypeCrash => Self::Crash,
+            LIVE_MIGRATION => Self::LiveMigration,
             other => Self::Other(other),
         }
     }
@@ -112,12 +116,18 @@ pub enum ResourceType {
 
 /// The process a [`ComputeSystem::create_process`] call started, or that
 /// [`Process::info`] describes.
+///
+/// [`ComputeSystem::create_process`]: super::ComputeSystem::create_process
+/// [`Process::info`]: super::Process::info
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct ProcessInfo {
     /// The process ID inside the compute system.
     pub process_id: u32,
     /// The write end of the process's standard input, if it was requested
-    /// with `CreateStdInPipe`.
+    /// with `CreateStdInPipe`. HCS has a handle to it too, so closing this one
+    /// doesn't end the process's input:
+    /// [`Process::close_stdin`](super::Process::close_stdin) does.
     pub stdin: Option<PipeWriter>,
     /// The read end of the process's standard output, if it was requested
     /// with `CreateStdOutPipe`.
@@ -128,11 +138,12 @@ pub struct ProcessInfo {
 }
 
 impl ProcessInfo {
+    /// What HCS returned about a process.
     fn from_raw(info: &HCS_PROCESS_INFORMATION) -> Self {
         let own = |handle: HANDLE| {
             // SAFETY: HCS hands the caller new pipe handles, which the caller
-            // must close; null or INVALID_HANDLE_VALUE means the pipe wasn't
-            // requested.
+            // must close, and only once for a call; null or
+            // INVALID_HANDLE_VALUE means the pipe wasn't requested.
             (!handle.is_null() && handle != INVALID_HANDLE_VALUE)
                 .then(|| unsafe { OwnedHandle::from_raw_handle(handle) })
         };
@@ -146,7 +157,7 @@ impl ProcessInfo {
 }
 
 /// A completion callback, which runs once.
-type Completion = Mutex<Option<Box<dyn FnOnce(&Operation) + Send + 'static>>>;
+type Completion = Mutex<Option<Box<dyn FnOnce() + Send + 'static>>>;
 
 /// The completion callbacks that HCS may still call.
 static COMPLETIONS: Registry<Completion> = Registry::new();
@@ -155,6 +166,90 @@ static COMPLETIONS: Registry<Completion> = Registry::new();
 enum Callback {
     Completion(Registration<Completion>),
     Notifications(Registration<EventContext>),
+}
+
+impl Callback {
+    fn context(&self) -> *const c_void {
+        match self {
+            Self::Completion(registration) => registration.context(),
+            Self::Notifications(registration) => registration.context(),
+        }
+    }
+}
+
+/// What an operation shares with its callback, and with the view of itself that
+/// the callback gets. HCS's handles can be used from any thread.
+struct State {
+    /// Null until HCS created the operation.
+    handle: AtomicPtr<c_void>,
+    /// Whether it has a callback, and so can start only one call.
+    has_callback: bool,
+    /// Whether HCS took a call on it.
+    started: AtomicBool,
+    callbacks: Mutex<Callbacks>,
+}
+
+/// HCS may call back while another thread drops the operation. So that the
+/// callback never uses a closed handle, whichever of the two ends last closes
+/// it.
+#[derive(Default)]
+struct Callbacks {
+    running: usize,
+    dropped: bool,
+}
+
+impl State {
+    fn new(handle: HCS_OPERATION, has_callback: bool) -> Arc<Self> {
+        Arc::new(Self {
+            handle: AtomicPtr::new(handle),
+            has_callback,
+            started: AtomicBool::new(false),
+            callbacks: Mutex::default(),
+        })
+    }
+
+    /// Calls `callback` with the operation, unless that was dropped already.
+    fn call(self: &Arc<Self>, callback: impl FnOnce(&Operation)) {
+        {
+            let mut callbacks = lock(&self.callbacks);
+            if callbacks.dropped {
+                return;
+            }
+            callbacks.running += 1;
+        }
+        let operation = Operation {
+            state: Arc::clone(self),
+            owned: false,
+            callback: None,
+        };
+        let _ = catch_unwind(AssertUnwindSafe(|| callback(&operation)));
+        let close = {
+            let mut callbacks = lock(&self.callbacks);
+            callbacks.running -= 1;
+            callbacks.dropped && callbacks.running == 0
+        };
+        if close {
+            self.close();
+        }
+    }
+
+    /// Closes the handle, unless a callback is using it: then that closes it.
+    fn drop_operation(&self) {
+        let close = {
+            let mut callbacks = lock(&self.callbacks);
+            callbacks.dropped = true;
+            callbacks.running == 0
+        };
+        if close {
+            self.close();
+        }
+    }
+
+    fn close(&self) {
+        // SAFETY: the handle is open, and nobody uses it any more. HCS allows
+        // this in the operation's own callback too.
+        let _ = unsafe { ffi::HcsCloseOperation(self.handle.load(Ordering::Acquire)) };
+    }
 }
 
 /// Tracks one asynchronous HCS call: its progress, its result document, and
@@ -188,25 +283,18 @@ enum Callback {
 /// An operation with a callback can start only one call. Without a
 /// callback, it can be reused once the previous call completes.
 pub struct Operation {
-    handle: HCS_OPERATION,
+    state: Arc<State>,
     /// Whether to close the handle.
     owned: bool,
+    /// What HCS calls, until this is dropped.
     callback: Option<Callback>,
-    /// Whether HCS took a call on it.
-    started: AtomicBool,
 }
-
-// SAFETY: HCS operation handles can be used from any thread, and the
-// callbacks are `Send`.
-unsafe impl Send for Operation {}
-// SAFETY: as above; every `&self` method is a thread-safe HCS call.
-unsafe impl Sync for Operation {}
 
 impl fmt::Debug for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Operation")
-            .field("handle", &self.handle)
-            .field("callback", &self.callback.is_some())
+            .field("handle", &self.as_raw())
+            .field("callback", &self.state.has_callback)
             .finish()
     }
 }
@@ -214,9 +302,10 @@ impl fmt::Debug for Operation {
 impl Operation {
     /// Creates an operation to wait on with [`wait`](Self::wait).
     pub fn new() -> Result<Self> {
-        // SAFETY: no context and no callback.
-        let handle = unsafe { ffi::HcsCreateOperation(core::ptr::null(), None) }?;
-        Self::created(handle, None)
+        Self::created(State::new(core::ptr::null_mut(), false), None, |_| {
+            // SAFETY: no context and no callback.
+            unsafe { ffi::HcsCreateOperation(core::ptr::null(), None) }
+        })
     }
 
     /// Creates an operation that calls `callback` once, on an HCS thread,
@@ -226,71 +315,99 @@ impl Operation {
     where
         F: FnOnce(&Operation) + Send + 'static,
     {
-        let completion = COMPLETIONS.register(Mutex::new(Some(Box::new(callback))));
-        // SAFETY: the context is a registry key, not a pointer; a late call
-        // with it is ignored.
-        let handle =
-            unsafe { ffi::HcsCreateOperation(completion.context(), Some(completion_callback)) }?;
-        // On failure, `completion` is dropped and unregistered.
-        Self::created(handle, Some(Callback::Completion(completion)))
+        let state = State::new(core::ptr::null_mut(), true);
+        let called = Arc::clone(&state);
+        let completion = Box::new(move || called.call(callback));
+        let completion = COMPLETIONS.register(Mutex::new(Some(completion)));
+        Self::created(state, Some(Callback::Completion(completion)), |context| {
+            // SAFETY: the context is a registry key, not a pointer; a late call
+            // with it is ignored.
+            unsafe { ffi::HcsCreateOperation(context, Some(completion_callback)) }
+        })
     }
 
     /// Creates an operation that reports its events to `callback`: its
-    /// completion ([`EventKind::OperationCallback`](super::EventKind)) and,
-    /// with `progress`, progress updates along the way. Calls to `callback`
-    /// come from HCS threads, one at a time. A panic in it is caught and
-    /// ignored. Added in Windows Server 2022.
+    /// completion ([`EventKind::OperationCallback`]) and, with `progress`,
+    /// also how far the call is ([`EventKind::OperationProgress`]). The
+    /// callback gets the operation too, and can read the result with
+    /// [`result`](Self::result) on completion. Calls to it come from HCS
+    /// threads, one at a time. A panic in it is caught and ignored. Windows
+    /// Server 2025 has this, Windows Server 2022 doesn't.
     ///
     /// The callback is dropped after the completion event, or with the
     /// operation. Any event after that is ignored.
-    pub fn with_notifications<F>(progress: bool, callback: F) -> Result<Self>
+    ///
+    /// [`EventKind::OperationCallback`]: super::EventKind::OperationCallback
+    /// [`EventKind::OperationProgress`]: super::EventKind::OperationProgress
+    pub fn with_notifications<F>(progress: bool, mut callback: F) -> Result<Self>
     where
-        F: FnMut(&Event<'_>) + Send + 'static,
+        F: FnMut(&Operation, &Event) + Send + 'static,
     {
         let options = if progress {
             HcsOperationOptionProgressUpdate
         } else {
             HcsOperationOptionNone
         };
-        let events = register_callback(callback, true);
-        // SAFETY: the context is a registry key, not a pointer; a late
-        // event with it is ignored.
-        let handle = unsafe {
-            ffi::HcsCreateOperationWithNotifications(
-                options,
-                events.context(),
-                Some(event_callback),
-            )
-        }?;
-        // On failure, `events` is dropped and unregistered.
-        Self::created(handle, Some(Callback::Notifications(events)))
+        let state = State::new(core::ptr::null_mut(), true);
+        let called = Arc::clone(&state);
+        let events = register_callback(
+            move |event| called.call(|operation| callback(operation, event)),
+            true,
+        );
+        Self::created(state, Some(Callback::Notifications(events)), |context| {
+            // SAFETY: the context is a registry key, not a pointer; a late
+            // event with it is ignored.
+            unsafe {
+                ffi::HcsCreateOperationWithNotifications(options, context, Some(event_callback))
+            }
+        })
     }
 
-    fn created(handle: HCS_OPERATION, callback: Option<Callback>) -> Result<Self> {
+    /// Creates the operation with `create`, which gets the context to pass. If
+    /// that fails, the callback is dropped and unregistered.
+    fn created(
+        state: Arc<State>,
+        callback: Option<Callback>,
+        create: impl FnOnce(*const c_void) -> Result<HCS_OPERATION>,
+    ) -> Result<Self> {
+        let handle = create(
+            callback
+                .as_ref()
+                .map_or(core::ptr::null(), Callback::context),
+        )?;
         if handle.is_null() {
             return Err(ffi::null_handle("HcsCreateOperation"));
         }
+        state.handle.store(handle, Ordering::Release);
         Ok(Self {
-            handle,
+            state,
             owned: true,
             callback,
-            started: AtomicBool::new(false),
         })
     }
 
     /// Starts the operation with `call`, one HCS call that takes its handle.
     /// With a callback, an operation starts only once.
     pub(crate) fn run(&self, call: impl FnOnce(HCS_OPERATION) -> Result<HRESULT>) -> Result<()> {
-        if self.started.swap(true, Ordering::AcqRel) && self.callback.is_some() {
+        let state = &self.state;
+        if state.started.swap(true, Ordering::AcqRel) && state.has_callback {
             return Err(Error::with_detail(
                 codes::HCS_E_OPERATION_ALREADY_STARTED,
                 "an operation with a callback can start only one call",
             ));
         }
-        let result = call(self.handle).and_then(check);
+        let result = call(self.as_raw()).and_then(|hresult| {
+            check(hresult).or_else(|_| {
+                // HCS may say why it refused the call.
+                let mut document = LocalString::new();
+                // SAFETY: as in `result`.
+                let _ = unsafe { ffi::HcsGetOperationResult(self.as_raw(), &mut document.0) };
+                check_with_document(hresult, &document).map(drop)
+            })
+        });
         if result.is_err() {
-            // HCS refused the call, so it has nothing to report.
-            self.started.store(false, Ordering::Release);
+            // It has nothing to report, so the next call can use the operation.
+            state.started.store(false, Ordering::Release);
         }
         result
     }
@@ -299,7 +416,7 @@ impl Operation {
     /// before that.
     pub fn id(&self) -> Result<Option<u64>> {
         // SAFETY: the handle is open.
-        let id = unsafe { ffi::HcsGetOperationId(self.handle) }?;
+        let id = unsafe { ffi::HcsGetOperationId(self.as_raw()) }?;
         Ok((id != u64::MAX).then_some(id))
     }
 
@@ -307,20 +424,22 @@ impl Operation {
     pub fn operation_type(&self) -> Result<OperationType> {
         // SAFETY: the handle is open.
         Ok(OperationType::from_raw(unsafe {
-            ffi::HcsGetOperationType(self.handle)
+            ffi::HcsGetOperationType(self.as_raw())
         }?))
     }
 
     /// The properties of the operation, as a JSON document, such as its
     /// progress. `options` says which ones. Not in Microsoft's reference;
-    /// only newer Windows versions have it.
+    /// Windows Server 2022 doesn't have it. Windows Server 2025 fails with
+    /// `HCS_E_INVALID_STATE` for the calls that this crate's tests make, so it
+    /// isn't known which calls have any.
     pub fn properties(&self, options: Option<&str>) -> Result<String> {
-        let options = WideArg::optional(options)?;
+        let options = WideArg::new(options.unwrap_or("{}"))?;
         let mut document = LocalString::new();
-        // SAFETY: the handle is open, `options` is null or NUL-terminated,
-        // and `document` receives a string HCS allocates.
+        // SAFETY: the handle is open, `options` is NUL-terminated, and
+        // `document` receives a string HCS allocates.
         let hresult = unsafe {
-            ffi::HcsGetOperationProperties(self.handle, options.as_ptr(), &mut document.0)
+            ffi::HcsGetOperationProperties(self.as_raw(), options.as_ptr(), &mut document.0)
         }?;
         check_with_document(hresult, &document)
     }
@@ -332,18 +451,19 @@ impl Operation {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS
         // allocates.
-        let hresult = unsafe { ffi::HcsGetOperationResult(self.handle, &mut document.0) }?;
+        let hresult = unsafe { ffi::HcsGetOperationResult(self.as_raw(), &mut document.0) }?;
         check_with_document(hresult, &document)
     }
 
-    /// The result document and the new process of a completed
-    /// `create_process` or `Process::info` call.
+    /// The result document and the process of a completed `create_process` or
+    /// `Process::info` call. HCS hands out the process's pipes once: asking for
+    /// the same call again fails with `HCS_E_PROCESS_INFO_NOT_AVAILABLE`.
     pub fn result_with_process_info(&self) -> Result<(ProcessInfo, String)> {
         let mut info = HCS_PROCESS_INFORMATION::default();
         let mut document = LocalString::new();
         // SAFETY: the handle is open; `info` and `document` are valid outputs.
         let hresult = unsafe {
-            ffi::HcsGetOperationResultAndProcessInfo(self.handle, &mut info, &mut document.0)
+            ffi::HcsGetOperationResultAndProcessInfo(self.as_raw(), &mut info, &mut document.0)
         }?;
         let text = check_with_document(hresult, &document)?;
         Ok((ProcessInfo::from_raw(&info), text))
@@ -357,13 +477,14 @@ impl Operation {
         // SAFETY: the handle is open and `document` receives a string HCS
         // allocates.
         let hresult = unsafe {
-            ffi::HcsWaitForOperationResult(self.handle, timeout_ms(timeout), &mut document.0)
+            ffi::HcsWaitForOperationResult(self.as_raw(), timeout_ms(timeout), &mut document.0)
         }?;
         check_with_document(hresult, &document)
     }
 
     /// Waits as [`wait`](Self::wait) does, and also returns the process the
-    /// call started or described.
+    /// call started or described, as
+    /// [`result_with_process_info`](Self::result_with_process_info) does.
     pub fn wait_with_process_info(
         &self,
         timeout: Option<Duration>,
@@ -373,7 +494,7 @@ impl Operation {
         // SAFETY: the handle is open; `info` and `document` are valid outputs.
         let hresult = unsafe {
             ffi::HcsWaitForOperationResultAndProcessInfo(
-                self.handle,
+                self.as_raw(),
                 timeout_ms(timeout),
                 &mut info,
                 &mut document.0,
@@ -387,30 +508,30 @@ impl Operation {
     /// doesn't implement this yet, and always fails with `E_NOTIMPL`.
     pub fn cancel(&self) -> Result<()> {
         // SAFETY: the handle is open.
-        check(unsafe { ffi::HcsCancelOperation(self.handle) }?)
+        check(unsafe { ffi::HcsCancelOperation(self.as_raw()) }?)
     }
 
-    /// The compute system the call was made on, if any. HCS keeps owning
-    /// the handle.
-    pub fn compute_system(&self) -> Result<Option<Borrowed<'_, ComputeSystem>>> {
+    /// The handle of the compute system the call was made on, if any. It
+    /// belongs to the [`ComputeSystem`](super::ComputeSystem) that made the
+    /// call, and is closed with that.
+    pub fn compute_system(&self) -> Result<Option<RawHcsHandle>> {
         // SAFETY: the handle is open.
-        let system = unsafe { ffi::HcsGetComputeSystemFromOperation(self.handle) }?;
-        // SAFETY: the handle belongs to the call and outlives this borrow of
-        // the operation.
-        Ok((!system.is_null()).then(|| unsafe { ComputeSystem::borrow_raw(system) }))
+        let system = unsafe { ffi::HcsGetComputeSystemFromOperation(self.as_raw()) }?;
+        Ok((!system.is_null()).then_some(system))
     }
 
-    /// The process the call was made on, if any. HCS keeps owning the
-    /// handle.
-    pub fn process(&self) -> Result<Option<Borrowed<'_, Process>>> {
+    /// The handle of the process the call was made on, if any. It belongs to
+    /// the [`Process`](super::Process) that made the call, and is closed with
+    /// that.
+    pub fn process(&self) -> Result<Option<RawHcsHandle>> {
         // SAFETY: the handle is open.
-        let process = unsafe { ffi::HcsGetProcessFromOperation(self.handle) }?;
-        // SAFETY: as for `compute_system`.
-        Ok((!process.is_null()).then(|| unsafe { Process::borrow_raw(process) }))
+        let process = unsafe { ffi::HcsGetProcessFromOperation(self.as_raw()) }?;
+        Ok((!process.is_null()).then_some(process))
     }
 
     /// Hands a file or job object to the call the operation starts next,
-    /// under `uri`. Added in Windows Server 2022.
+    /// under `uri`. Keep it open until that call has completed. Windows Server
+    /// 2025 has this, Windows Server 2022 doesn't. **Not tested.**
     pub fn add_resource(
         &self,
         resource_type: ResourceType,
@@ -425,13 +546,19 @@ impl Operation {
         // SAFETY: the handle is open, `uri` is NUL-terminated, and the
         // borrowed handle is valid for the call.
         check(unsafe {
-            ffi::HcsAddResourceToOperation(self.handle, kind, uri.as_ptr(), handle.as_raw_handle())
+            ffi::HcsAddResourceToOperation(
+                self.as_raw(),
+                kind,
+                uri.as_ptr(),
+                handle.as_raw_handle(),
+            )
         }?)
     }
 
     /// Hands a socket to the call the operation starts next, under `uri`,
-    /// such as [`LIVE_MIGRATION_SOCKET`](super::LIVE_MIGRATION_SOCKET). Not
-    /// in Microsoft's reference; only newer Windows versions take one.
+    /// such as [`LIVE_MIGRATION_SOCKET`](super::LIVE_MIGRATION_SOCKET). Keep it
+    /// open until that call has completed. Not in Microsoft's reference, and
+    /// not in Windows Server 2022.
     pub fn add_socket(&self, uri: &str, socket: BorrowedSocket<'_>) -> Result<()> {
         /// hcsshim's `HcsResourceTypeSocket`.
         const SOCKET: HCS_RESOURCE_TYPE = 4;
@@ -439,11 +566,14 @@ impl Operation {
         let socket = socket.as_raw_socket() as HANDLE;
         // SAFETY: the handle is open, `uri` is NUL-terminated, and the
         // borrowed socket is open for the call.
-        check(unsafe { ffi::HcsAddResourceToOperation(self.handle, SOCKET, uri.as_ptr(), socket) }?)
+        check(unsafe {
+            ffi::HcsAddResourceToOperation(self.as_raw(), SOCKET, uri.as_ptr(), socket)
+        }?)
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
-    /// with `HcsCloseOperation`.
+    /// with `HcsCloseOperation`, which its callback can do, but no other thread
+    /// while that runs.
     ///
     /// A callback stays registered until HCS has reported the completion, for
     /// good if the handle is closed before that.
@@ -454,7 +584,7 @@ impl Operation {
             None => {}
         }
         self.owned = false;
-        self.handle
+        self.as_raw()
     }
 
     /// Takes ownership of an operation handle.
@@ -469,17 +599,16 @@ impl Operation {
 
     fn from_handle(handle: HCS_OPERATION, owned: bool) -> Self {
         Self {
-            handle,
+            state: State::new(handle, false),
             owned,
             callback: None,
-            started: AtomicBool::new(false),
         }
     }
 
     /// The raw handle, for a call this crate doesn't wrap. `self` keeps
     /// owning it.
     pub fn as_raw(&self) -> RawHcsHandle {
-        self.handle
+        self.state.handle.load(Ordering::Acquire)
     }
 
     /// A view of an operation handle the caller doesn't own.
@@ -494,25 +623,22 @@ impl Operation {
 
 impl Drop for Operation {
     fn drop(&mut self) {
+        // HCS doesn't call back about a closed operation. A call that is
+        // already on its way finds nothing.
+        drop(self.callback.take());
         if self.owned {
-            // SAFETY: the handle is open and owned by `self`.
-            let _ = unsafe { ffi::HcsCloseOperation(self.handle) };
+            self.state.drop_operation();
         }
-        // HCS doesn't call back about a closed operation, so the callback
-        // goes with `self`.
     }
 }
 
-unsafe extern "system" fn completion_callback(operation: HCS_OPERATION, context: *const c_void) {
+unsafe extern "system" fn completion_callback(_operation: HCS_OPERATION, context: *const c_void) {
     let Some(completion) = COMPLETIONS.take(context) else {
         return;
     };
     let callback = lock(&completion).take();
     if let Some(callback) = callback {
-        // SAFETY: HCS keeps the operation for as long as its callback runs,
-        // which is even allowed to close it.
-        let operation = unsafe { Operation::borrow_raw(operation) };
-        let _ = catch_unwind(AssertUnwindSafe(|| callback(&operation)));
+        let _ = catch_unwind(AssertUnwindSafe(callback));
     }
 }
 
@@ -532,7 +658,7 @@ mod tests {
         let mut operations = vec![completion];
         // Windows Server 2019 doesn't have these.
         let notified = Arc::clone(&captured);
-        operations.extend(Operation::with_notifications(false, move |_| {
+        operations.extend(Operation::with_notifications(false, move |_, _| {
             let _ = &notified;
         }));
         for operation in &operations {

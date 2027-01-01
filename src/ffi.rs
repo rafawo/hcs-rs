@@ -114,7 +114,7 @@ pub(crate) fn check_with_document(hresult: HRESULT, document: &LocalString) -> R
 pub(crate) fn check_with_detail(hresult: HRESULT, detail: impl FnOnce() -> String) -> Result<()> {
     check(hresult).map_err(|error| match detail() {
         detail if detail.is_empty() => error,
-        detail => error.set_detail(detail),
+        detail => Error::with_detail(error.code(), detail),
     })
 }
 

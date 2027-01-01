@@ -13,11 +13,12 @@ use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll, Waker};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::Wake;
 use std::thread::Thread;
 use std::time::Instant;
 
-use winerror_rs::Result;
+use winerror_rs::{Result, codes};
 
 use super::operation::{Operation, ProcessInfo};
 use crate::sync::{Promise, Wait};
@@ -55,6 +56,12 @@ impl OperationFuture {
         let done = completed.clone();
         let operation = Operation::with_completion(move |_| done.set(()))?;
         call(&operation)?;
+        // HCS may not call back about a call that is done already, and it never
+        // does if `call` didn't start any.
+        let pending = |error| codes::HCS_E_OPERATION_PENDING == error;
+        if !operation.result().is_err_and(|error| pending(error.code())) {
+            completed.set(());
+        }
         Ok(Self {
             operation,
             completed: completed.wait(),
@@ -104,25 +111,68 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 /// Blocks this thread until `future` is ready, or gives up with `None` at
 /// `deadline`.
 pub(crate) fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) -> Option<F::Output> {
-    struct Unpark(Thread);
-    impl Wake for Unpark {
+    /// Remembers that it was woken: something else that blocks this thread, in
+    /// the future itself, may use up the `unpark`.
+    struct Task(Thread, AtomicBool);
+    impl Wake for Task {
         fn wake(self: Arc<Self>) {
+            self.1.store(true, Ordering::Release);
             self.0.unpark();
         }
     }
-    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let task = Arc::new(Task(std::thread::current(), AtomicBool::new(false)));
+    let waker = Waker::from(Arc::clone(&task));
     let mut context = Context::from_waker(&waker);
     let mut future = core::pin::pin!(future);
     loop {
         if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
             return Some(output);
         }
-        match deadline {
-            None => std::thread::park(),
-            Some(deadline) => {
-                let left = deadline.checked_duration_since(Instant::now())?;
-                std::thread::park_timeout(left);
+        while !task.1.swap(false, Ordering::Acquire) {
+            match deadline {
+                None => std::thread::park(),
+                Some(deadline) => {
+                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                        // One more look, as the value may have come just now.
+                        return match future.as_mut().poll(&mut context) {
+                            Poll::Ready(output) => Some(output),
+                            Poll::Pending => None,
+                        };
+                    };
+                    std::thread::park_timeout(left);
+                }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_wake_up_isnt_lost_to_something_that_blocks() {
+        let [first, second] = [Promise::new(), Promise::new()];
+        let (sets_first, sets_second) = (first.clone(), second.clone());
+        let setter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            sets_first.set(());
+            std::thread::sleep(Duration::from_millis(50));
+            sets_second.set(());
+        });
+        let mut wait = first.wait();
+        // In its first poll, it waits for the first value, and then blocks for
+        // the second one. The first comes meanwhile.
+        let future = core::future::poll_fn(|context| {
+            let polled = Pin::new(&mut wait).poll(context);
+            block_on(second.wait());
+            polled
+        });
+        let deadline = Instant::now() + Duration::from_secs(60);
+        assert_eq!(block_on_until(future, Some(deadline)), Some(()));
+        assert!(Instant::now() < deadline, "only the deadline woke it");
+        setter.join().unwrap();
     }
 }

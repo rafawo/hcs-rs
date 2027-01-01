@@ -347,9 +347,7 @@ impl Drop for Machine {
     /// Closing the handle would stop the VM too, but in the background, with
     /// its files still in use.
     fn drop(&mut self) {
-        if system::stopping(self.system.terminate(None)).is_ok() {
-            let _ = system::wait(&self.system, Some(CLOSE_TIMEOUT));
-        }
+        let _ = system::within(Some(CLOSE_TIMEOUT), system::stop(&self.system));
     }
 }
 
@@ -642,14 +640,12 @@ impl UtilityVm {
     /// Stops the VM, with everything in it, and waits until it stopped, so
     /// that its files are free.
     pub fn close(self) -> Result<()> {
-        self.terminate()?;
-        self.wait(Some(CLOSE_TIMEOUT)).map(drop)
+        system::within(Some(CLOSE_TIMEOUT), system::stop(self.system()))
     }
 
     /// Stops the VM as [`close`](Self::close) does, but waits for it as long
     /// as it takes.
     pub async fn close_async(self) -> Result<()> {
-        self.terminate_async().await?;
-        self.wait_async().await.map(drop)
+        system::stop(self.system()).await
     }
 }

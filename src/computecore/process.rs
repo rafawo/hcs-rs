@@ -15,7 +15,7 @@ use std::time::Duration;
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::Result;
 
-use super::event::{Event, EventOptions, Events, already_exited, event_callback};
+use super::event::{Event, EventOptions, Events, already_exited, event_callback, waited};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::future::OperationFuture;
 use super::operation::{Operation, ProcessInfo};
@@ -71,6 +71,13 @@ impl Process {
 
     /// The process ID and new handles to its standard pipes, if it was
     /// started with them.
+    ///
+    /// These are more handles to the same pipes that
+    /// [`create_process`](super::ComputeSystem::create_process) returned. Once
+    /// one of them has read or written asynchronously, the same on another
+    /// fails with `ERROR_INVALID_PARAMETER`, so use them only if nobody uses the
+    /// others. They aren't there any more when the process exited:
+    /// `HCS_E_PROCESS_ALREADY_STOPPED`.
     pub fn info(&self) -> Result<ProcessInfo> {
         let operation = Operation::new()?;
         self.info_with(&operation)?;
@@ -138,8 +145,23 @@ impl Process {
         })
     }
 
+    /// Ends the process's standard input, so that the process reads the end of
+    /// the data. Closing [`ProcessInfo::stdin`] doesn't do that, as HCS has a
+    /// handle to the pipe too. Write everything first, and flush an async
+    /// writer.
+    pub fn close_stdin(&self) -> Result<()> {
+        self.modify(CLOSE_STDIN)
+    }
+
+    /// Ends the standard input as [`close_stdin`](Self::close_stdin) does.
+    pub async fn close_stdin_async(&self) -> Result<()> {
+        self.modify_async(CLOSE_STDIN).await
+    }
+
     /// Waits for the process to exit, forever if `timeout` is `None`, and
-    /// returns its `ProcessStatus` document. Added in Windows Server 2022.
+    /// returns its `ProcessStatus` document. It fails with
+    /// `HCS_E_OPERATION_TIMEOUT` if the timeout passes first. Added in Windows
+    /// Server 2022.
     pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS
@@ -147,7 +169,7 @@ impl Process {
         let hresult = unsafe {
             ffi::HcsWaitForProcessExit(self.handle, timeout_ms(timeout), &mut document.0)
         }?;
-        check_with_document(hresult, &document)
+        waited(check_with_document(hresult, &document))
     }
 
     /// Resolves when the process exits, to its `ProcessStatus` document.
@@ -174,11 +196,18 @@ impl Process {
 
     /// Calls `callback` for the process's events, such as
     /// [`ProcessExited`](super::EventKind::ProcessExited), until the handle
-    /// is closed. Calls come from HCS threads, one at a time. A panic in the
-    /// callback is caught and ignored. HCS allows one callback per handle.
+    /// is closed. An exit that already happened is reported too, if need be
+    /// before this returns.
+    ///
+    /// Calls come from HCS threads, one at a time. A panic in the callback is
+    /// caught and ignored. HCS allows one callback per handle.
+    ///
+    /// Dropping this value waits for a call that is running, unless it is that
+    /// call that drops it. So don't drop it while you hold a lock that the
+    /// callback takes.
     pub fn set_callback<F>(&mut self, options: EventOptions, callback: F) -> Result<()>
     where
-        F: FnMut(&Event<'_>) + Send + 'static,
+        F: FnMut(&Event) + Send + 'static,
     {
         let handle = self.handle;
         self.events
@@ -241,19 +270,17 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        if !self.owned {
-            return;
-        }
-        // SAFETY: the handle is open and owned by `self`. HCS doesn't call a
-        // handle's callback once `HcsCloseProcess` has returned.
-        let closed = unsafe { ffi::HcsCloseProcess(self.handle) }.is_ok();
-        // If the close never ran, HCS may still call back: keep the callback
-        // registered. Otherwise dropping `events` unregisters it.
-        if !closed {
-            self.events.keep();
+        if self.owned {
+            let handle = self.handle as usize;
+            // SAFETY: the handle is open, and `self` owned it.
+            self.events
+                .close(move || unsafe { ffi::HcsCloseProcess(handle as HCS_PROCESS) }.is_ok());
         }
     }
 }
+
+/// The `ProcessModifyRequest` that ends a process's standard input.
+const CLOSE_STDIN: &str = r#"{"Operation":"CloseHandle","CloseHandle":{"Handle":"StdIn"}}"#;
 
 /// Has HCS report the handle's events to the callback with key `context`.
 fn register(handle: HCS_PROCESS, options: EventOptions, context: *const c_void) -> Result<()> {

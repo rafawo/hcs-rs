@@ -285,3 +285,13 @@ struct IoAttribution {
 const IO_ATTRIBUTION_ENABLE: u32 = 1;
 const JobObjectMemoryUsageInformation: JOBOBJECTINFOCLASS = 28;
 const JobObjectIoAttribution: JOBOBJECTINFOCLASS = 42;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        NTDLL.check_versions(&[UNDECLARED], &[]);
+    }
+}

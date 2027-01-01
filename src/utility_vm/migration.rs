@@ -8,12 +8,12 @@
 
 //! Live migration of utility VMs.
 
-use std::os::windows::io::{AsSocket, BorrowedSocket};
+use std::os::windows::io::AsSocket;
 
 use winerror_rs::Result;
 
 use super::{UtilityVm, UtilityVmBuilder};
-use crate::computecore::{LIVE_MIGRATION_SOCKET, Operation, OperationFuture, block_on};
+use crate::computecore::{LIVE_MIGRATION_SOCKET, OperationFuture, block_on};
 use crate::error::unexpected;
 use crate::json::to_json;
 use crate::schema::migration::{
@@ -41,17 +41,6 @@ fn session() -> MigrationStartOptions {
             session_id: Some(SESSION),
         }),
     }
-}
-
-/// Starts `call` on an operation that has `socket`.
-fn with_socket(
-    socket: BorrowedSocket<'_>,
-    call: impl FnOnce(&Operation) -> Result<()>,
-) -> Result<OperationFuture> {
-    OperationFuture::start(|operation| {
-        operation.add_socket(LIVE_MIGRATION_SOCKET, socket)?;
-        call(operation)
-    })
 }
 
 impl UtilityVmBuilder {
@@ -132,10 +121,9 @@ impl UtilityVm {
     pub async fn send_async(&self, connection: &impl AsSocket) -> Result<()> {
         let system = self.system();
         let options = to_json(&session());
-        with_socket(connection.as_socket(), |operation| {
-            system.start_live_migration_on_source_with(operation, Some(&options))
-        })?
-        .await?;
+        system
+            .start_live_migration_on_source_async(connection.as_socket(), Some(&options))
+            .await?;
         self.transfer(MigrationOrigin::Source).await
     }
 
@@ -152,7 +140,8 @@ impl UtilityVm {
         let options = to_json(&StartOptions {
             destination_migration_options: Some(session()),
         });
-        with_socket(connection.as_socket(), |operation| {
+        OperationFuture::start(|operation| {
+            operation.add_socket(LIVE_MIGRATION_SOCKET, connection.as_socket())?;
             system.start_with(operation, Some(&options))
         })?
         .await?;

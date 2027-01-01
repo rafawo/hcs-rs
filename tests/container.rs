@@ -21,12 +21,17 @@ mod socket;
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, Instant};
 
 use common::temp_dir;
-use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions, service_properties};
+use hcs_rs::codes;
+use hcs_rs::computecore::{
+    ComputeSystem, EventKind, EventOptions, Operation, Process, service_properties,
+};
 use hcs_rs::container::{Container, ContainerBuilder, Stdio};
 use hcs_rs::schema::containers::resources::Processor;
+use hcs_rs::schema::responses::system::NotificationType;
 use hcs_rs::storage::Sandbox;
 use nat::Nat;
 
@@ -163,7 +168,7 @@ fn exits_without_a_listener() {
     assert!(document.contains(code), "{document}");
 
     let mut process = exited();
-    let (sender, receiver) = std::sync::mpsc::channel();
+    let (sender, receiver) = mpsc::channel();
     process
         .set_callback(EventOptions::empty(), move |event| {
             let _ = sender.send((event.kind(), event.data().map(str::to_owned)));
@@ -173,6 +178,170 @@ fn exits_without_a_listener() {
     assert_eq!(kind, EventKind::ProcessExited);
     assert!(document.unwrap().contains(code));
 
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// The calls on a process that commands don't make, or only some of them.
+#[test]
+fn opens_a_process() {
+    let running = start("open-process", |builder| builder);
+    let system = running.container.system();
+    let document = r#"{"CommandLine":"cmd","CreateStdInPipe":true,"CreateStdOutPipe":true}"#;
+    let (process, info) = system.create_process(document).unwrap();
+    let opened = system.open_process(info.process_id).unwrap();
+    let same = opened.info().unwrap();
+    assert_eq!(same.process_id, info.process_id);
+    assert!(same.stdin.is_some() && same.stdout.is_some() && same.stderr.is_none());
+    drop(same);
+    let status = opened.properties(None).unwrap();
+    assert!(status.contains(r#""Exited":false"#), "{status}");
+    let error = process.wait_for_exit(Some(Duration::ZERO)).unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_OPERATION_TIMEOUT);
+
+    // It reads until its input ends, for which both handles have to close.
+    let mut stdin = info.stdin.unwrap();
+    stdin.write_all(b"echo hello\r\n").unwrap();
+    drop(stdin);
+    opened.close_stdin().unwrap();
+    let exit = process.wait_for_exit(Some(TIMEOUT)).unwrap();
+    assert!(exit.contains(r#""ExitCode":0"#), "{exit}");
+    let mut screen = String::new();
+    info.stdout.unwrap().read_to_string(&mut screen).unwrap();
+    assert!(screen.contains("\r\nhello\r\n"), "{screen}");
+    let gone = codes::HCS_E_PROCESS_ALREADY_STOPPED;
+    assert_eq!(opened.info().unwrap_err().code(), gone);
+    assert_eq!(opened.close_stdin().unwrap_err().code(), gone);
+
+    // This one never ends by itself. It writes once it runs.
+    let document = r#"{"CommandLine":"ping -t 127.0.0.1","CreateStdOutPipe":true}"#;
+    let (process, info) = system.create_process(document).unwrap();
+    let mut stdout = info.stdout.unwrap();
+    stdout.read_exact(&mut [0; 8]).unwrap();
+    let opened = system.open_process(info.process_id).unwrap();
+    opened.signal(Some(r#"{"Signal":"CtrlC"}"#)).unwrap();
+    process.wait_for_exit(Some(TIMEOUT)).unwrap();
+    drop(stdout);
+
+    // HCS hands the pipes of a call out once.
+    let operation = Operation::new().unwrap();
+    let document = r#"{"CommandLine":"cmd /c exit","CreateStdOutPipe":true}"#;
+    let process = system.create_process_with(&operation, document).unwrap();
+    let (info, _) = operation.wait_with_process_info(Some(TIMEOUT)).unwrap();
+    assert!(info.stdout.is_some());
+    let error = operation.result_with_process_info().unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_PROCESS_INFO_NOT_AVAILABLE);
+    process.wait_for_exit(Some(TIMEOUT)).unwrap();
+
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// What watches a process or a container can also let go of it.
+#[test]
+fn callbacks_drop_what_they_watch() {
+    let running = start("callbacks", |builder| builder);
+    let system = running.container.system();
+    let (sender, receiver) = mpsc::channel();
+
+    let slot = Arc::new(Mutex::new(None));
+    let (mut process, _) = system
+        .create_process(r#"{"CommandLine":"cmd /c ping -n 2 127.0.0.1 > nul"}"#)
+        .unwrap();
+    let (owned, done) = (Arc::clone(&slot), sender.clone());
+    process
+        .set_callback(EventOptions::empty(), move |event| {
+            let process: Option<Process> = owned.lock().unwrap().take();
+            assert!(process.is_some());
+            drop(process);
+            done.send(event.kind()).unwrap();
+        })
+        .unwrap();
+    *slot.lock().unwrap() = Some(process);
+    let kind = receiver.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(kind, EventKind::ProcessExited);
+
+    // The exit that a future waited for comes to a later callback too.
+    let (mut process, _) = system
+        .create_process(r#"{"CommandLine":"cmd /c exit 6"}"#)
+        .unwrap();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let exit = runtime.block_on(process.wait_for_exit_async()).unwrap();
+    assert!(exit.contains(r#""ExitCode":6"#), "{exit}");
+    let done = sender.clone();
+    process
+        .set_callback(EventOptions::empty(), move |event| {
+            done.send(event.kind()).unwrap();
+        })
+        .unwrap();
+    let kind = receiver.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(kind, EventKind::ProcessExited);
+
+    let slot = Arc::new(Mutex::new(None));
+    let mut other = ComputeSystem::open(running.container.id()).unwrap();
+    let owned = Arc::clone(&slot);
+    other
+        .set_callback(EventOptions::empty(), move |event| {
+            if event.kind() == EventKind::SystemExited {
+                let system: Option<ComputeSystem> = owned.lock().unwrap().take();
+                assert!(system.is_some());
+                drop(system);
+                sender.send(event.kind()).unwrap();
+            }
+        })
+        .unwrap();
+    *slot.lock().unwrap() = Some(other);
+    running.container.close().unwrap();
+    let kind = receiver.recv_timeout(TIMEOUT).unwrap();
+    assert_eq!(kind, EventKind::SystemExited);
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+#[test]
+fn raw_handles_outlive_their_values() {
+    let running = start("raw", |builder| builder);
+    let id = running.container.id().to_owned();
+    let raw = ComputeSystem::open(&id).unwrap().into_raw();
+    {
+        // SAFETY: nothing closes the handle before the view is gone.
+        let view = unsafe { ComputeSystem::borrow_raw(raw) };
+        assert!(view.properties(None).unwrap().contains(&id));
+    }
+    // SAFETY: nothing else owns the handle, which neither value closed.
+    let system = unsafe { ComputeSystem::from_raw(raw) };
+    assert_eq!(system.as_raw(), raw);
+    let (process, _) = system
+        .create_process(r#"{"CommandLine":"cmd /c exit 2"}"#)
+        .unwrap();
+    let raw = process.into_raw();
+    // SAFETY: as above.
+    let process = unsafe { Process::from_raw(raw) };
+    let exit = process.wait_for_exit(Some(TIMEOUT)).unwrap();
+    assert!(exit.contains(r#""ExitCode":2"#), "{exit}");
+    drop((process, system));
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// The container goes on while it shuts down, which ends what runs in it.
+#[test]
+fn shuts_down_in_the_background() {
+    let running = start("shutdown", |builder| builder);
+    let container = &running.container;
+    let child = container.command("ping").args(["-t", "127.0.0.1"]);
+    let mut child = child.spawn().unwrap();
+    let start = Instant::now();
+    container.shutdown().unwrap();
+    println!("asked after {:?}", start.elapsed());
+    let exit = container.wait(Some(TIMEOUT)).unwrap();
+    println!("{exit:?} after {:?}", start.elapsed());
+    assert_eq!(exit.exit_type, NotificationType::GracefulExit);
+    assert!(!child.wait().unwrap().success());
+    // All of this is fine for a container that stopped.
+    container.shutdown().unwrap();
+    container.terminate().unwrap();
     running.container.close().unwrap();
     std::fs::remove_dir_all(&running.dir).unwrap();
 }

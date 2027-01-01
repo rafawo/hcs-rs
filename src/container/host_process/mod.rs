@@ -327,3 +327,13 @@ impl HostProcessContainer {
         stopped.and(deleted).and(sandbox.unmount())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        BINDFLT.check_versions(&[UNDECLARED], &[]);
+    }
+}

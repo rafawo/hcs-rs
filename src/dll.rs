@@ -92,6 +92,47 @@ impl Dll {
         // SAFETY: the pointer is only compared, never called.
         Ok(unsafe { library.symbol::<unsafe extern "system" fn()>(name) }.is_ok())
     }
+
+    /// Compares `names`, all functions that the crate calls in the DLL, with
+    /// what this Windows has. `newer` has those that the documentation says
+    /// not every supported Windows has: the first build with each of them that
+    /// CI runs on, or `None` if no such build has it.
+    pub(crate) fn check_versions(&self, names: &[&[&str]], newer: &[(&str, Option<u32>)]) {
+        /// Windows Server 2022 and 2025.
+        const IN_CI: [u32; 2] = [20348, 26100];
+        let build = windows_build();
+        let mut wrong = Vec::new();
+        for name in names.concat() {
+            let found = self.exports(name).unwrap();
+            let expected = match newer.iter().find(|(newer, _)| *newer == name) {
+                None => true,
+                Some(_) if !IN_CI.contains(&build) => continue,
+                Some((_, since)) => since.is_some_and(|since| build >= since),
+            };
+            if found != expected {
+                wrong.push((name, found));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} of build {build}: {wrong:#?}",
+            self.name
+        );
+        for (name, _) in newer {
+            assert!(names.concat().contains(name), "{name} isn't called");
+        }
+    }
+}
+
+/// The build number of this Windows.
+#[cfg(test)]
+pub(crate) fn windows_build() -> u32 {
+    let version = std::process::Command::new("cmd")
+        .args(["/c", "ver"])
+        .output();
+    let version = String::from_utf8_lossy(&version.unwrap().stdout).into_owned();
+    let build = version.split("10.0.").nth(1).unwrap().split('.').next();
+    build.unwrap().parse().unwrap()
 }
 
 /// Declares crate-private wrappers that call DLL functions loaded at run time.
@@ -104,9 +145,13 @@ impl Dll {
 ///
 /// Functions that windows-sys doesn't declare come after `undeclared from
 /// $dll;`, and nothing checks those.
+///
+/// Tests get the names of both kinds in `DECLARED` and `UNDECLARED`.
 macro_rules! dll_functions {
     (undeclared from $dll:ident; $(fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)?;)*) => {
         $(dll_functions!(@wrapper $dll $name($($arg: $ty),*) $(-> $ret)?);)*
+        #[cfg(test)]
+        pub(crate) const UNDECLARED: &[&str] = &[$(stringify!($name)),*];
     };
     (
         $dll:ident from $sys:path;
@@ -118,6 +163,8 @@ macro_rules! dll_functions {
             const _: unsafe extern "system" fn($($ty),*) $(-> $ret)? = windows_sys_declarations::$name;
             dll_functions!(@wrapper $dll $name($($arg: $ty),*) $(-> $ret)?);
         )*
+        #[cfg(test)]
+        pub(crate) const DECLARED: &[&str] = &[$(stringify!($name)),*];
     };
     (@wrapper $dll:ident $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)?) => {
         #[allow(non_snake_case, clippy::too_many_arguments)]

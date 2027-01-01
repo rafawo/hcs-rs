@@ -531,14 +531,10 @@ impl Container {
     }
 
     /// Asks the container to shut down, so that its processes and services
-    /// can finish. Use [`wait`](Self::wait) to know when it stopped.
+    /// can finish, and returns at once. [`wait`](Self::wait) until it has
+    /// stopped, and [`terminate`](Self::terminate) it if that takes too long.
     pub fn shutdown(&self) -> Result<()> {
-        system::stopping(self.system().shutdown(None))
-    }
-
-    /// Asks the container to shut down as [`shutdown`](Self::shutdown) does.
-    pub async fn shutdown_async(&self) -> Result<()> {
-        system::stopping(self.system().shutdown_async(None).await)
+        system::shutdown(self.system())
     }
 
     /// Stops the container at once.
@@ -571,20 +567,15 @@ impl Container {
     /// Closes the container as [`close`](Self::close) does, but waits for it
     /// to stop as long as it takes.
     pub async fn close_async(mut self) -> Result<()> {
-        let stopped = match self.terminate_async().await {
-            Ok(()) => self.wait_async().await.map(drop),
-            error => error,
-        };
+        let stopped = system::stop(self.system()).await;
         stopped.and(self.unmount().await)
     }
 
     fn close_inner(&mut self) -> Result<()> {
-        if self.system.is_none() {
+        let Some(system) = &self.system else {
             return Ok(());
-        }
-        let stopped = self
-            .terminate()
-            .and_then(|()| self.wait(Some(CLOSE_TIMEOUT)).map(drop));
+        };
+        let stopped = system::within(Some(CLOSE_TIMEOUT), system::stop(system));
         stopped.and(block_on(self.unmount()))
     }
 

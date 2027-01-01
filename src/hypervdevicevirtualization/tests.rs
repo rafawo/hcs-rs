@@ -1,54 +1,9 @@
 use super::*;
 
-const FUNCTIONS: [&str; 15] = [
-    "HdvCreateDeviceInstance",
-    "HdvCreateGuestMemoryAperture",
-    "HdvCreateSectionBackedMmioRange",
-    "HdvDeliverGuestInterrupt",
-    "HdvDestroyGuestMemoryAperture",
-    "HdvDestroySectionBackedMmioRange",
-    "HdvInitializeDeviceHost",
-    "HdvInitializeDeviceHostEx",
-    "HdvInitializeDeviceHostForProxy",
-    "HdvProxyDeviceHost",
-    "HdvReadGuestMemory",
-    "HdvRegisterDoorbell",
-    "HdvTeardownDeviceHost",
-    "HdvUnregisterDoorbell",
-    "HdvWriteGuestMemory",
-];
-
-/// Lists which functions this Windows exports, and requires the ones every
-/// supported version has.
 #[test]
-fn vmdevicehost_exports() {
-    let exported: Vec<_> = match FUNCTIONS
-        .iter()
-        .map(|name| VMDEVICEHOST.exports(name).map(|found| (*name, found)))
-        .collect::<Result<_>>()
-    {
-        Ok(exported) => exported,
-        Err(error) => {
-            println!("skipped: {error}");
-            return;
-        }
-    };
-    for (name, found) in &exported {
-        println!("{name}: {}", if *found { "exported" } else { "missing" });
-    }
-    for required in [
-        "HdvCreateDeviceInstance",
-        "HdvInitializeDeviceHost",
-        "HdvTeardownDeviceHost",
-        "HdvReadGuestMemory",
-        "HdvWriteGuestMemory",
-        "HdvDeliverGuestInterrupt",
-    ] {
-        assert!(
-            exported.contains(&(required, true)),
-            "{required} is not exported"
-        );
-    }
+fn versions_are_as_documented() {
+    let newer = [("HdvInitializeDeviceHostEx", Some(26100))];
+    VMDEVICEHOST.check_versions(&[DECLARED, proxy::DECLARED], &newer);
 }
 
 #[test]

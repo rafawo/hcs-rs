@@ -338,3 +338,13 @@ impl WimFile {
         storage::prepare_utility_vm_image(target, storage::UTILITY_VM_BASE_VHD_SIZE)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        WIMGAPI.check_versions(&[UNDECLARED], &[]);
+    }
+}

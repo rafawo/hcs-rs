@@ -415,3 +415,13 @@ pub fn layer_data(image: &MountedImage) -> LayerData {
         ..LayerData::default()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        OFFREG.check_versions(&[DECLARED], &[]);
+    }
+}

@@ -39,6 +39,8 @@ The code has comments where Windows is surprising. These concern more than one p
 
 - Closing the last handle of a compute system stops it in the background, with its files still in use. Everything here terminates, waits, and then closes.
 - HCS replays a system's exit to a callback that is registered after it. The exit futures rely on that.
+- HCS completes a shutdown only when the system has stopped, however long that takes. `container::system::shutdown` doesn't wait for it, so that a caller's limit on the wait for the exit works.
+- HCS hands out the pipes of a new process once per call. `HcsGetProcessInfo` has others, for the same streams.
 - HCS never calls back about an operation whose handle is closed, although the call goes on. So a change to a VM happens even if its future is dropped, and `utility_vm::resources` notes how to take one back before it asks for it.
 - HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
 - Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process` escapes them.
@@ -55,6 +57,8 @@ The code has comments where Windows is surprising. These concern more than one p
 | `src/**` | Unit tests: the documents that builders write, parsers, ext4, callbacks | any OS, if the code does |
 | `tests/schema_reference.rs` | Every type, field and name of the schema, against `tests/schema_reference.json`, which comes from Microsoft's reference | any OS |
 | `tests/*.rs` | The rest, against the real Windows: containers, VMs, networks, layers, images from registries | Windows, as an administrator |
+
+Each `dll_functions!` has a unit test that compares what the documentation says about versions of Windows with the DLL that is there.
 
 GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on `windows-latest`. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
 

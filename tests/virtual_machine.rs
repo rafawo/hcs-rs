@@ -25,11 +25,13 @@ mod socket;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
 use common::temp_dir;
-use hcs_rs::computecore::ComputeSystem;
+use hcs_rs::codes;
+use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
 use hcs_rs::container::{Container, ContainerBuilder, LinuxContainer, Stdio};
 use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::schema::processors::ProcessorLimits;
@@ -379,6 +381,43 @@ fn runs_commands_in_a_linux_vm() {
     assert_eq!(text(&output.stdout), "");
     assert!(text(&output.stderr).contains("unreachable"));
 
+    // Nobody knows how a process would have ended if the VM stops first.
+    let mut sleep = vm.command("sleep").arg("1000").spawn().unwrap();
+    vm.terminate().unwrap();
+    let error = sleep.wait().unwrap_err();
+    println!("{error:?}");
+    assert_eq!(error.code(), codes::HCS_E_TERMINATED);
+    vm.close().unwrap();
+}
+
+/// A kernel that panics is no clean exit, and its log comes with an event.
+#[test]
+fn reports_a_crash() {
+    let Some(guest) = linux_guest() else { return };
+    let id = format!("hcs-rs-test-crash-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+    let (sender, receiver) = mpsc::channel();
+    let mut watching = ComputeSystem::open(&id).unwrap();
+    watching
+        .set_callback(EventOptions::empty(), move |event| {
+            let data = event.data().unwrap_or_default();
+            let _ = sender.send((event.kind(), data.to_owned()));
+        })
+        .unwrap();
+    // The VM stops before the command does, so the command may fail.
+    let crash = "echo c > /proc/sysrq-trigger";
+    let command = vm.command("sh").args(["-c", crash]).output();
+    println!("{command:?}");
+    assert!(!command.is_ok_and(|output| output.status.success()));
+    let status = vm.wait(Some(TIMEOUT)).unwrap();
+    println!("{status:?}");
+    assert_eq!(status.exit_type, NotificationType::UnexpectedExit);
+    assert!(status.status < 0);
+    let (_, report) = std::iter::from_fn(|| receiver.recv_timeout(TIMEOUT).ok())
+        .find(|(kind, _)| *kind == EventKind::SystemCrashReport)
+        .unwrap();
+    assert!(report.contains("sysrq"), "{report}");
+    drop(watching);
     vm.close().unwrap();
 }
 
@@ -955,6 +994,7 @@ fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
 #[cfg(feature = "guest")]
 #[test]
 fn saves_and_restores_a_linux_vm() {
+    use hcs_rs::computecore::processor_compatibility_from_saved_state;
     use hcs_rs::guest::GuestListener;
 
     let Some(folder) = linux_guest() else { return };
@@ -998,6 +1038,10 @@ fn saves_and_restores_a_linux_vm() {
     );
     drop(guest);
     vm.close().unwrap();
+    let needs = processor_compatibility_from_saved_state(&state).unwrap();
+    println!("the processor needs {needs}");
+    let needs: serde_json::Value = serde_json::from_str(&needs).unwrap();
+    assert!(needs.is_object());
 
     // Twice from the same file.
     for name in ["restored-1", "restored-2"] {

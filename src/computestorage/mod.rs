@@ -256,3 +256,13 @@ pub fn layer_vhd_mount_path(vhd: BorrowedHandle<'_>) -> Result<PathBuf> {
     check(unsafe { HcsGetLayerVhdMountPath(vhd.as_raw_handle(), &mut path.0) }?)?;
     Ok(PathBuf::from(path.take_os()))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        COMPUTESTORAGE.check_versions(&[DECLARED, UNDECLARED], &[]);
+    }
+}

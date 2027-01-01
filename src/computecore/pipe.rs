@@ -24,6 +24,7 @@ use core::ptr;
 use core::task::{Context, Poll, Waker, ready};
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use windows_sys::Win32::Foundation::{
@@ -31,7 +32,7 @@ use windows_sys::Win32::Foundation::{
 };
 #[cfg(feature = "sockets")]
 use windows_sys::Win32::Networking::WinSock::{
-    SD_SEND, SOCKET, WSABUF, WSARecv, WSASend, shutdown,
+    SD_SEND, SOCKET, WSABUF, WSAGetLastError, WSAGetOverlappedResult, WSARecv, WSASend, shutdown,
 };
 use windows_sys::Win32::Storage::FileSystem::{ReadFile, WriteFile};
 use windows_sys::Win32::System::IO::{CancelIoEx, OVERLAPPED};
@@ -263,6 +264,30 @@ impl Request {
             unsafe { CancelIoEx(self.pipe.handle.raw(), self.overlapped.get()) };
         }
     }
+
+    /// Winsock's error for a request on a socket that the kernel finished with
+    /// `error`. The thread pool has Win32's translation of it, which says
+    /// `ERROR_NETNAME_DELETED` for a connection that was reset.
+    #[cfg(feature = "sockets")]
+    fn winsock_error(&self, error: u32) -> u32 {
+        let (mut transferred, mut flags) = (0, 0);
+        // SAFETY: the socket is open. The kernel is done with the `OVERLAPPED`,
+        // and nobody else uses it while the state is `Pending`.
+        let succeeded = unsafe {
+            WSAGetOverlappedResult(
+                self.pipe.handle.raw() as SOCKET,
+                self.overlapped.get(),
+                &mut transferred,
+                0,
+                &mut flags,
+            )
+        };
+        if succeeded != 0 {
+            return error;
+        }
+        // SAFETY: it only reads the thread's last error.
+        unsafe { WSAGetLastError() as u32 }
+    }
 }
 
 /// The thread pool's callback for every finished request.
@@ -277,9 +302,15 @@ unsafe extern "system" fn completed(
     // SAFETY: `overlapped` is the pointer to a `Request` that `start` gave
     // the kernel, with a reference that is taken back here, once.
     let request = unsafe { Arc::from_raw(overlapped.cast_const().cast::<Request>()) };
+    #[cfg(feature = "sockets")]
+    let error = match &*request.pipe.handle {
+        Handle::Socket(_) if error != 0 => request.winsock_error(error),
+        _ => error,
+    };
     let previous = core::mem::replace(&mut *request.state(), State::Done(error, transferred));
     if let State::Pending(Some(waker)) = previous {
-        waker.wake();
+        // A panic must not leave this function, which Windows calls.
+        let _ = catch_unwind(AssertUnwindSafe(|| waker.wake()));
     }
 }
 
@@ -417,7 +448,10 @@ impl Drop for PipeReader {
 /// in writing it comes from the next write, flush or close.
 ///
 /// Dropping a writer closes the pipe, after an async write in progress is
-/// done.
+/// done. That doesn't end the standard input of a process that HCS started, as
+/// HCS has a handle to the pipe too: see [`Process::close_stdin`].
+///
+/// [`Process::close_stdin`]: super::Process::close_stdin
 pub struct PipeWriter {
     end: End,
     /// Whether the empty write that ends the data was started.
@@ -514,7 +548,8 @@ impl Write for PipeWriter {
 impl From<OwnedHandle> for PipeReader {
     /// Takes the read end of a pipe that was opened for overlapped I/O.
     /// Reads fail if it wasn't, or if its file object is already bound to a
-    /// completion port.
+    /// completion port. They hang if it has
+    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` set.
     fn from(handle: OwnedHandle) -> Self {
         Self {
             end: End::Unused(handle),
@@ -528,7 +563,8 @@ impl From<OwnedHandle> for PipeReader {
 impl From<OwnedHandle> for PipeWriter {
     /// Takes the write end of a pipe that was opened for overlapped I/O.
     /// Writes fail if it wasn't, or if its file object is already bound to a
-    /// completion port.
+    /// completion port. They hang if it has
+    /// `FILE_SKIP_COMPLETION_PORT_ON_SUCCESS` set.
     fn from(handle: OwnedHandle) -> Self {
         Self {
             end: End::Unused(handle),
@@ -568,12 +604,14 @@ impl PipeWriter {
 
     /// Waits until Windows has everything written, then closes the pipe, so
     /// the other end reads the end of the data once it has read the rest.
+    /// For a process that HCS started, call [`Process::close_stdin`] after this.
     ///
     /// For half of a [`NamedPipeStream`] or an [`HvSocketStream`], this is
     /// their `close_write`.
     ///
     /// [`NamedPipeStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.NamedPipeStream.html
     /// [`HvSocketStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.HvSocketStream.html
+    /// [`Process::close_stdin`]: super::Process::close_stdin
     pub fn finish(self) -> io::Result<()> {
         block_on(self.finish_async())
     }

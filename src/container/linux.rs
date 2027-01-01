@@ -580,15 +580,11 @@ impl LinuxContainer {
     }
 
     /// Sends SIGTERM to the container's first process, so that it can
-    /// finish. Many programs, such as shells, ignore it if they are a
-    /// container's first process.
+    /// finish, and returns at once. Many programs, such as shells, ignore it if
+    /// they are a container's first process: [`wait`](Self::wait) with a
+    /// limit, and [`terminate`](Self::terminate) the container after that.
     pub fn shutdown(&self) -> Result<()> {
         self.container.shutdown()
-    }
-
-    /// Shuts down as [`shutdown`](Self::shutdown) does.
-    pub async fn shutdown_async(&self) -> Result<()> {
-        self.container.shutdown_async().await
     }
 
     /// Stops the container at once.

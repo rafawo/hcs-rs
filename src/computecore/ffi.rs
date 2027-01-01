@@ -96,18 +96,18 @@ dll_functions! {
 mod tests {
     use super::*;
 
-    /// Which of the newer functions this Windows has.
     #[test]
-    fn newer_exports() {
-        for name in [
-            "HcsCancelLiveMigration",
-            "HcsFinalizeLiveMigration",
-            "HcsGetOperationProperties",
-            "HcsInitializeLiveMigrationOnSource",
-            "HcsStartLiveMigrationOnSource",
-            "HcsStartLiveMigrationTransfer",
-        ] {
-            println!("{name}: {:?}", COMPUTECORE.exports(name));
-        }
+    fn versions_are_as_documented() {
+        let newer = [
+            ("HcsAddResourceToOperation", Some(26100)),
+            ("HcsCancelLiveMigration", None),
+            ("HcsCreateOperationWithNotifications", Some(26100)),
+            ("HcsFinalizeLiveMigration", Some(26100)),
+            ("HcsGetOperationProperties", Some(26100)),
+            ("HcsInitializeLiveMigrationOnSource", Some(26100)),
+            ("HcsStartLiveMigrationOnSource", Some(26100)),
+            ("HcsStartLiveMigrationTransfer", Some(26100)),
+        ];
+        COMPUTECORE.check_versions(&[DECLARED, UNDECLARED], &newer);
     }
 }

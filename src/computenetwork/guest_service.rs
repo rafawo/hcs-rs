@@ -51,6 +51,7 @@ impl GuestNetworkService {
     }
 
     /// Reserves `port` for `protocol`, until the reservation is dropped.
+    /// Windows Server 2025 has this, Windows Server 2022 doesn't.
     pub fn reserve_port(
         &self,
         protocol: PortProtocol,
@@ -74,7 +75,8 @@ impl GuestNetworkService {
     }
 
     /// Reserves `count` consecutive ports, until the reservation is
-    /// dropped, and returns the range it got.
+    /// dropped, and returns the range it got. Windows Server 2025 has this,
+    /// Windows Server 2022 doesn't.
     pub fn reserve_port_range(&self, count: u16) -> Result<(PortReservation, RangeInclusive<u16>)> {
         let mut range = HCN_PORT_RANGE_RESERVATION::default();
         let mut handle = core::ptr::null_mut();
@@ -222,7 +224,8 @@ pub struct PortRangeEntry {
     pub ports: RangeInclusive<u16>,
 }
 
-/// Every guest network port reservation on the host.
+/// Every guest network port reservation on the host. Windows Server 2025 has
+/// this, Windows Server 2022 doesn't.
 pub fn guest_network_port_reservations() -> Result<Vec<PortRangeEntry>> {
     let mut count = 0u32;
     let mut entries = core::ptr::null_mut();
