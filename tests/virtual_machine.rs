@@ -469,6 +469,10 @@ fn runs_linux_containers() {
     init.stdout.as_mut().unwrap().read_exact(&mut line).unwrap();
     assert_eq!(&line, b"init got this\n");
 
+    // Who pulls an image can read the disks that it has, also while a VM does.
+    let error = linux::root_hash(&base).unwrap_err();
+    assert!(format!("{error:#}").contains("dm-verity"), "{error:#}");
+
     let run = |container: &LinuxContainer, line: &str| {
         let output = container.command("sh").args(["-c", line]).output().unwrap();
         println!("{line}: {output:?}");
@@ -528,7 +532,8 @@ fn runs_linux_containers() {
         container
     };
     let (two, three) = std::thread::scope(|scope| {
-        let two = scope.spawn(|| start("two", &[&base, &layer]));
+        // An image can have the same layer twice. The upper one counts.
+        let two = scope.spawn(|| start("two", &[&layer, &base, &layer]));
         let three = start("three", &[&base]);
         (two.join().unwrap(), three)
     });

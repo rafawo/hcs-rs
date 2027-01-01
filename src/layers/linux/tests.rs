@@ -6,8 +6,11 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
+use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::process::Command;
+
+use winerror_rs::codes;
 
 use super::*;
 
@@ -19,6 +22,9 @@ type Entry<'a> = (
     &'a [u8],
     &'a [(&'a str, &'a [u8])],
 );
+
+/// The root of a layer, whatever its disk is.
+const ROOT: usize = Writer::<Cursor<Vec<u8>>>::ROOT;
 
 fn tar(entries: &[Entry<'_>]) -> Vec<u8> {
     let mut builder = tar::Builder::new(Vec::new());
@@ -69,8 +75,7 @@ fn entries(archive: &[u8]) -> Vec<(String, EntryType, String, Vec<u8>, String)> 
             header.mtime().unwrap()
         );
         if matches!(entry.kind, EntryType::Char | EntryType::Block) {
-            let major = header.device_major().unwrap().unwrap();
-            let minor = header.device_minor().unwrap().unwrap();
+            let (major, minor) = header.device().unwrap();
             numbers += &format!(" {major}:{minor}");
         }
         for (key, value) in &entry.records {
@@ -100,11 +105,17 @@ fn listed_by_tar(archive: &[u8]) -> Vec<String> {
     names.lines().map(str::to_owned).collect()
 }
 
-/// Imports `archive`, has e2fsck check the disk, and returns the disk.
-fn import(archive: &[u8]) -> (ImportedLinuxLayer, Vec<u8>) {
-    let (imported, size, disk) = write_ext4(Cursor::new(Vec::new()), archive).unwrap();
+/// Imports `archive`, and returns the disk.
+fn write(archive: impl Read) -> io::Result<(ImportedLinuxLayer, Vec<u8>)> {
+    let (imported, size, disk) = write_ext4(Cursor::new(Vec::new()), archive, 1 << 30)?;
     let disk = disk.into_inner();
     assert_eq!(disk.len() as u64, size);
+    Ok((imported, disk))
+}
+
+/// Imports `archive`, has e2fsck check the disk, and returns the disk.
+fn import(archive: &[u8]) -> (ImportedLinuxLayer, Vec<u8>) {
+    let (imported, disk) = write(archive).unwrap();
     check(&disk);
     (imported, disk)
 }
@@ -123,11 +134,13 @@ fn check(disk: &[u8]) {
     }
     let path = temp_file(&format!("check-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::write(&path, disk).unwrap();
-    let output = Command::new("e2fsck")
-        .args(["-f", "-n"])
-        .arg(&path)
-        .output();
-    std::fs::remove_file(&path).unwrap();
+    check_file(&path);
+}
+
+/// Runs e2fsck for the disk in a file, and deletes the file.
+fn check_file(path: &Path) {
+    let output = Command::new("e2fsck").args(["-f", "-n"]).arg(path).output();
+    std::fs::remove_file(path).unwrap();
     let output = output.expect("the tests need e2fsprogs");
     assert!(
         output.status.success(),
@@ -228,6 +241,7 @@ fn every_kind_of_file_survives_import_and_export() {
     assert_eq!(imported.deleted, 0);
 
     let exported = export(&disk, "");
+    assert!(exported.ends_with(&[0; 1024]));
     let mut expected = entries(&archive);
     let mut found = entries(&exported);
     // The directory comes before what is in it, whose names are sorted.
@@ -330,6 +344,18 @@ fn deleted_files_become_whiteouts_and_come_back() {
         .collect();
     assert_eq!(etc, ["new", ".wh.passwd"]);
 
+    // Only the directory hides what is below, not what it replaces.
+    let (_, disk) = import(&tar(&[
+        ("file", EntryType::Regular, "", b"", &[]),
+        ("file/", EntryType::Directory, "", b"", &[]),
+        (".wh.both", EntryType::Regular, "", b"", &[]),
+        ("both", EntryType::Regular, "", b"", &[]),
+        ("both/", EntryType::Directory, "", b"", &[]),
+    ]));
+    let names = entries(&export(&disk, "")).into_iter().map(|entry| entry.0);
+    let expected = ["both/", "both/.wh..wh..opq", "file/", "file/.wh..wh..opq"];
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+
     // A layer can also hide everything below it.
     let (imported, disk) = import(&tar(&[
         ("file", EntryType::Regular, "", b"", &[]),
@@ -339,6 +365,59 @@ fn deleted_files_become_whiteouts_and_come_back() {
     assert_eq!((imported.files, imported.deleted), (1, 1));
     let names = entries(&export(&disk, "")).into_iter().map(|entry| entry.0);
     assert_eq!(names.collect::<Vec<_>>(), [".wh..wh..opq", "file"]);
+}
+
+/// Linux formats disks with a folder of that name, but it's not special in a
+/// layer.
+#[test]
+fn a_layer_can_have_or_delete_lost_and_found() {
+    for (files, expected) in [
+        (
+            &[("lost+found", EntryType::Regular, "", &b"text"[..], &[][..])][..],
+            &["lost+found"][..],
+        ),
+        (
+            &[("lost+found/", EntryType::Directory, "", b"", &[])],
+            &["lost+found/"],
+        ),
+        (
+            &[(".wh.lost+found", EntryType::Regular, "", b"", &[])],
+            &[".wh.lost+found"],
+        ),
+        (&[], &[]),
+    ] {
+        let found = entries(&export(&import(&tar(files)).1, ""));
+        let names: Vec<_> = found.iter().map(|entry| entry.0.as_str()).collect();
+        assert_eq!(names, expected);
+    }
+}
+
+#[test]
+fn attributes_that_linux_does_not_have_are_left_out() {
+    let (_, disk) = import(&tar(&[
+        (
+            "file",
+            EntryType::Regular,
+            "",
+            b"",
+            &[
+                ("SCHILY.xattr.com.apple.provenance", b"1"),
+                ("SCHILY.xattr.user.", b"2"),
+                ("SCHILY.xattr.user.name", b"3"),
+            ],
+        ),
+        (
+            "other",
+            EntryType::Regular,
+            "",
+            b"",
+            &[("SCHILY.xattr.com.apple.provenance", b"1")],
+        ),
+    ]));
+    let found = entries(&export(&disk, ""));
+    let numbers = "4640 1000 100 1600000000";
+    assert_eq!(found[0].4, format!("{numbers} SCHILY.xattr.user.name=33"));
+    assert_eq!(found[1].4, numbers);
 }
 
 #[test]
@@ -376,24 +455,134 @@ fn many_files_take_several_groups() {
     let (imported, disk) = import(&tar(&files));
     assert_eq!(imported.files, 40_001);
     assert_eq!(entries(&export(&disk, "d")).len(), 40_001);
+
+    // Without contents, they need nothing of the second group but its inodes.
+    let mut layer = Writer::new(Cursor::new(Vec::new()), 1 << 30).unwrap();
+    for index in 0..40_000 {
+        let file = layer.special(Metadata::default(), Kind::Fifo).unwrap();
+        let name = index.to_string();
+        layer.link(ROOT, name.as_bytes(), file).unwrap();
+    }
+    let (size, disk) = layer.finish().unwrap();
+    assert_eq!(disk.get_ref().len() as u64, size);
+    check(disk.get_ref());
+}
+
+/// A disk in memory. It only has the blocks that aren't empty.
+#[derive(Default)]
+struct SparseDisk {
+    blocks: BTreeMap<u64, Vec<u8>>,
+    at: u64,
+}
+
+impl SparseDisk {
+    /// The block that comes next, where in it, and how much of `length` bytes
+    /// is in it.
+    fn next(&self, length: usize) -> (u64, usize, usize) {
+        let start = (self.at % 4096) as usize;
+        (self.at / 4096, start, length.min(4096 - start))
+    }
+}
+
+impl Write for SparseDisk {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        let (number, start, length) = self.next(bytes.len());
+        if bytes[..length] != [0; 4096][..length] {
+            let block = self.blocks.entry(number).or_insert_with(|| vec![0; 4096]);
+            block[start..start + length].copy_from_slice(&bytes[..length]);
+        }
+        self.at += length as u64;
+        Ok(length)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Read for SparseDisk {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let (number, start, length) = self.next(buffer.len());
+        match self.blocks.get(&number) {
+            Some(block) => buffer[..length].copy_from_slice(&block[start..start + length]),
+            None => buffer[..length].fill(0),
+        }
+        self.at += length as u64;
+        Ok(length)
+    }
+}
+
+impl Seek for SparseDisk {
+    fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+        let io::SeekFrom::Start(at) = to else {
+            unimplemented!()
+        };
+        self.at = at;
+        Ok(at)
+    }
+}
+
+/// An extent has up to 128 MiB, and the inode has room for four of them.
+#[test]
+fn large_files_take_several_extents() {
+    // Each extent starts with a block that isn't empty.
+    let contents = [2, 5].map(|extents| {
+        let block = |extent: u64| (extent * 32768, vec![extent as u8 + 1; 4096]);
+        (0..extents).map(block).collect::<BTreeMap<_, _>>()
+    });
+    let mut layer = Writer::new(SparseDisk::default(), u64::MAX).unwrap();
+    for (name, blocks) in [b"2", b"5"].into_iter().zip(contents.clone()) {
+        let size = (blocks.len() as u64 - 1) * (128 << 20) + 4096;
+        let content = SparseDisk { blocks, at: 0 };
+        let file = layer.file(Metadata::default(), size, content).unwrap();
+        layer.link(ROOT, name, file).unwrap();
+    }
+    let (size, disk) = layer.finish().unwrap();
+    if cfg!(target_os = "linux") {
+        let path = temp_file("large");
+        let mut file = File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        for (number, block) in &disk.blocks {
+            file.seek(io::SeekFrom::Start(number * 4096)).unwrap();
+            file.write_all(block).unwrap();
+        }
+        check_file(&path);
+    }
+    let mut disk = Reader::open(disk).unwrap();
+    for (inode, content) in [12, 13].into_iter().zip(contents) {
+        let inode = disk.inode(inode).unwrap();
+        let mut file = SparseDisk::default();
+        disk.copy(&inode, &mut file).unwrap();
+        assert!(file.blocks == content, "{:?}", file.blocks.keys());
+    }
 }
 
 #[test]
 fn an_empty_layer_is_a_valid_disk() {
-    let (imported, _) = import(&tar(&[]));
+    let (imported, disk) = import(&tar(&[]));
     assert_eq!(imported.files, 0);
+    // Containers share layers, so Linux must not mount any for writing. This is
+    // ext4's feature RO_COMPAT_READONLY.
+    assert_eq!(disk[1024 + 101] & 0x10, 0x10);
 }
 
 #[test]
 fn unsafe_archives_are_refused() {
     let refused = |files: &[Entry<'_>]| {
-        write_ext4(Cursor::new(Vec::new()), tar(files).as_slice())
-            .map(drop)
-            .unwrap_err()
-            .to_string()
+        let error = write(tar(files).as_slice()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData, "{error}");
+        error.to_string()
     };
     let error = refused(&[("a/../../b", EntryType::Regular, "", b"", &[])]);
     assert!(error.contains(".."), "{error}");
+    for name in ["d/.wh.", "d/.wh..", "d/.wh..."] {
+        let error = refused(&[(name, EntryType::Regular, "", b"", &[])]);
+        assert!(error.contains("deleted"), "{error}");
+    }
+    let long = "a/".repeat(2048);
+    let long = [("path", long.as_bytes())];
+    let error = refused(&[("long", EntryType::Regular, "", b"", &long)]);
+    assert!(error.contains("4,095"), "{error}");
     let error = refused(&[
         ("link", EntryType::Symlink, "/etc", b"", &[]),
         ("link/passwd", EntryType::Regular, "", b"", &[]),
@@ -403,6 +592,42 @@ fn unsafe_archives_are_refused() {
     assert!(error.contains("target"), "{error}");
     let error = refused(&[("./", EntryType::Symlink, "/etc", b"", &[])]);
     assert!(error.contains("root"), "{error}");
+    // One file among many: the error says which.
+    let acl = [(
+        "SCHILY.xattr.system.posix_acl_access",
+        &b"\x02\0\0\0\x01"[..],
+    )];
+    let error = refused(&[("acl", EntryType::Regular, "", b"", &acl)]);
+    assert!(error.starts_with("acl: "), "{error}");
+    let large = [("SCHILY.xattr.user.large", &[1; 4096][..])];
+    let error = refused(&[("large/", EntryType::Directory, "", b"", &large)]);
+    assert!(error.starts_with("large/: "), "{error}");
+}
+
+/// Whoever calls it, the writer makes no damaged file system.
+#[test]
+fn names_that_no_file_can_have_are_refused() {
+    let mut layer = Writer::new(Cursor::new(Vec::new()), 1 << 20).unwrap();
+    let fifo = layer.special(Metadata::default(), Kind::Fifo).unwrap();
+    for name in [&b""[..], b".", b"..", b"a/b", b"a\0b", &[b'a'; 256]] {
+        assert!(layer.link(ROOT, name, fifo).is_err(), "{name:?}");
+    }
+    layer.link(ROOT, &[b'a'; 255], fifo).unwrap();
+    for target in [&b""[..], b"a\0b", &[b'a'; 4096]] {
+        assert!(layer.symlink(Metadata::default(), target).is_err());
+    }
+}
+
+#[test]
+fn paths_can_lead_back_up_inside_the_layer() {
+    let (_, disk) = import(&tar(&[
+        ("a/../dir/./file", EntryType::Regular, "", b"", &[]),
+        ("hard", EntryType::Link, "x/../dir/file", b"", &[]),
+    ]));
+    let found = entries(&export(&disk, "a/../dir/../"));
+    let names: Vec<_> = found.iter().map(|entry| entry.0.as_str()).collect();
+    assert_eq!(names, ["dir/", "dir/file", "hard"]);
+    assert_eq!(found[2].2, "dir/file");
 }
 
 #[test]
@@ -414,7 +639,7 @@ fn numbers_that_linux_has_no_room_for_are_refused() {
         header.set_device_minor(minor).unwrap();
         header.set_cksum();
         archive[..512].copy_from_slice(header.as_bytes());
-        write_ext4(Cursor::new(Vec::new()), archive.as_slice())
+        write(archive.as_slice())
     };
     assert!(device((1 << 12) - 1, (1 << 20) - 1).is_ok());
     assert!(device(1 << 12, 0).is_err());
@@ -424,34 +649,298 @@ fn numbers_that_linux_has_no_room_for_are_refused() {
     let mut files: Vec<Entry<'_>> = vec![("file", EntryType::Regular, "", b"", &[])];
     let link = |name| (name, EntryType::Link, "file", &b""[..], &[][..]);
     files.extend(names.iter().map(|name| link(name.as_str())));
-    let error = write_ext4(Cursor::new(Vec::new()), tar(&files).as_slice());
-    let error = error.map(drop).unwrap_err().to_string();
+    let error = write(tar(&files).as_slice()).unwrap_err().to_string();
     assert!(error.contains("65,000"), "{error}");
+}
+
+/// A small archive can ask for a lot.
+#[test]
+fn a_disk_gets_no_larger_than_allowed() {
+    const MAX: u64 = 1 << 20;
+
+    /// Fails the test if something behind the maximum is written.
+    struct Small(Cursor<Vec<u8>>);
+
+    impl Write for Small {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            assert!(self.0.position() + bytes.len() as u64 <= MAX);
+            self.0.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Seek for Small {
+        fn seek(&mut self, to: io::SeekFrom) -> io::Result<u64> {
+            self.0.seek(to)
+        }
+    }
+
+    let size = |archive: &[u8], max_size| {
+        let written = write_ext4(Small(Cursor::new(Vec::new())), archive, max_size);
+        written.map(|(_, size, _)| size)
+    };
+    let content = (
+        "dir/file",
+        EntryType::Regular,
+        "",
+        &[1; 99_999][..],
+        &[][..],
+    );
+    let archive = tar(&[content]);
+    let needed = size(&archive, MAX).unwrap();
+    assert_eq!(size(&archive, needed).unwrap(), needed);
+    assert!(size(&archive, needed - 1).is_err());
+
+    let refused = |archive: &[u8]| {
+        let error = size(archive, MAX).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::FileTooLarge, "{error}");
+        error.to_string()
+    };
+    let mut hole = tar::Header::new_gnu();
+    hole.set_path("hole").unwrap();
+    hole.set_entry_type(EntryType::GNUSparse);
+    hole.set_size(0);
+    hole.as_gnu_mut().unwrap().set_real_size(4 << 30);
+    hole.set_cksum();
+    assert!(refused(hole.as_bytes()).starts_with("hole: "));
+    // Together with the other file, it has more bytes than a number can say.
+    let records = [("size", &b"18446744073709551104"[..])];
+    let huge = ("huge", EntryType::Regular, "", &b""[..], &records[..]);
+    assert!(refused(&tar(&[content, huge])).starts_with("huge: "));
+
+    // 1 MiB has 256 blocks, of which the file system's descriptors take 33.
+    let names: Vec<_> = (0..224).map(|index| index.to_string()).collect();
+    let add = |kind, target, content, records| -> Vec<Entry<'_>> {
+        let names = names.iter().map(String::as_str);
+        names
+            .map(|name| (name, kind, target, content, records))
+            .collect()
+    };
+    let empty = add(EntryType::Regular, "", &b""[..], &[]);
+    refused(&tar(&empty));
+    let links = add(EntryType::Link, "file", b"", &[]);
+    let file = ("file", EntryType::Regular, "", &b"text"[..], &[][..]);
+    refused(&tar(&[&[file], &links[1..]].concat()));
+    let attribute = [("SCHILY.xattr.user.name", &b"value"[..])];
+    let files = add(EntryType::Regular, "", b"text", &attribute);
+    refused(&tar(&files[..112]));
+    let path = "a/".repeat(250);
+    let path = [("path", path.as_bytes())];
+    refused(&tar(&[("", EntryType::Directory, "", b"", &path)]));
+
+    let mut layer = Writer::new(Cursor::new(Vec::new()), u64::MAX).unwrap();
+    let error = layer.file(Metadata::default(), (170 << 30) + 1, io::empty());
+    assert!(error.unwrap_err().to_string().contains("170 GiB"));
+}
+
+/// What the archive's own checks tell, at the very end.
+#[test]
+fn damaged_compressed_layers_are_refused() {
+    struct ByteByByte<'a>(&'a [u8]);
+
+    impl Read for ByteByByte<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            let length = buffer.len().min(1);
+            self.0.read(&mut buffer[..length])
+        }
+    }
+
+    let archive = tar(&[("file", EntryType::Regular, "", &[b'a'; 10_000], &[])]);
+    // Without compression, a changed byte is still valid data.
+    let mut gzip = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::none());
+    gzip.write_all(&archive).unwrap();
+    let gzip = gzip.finish().unwrap();
+    let read = |gzip: &[u8]| {
+        let archive = super::super::decompressed(ByteByByte(gzip))?;
+        write(archive).map(|(imported, _)| imported.bytes)
+    };
+    assert_eq!(read(&gzip).unwrap(), 10_000);
+    assert!(read(&gzip[..gzip.len() - 4]).is_err());
+    let mut damaged = gzip;
+    let content = damaged.windows(4).position(|bytes| bytes == b"aaaa");
+    damaged[content.unwrap()] = b'b';
+    assert!(read(&damaged).is_err());
+}
+
+/// Numbers that other programs leave out, or write in their own way.
+#[test]
+fn owners_and_devices_in_other_notations() {
+    let import_with = |kind, fields: &[(usize, &[u8])], records: &[(&str, &[u8])]| {
+        let mut archive = tar(&[("file", kind, "", b"", records)]);
+        let header = archive.len() - 3 * 512;
+        let header = &mut archive[header..header + 512];
+        for &(at, bytes) in fields {
+            header[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut header = tar::Header::from_byte_slice(header).clone();
+        header.set_cksum();
+        let start = archive.len() - 3 * 512;
+        archive[start..start + 512].copy_from_slice(header.as_bytes());
+        let (_, disk) = write(archive.as_slice())?;
+        Ok::<_, io::Error>(entries(&export(&disk, "")).remove(0).4)
+    };
+    let empty = &[0; 8][..];
+    let fields = [(100, empty), (108, empty), (116, empty), (136, &[0; 12])];
+    let numbers = import_with(EntryType::Regular, &fields, &[]).unwrap();
+    assert_eq!(numbers, "0 0 0 0");
+    // -2 is `nobody` on some systems.
+    let nobody = format!("uid={}", hex::encode("4294967294"));
+    let minus_two = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE];
+    for (fields, records) in [
+        (&[(108, &minus_two[..])][..], &[][..]),
+        (&[], &[("uid", &b"-2"[..])]),
+    ] {
+        let numbers = import_with(EntryType::Regular, fields, records).unwrap();
+        assert!(numbers.ends_with(&nobody), "{numbers}");
+    }
+    for id in [&b"4294967296"[..], b"-2147483649", b"one"] {
+        assert!(import_with(EntryType::Regular, &[], &[("gid", id)]).is_err());
+    }
+    // It would delete the file below if its numbers were 0.
+    let numbers = [(329, empty), (337, empty)];
+    let error = import_with(EntryType::Char, &numbers, &[]).unwrap_err();
+    assert!(error.to_string().starts_with("file: "), "{error}");
+}
+
+/// A disk that Linux wrote. `scripts/ext4-disks.py` makes them, and says how.
+fn disk_from_linux(name: &str) -> Vec<u8> {
+    let disks = include_bytes!("../../../tests/data/ext4-disks.tar.gz");
+    let mut disks = Archive::new(super::super::decompressed(&disks[..]).unwrap());
+    while let Some(mut disk) = disks.next_entry().unwrap() {
+        if disk.path == name.as_bytes() {
+            let mut bytes = Vec::new();
+            disk.read_to_end(&mut bytes).unwrap();
+            return bytes;
+        }
+    }
+    panic!("there is no disk {name}");
+}
+
+/// Linux uses more of ext4 than the writer here does.
+#[test]
+fn reads_what_a_container_changed() {
+    use EntryType as Type;
+
+    const FILE: &str = "644 0 0 1600000000";
+    const FOLDER: &str = "755 0 0 1600000000";
+    const DELETED: &str = "0 0 0 0";
+    let disk = disk_from_linux("container.img");
+    let found = entries(&export(&disk, "container/upper"));
+
+    let mut expected = Vec::new();
+    let mut add = |path: &str, kind, target: &str, content: &[u8], numbers: &str| {
+        let (path, target) = (path.to_owned(), target.to_owned());
+        expected.push((path, kind, target, content.to_vec(), numbers.to_owned()));
+    };
+    let capability = [&[1, 0, 0, 2, 0, 0x20][..], &[0; 14]].concat();
+    let attributes = format!(
+        "640 0 0 1600000000 SCHILY.xattr.security.capability={} \
+         SCHILY.xattr.system.posix_acl_access={} SCHILY.xattr.user.large={}",
+        hex::encode(capability),
+        hex::encode(acl()),
+        hex::encode([b'l'; 1000])
+    );
+    add("attributes", Type::Regular, "", b"", &attributes);
+    add("block", Type::Block, "", b"", "600 0 0 1600000000 259:700");
+    add("char", Type::Char, "", b"", "600 0 0 1600000000 1:3");
+    add(".wh.deleted", Type::Regular, "", b"", DELETED);
+    add("fifo", Type::Fifo, "", b"", "600 0 0 1600000000");
+    let first = format!("644 100000 200000 0 mtime={}", hex::encode("-1.5"));
+    add("first", Type::Regular, "", b"first", &first);
+    let mut holes = vec![0; 9 * 8192 + 1];
+    for index in 0..10 {
+        holes[usize::from(index) * 8192] = b'0' + index;
+    }
+    let late = format!(
+        "644 0 0 5000000000 mtime={}",
+        hex::encode("5000000000.000000001")
+    );
+    add("holes", Type::Regular, "", &holes, &late);
+    add(
+        "long",
+        Type::Symlink,
+        &"t".repeat(60),
+        b"",
+        "777 0 0 1600000000",
+    );
+    add("many/", Type::Directory, "", b"", FOLDER);
+    for index in 0..120 {
+        add(
+            &format!("many/{index:060}"),
+            Type::Link,
+            "first",
+            b"",
+            &first,
+        );
+    }
+    add("merged/", Type::Directory, "", b"", FOLDER);
+    add("merged/changed", Type::Regular, "", b"old and new", FILE);
+    add("merged/.wh.socket", Type::Regular, "", b"", DELETED);
+    let acl = format!(
+        "{FOLDER} SCHILY.xattr.system.posix_acl_default={}",
+        hex::encode(acl())
+    );
+    add("new/", Type::Directory, "", b"", &acl);
+    add("replaced/", Type::Directory, "", b"", FOLDER);
+    add("replaced/.wh..wh..opq", Type::Regular, "", b"", DELETED);
+    add("replaced/new", Type::Regular, "", b"new", FILE);
+    add("short", Type::Symlink, "target", b"", "777 0 0 1600000000");
+    // The disk has the text there too, but Linux doesn't show it.
+    let mut unwritten = vec![b'x'; 20_000];
+    unwritten[4096..12288].fill(0);
+    add("unwritten", Type::Regular, "", &unwritten, FILE);
+
+    for (found, expected) in found.iter().zip(&expected) {
+        assert!(found == expected, "{} {} {}", found.0, found.4, expected.4);
+    }
+    assert_eq!(found.len(), expected.len());
+
+    // mkfs.ext4 makes a folder with that name and inode. Here it's a file.
+    let found = entries(&export(&disk, ""));
+    let found = found.iter().find(|entry| entry.0 == "lost+found");
+    assert_eq!(found.unwrap().3, b"found");
+}
+
+#[test]
+fn disks_in_use_or_with_redirects_are_refused() {
+    for (disk, folder, expected) in [
+        ("mounted-journal.img", "", "in use"),
+        ("mounted-no-journal.img", "", "in use"),
+        ("redirected.img", "folder/upper", "moved: overlayfs"),
+        ("redirected.img", "file/upper", "merged/changed: overlayfs"),
+    ] {
+        let disk = Cursor::new(disk_from_linux(disk));
+        let error = export_layer(disk, folder, io::sink()).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    }
 }
 
 /// Reads a file system that mkfs.ext4 made, with the features Linux uses.
 #[test]
 #[cfg(target_os = "linux")]
-fn reads_what_linux_writes() {
+fn reads_what_mkfs_writes() {
     use std::os::unix::fs::symlink;
 
     let source = temp_file("source");
     let _ = std::fs::remove_dir_all(&source);
-    std::fs::create_dir_all(source.join("upper/dir")).unwrap();
+    std::fs::create_dir_all(source.join("dir")).unwrap();
     let big: Vec<u8> = (0..3_000_000u32).flat_map(u32::to_le_bytes).collect();
-    std::fs::write(source.join("upper/big"), &big).unwrap();
-    std::fs::hard_link(source.join("upper/big"), source.join("upper/dir/same")).unwrap();
-    let holes = File::create(source.join("upper/holes")).unwrap();
+    std::fs::write(source.join("big"), &big).unwrap();
+    std::fs::hard_link(source.join("big"), source.join("dir/same")).unwrap();
+    let holes = File::create(source.join("holes")).unwrap();
     holes.set_len(1_000_001).unwrap();
-    symlink("big", source.join("upper/short")).unwrap();
-    symlink("l".repeat(100), source.join("upper/long")).unwrap();
+    symlink("big", source.join("short")).unwrap();
+    symlink("l".repeat(100), source.join("long")).unwrap();
     for index in 0..2000 {
-        std::fs::write(source.join(format!("upper/dir/{index}")), "x").unwrap();
+        std::fs::write(source.join(format!("dir/{index}")), "x").unwrap();
     }
 
     for (name, options) in [
         ("default", &[][..]),
-        ("small", &["-b", "1024", "-I", "128"]),
+        ("small", &["-b1024", "-I128", "-Obigalloc", "-C16384"]),
     ] {
         let path = temp_file(name);
         let output = Command::new("mkfs.ext4")
@@ -466,7 +955,8 @@ fn reads_what_linux_writes() {
         let disk = std::fs::read(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
 
-        let found = entries(&export(&disk, "upper"));
+        let found = entries(&export(&disk, ""));
+        // mkfs.ext4 also makes the folder lost+found.
         assert_eq!(found.len(), 2006, "{name}");
         let find = |name: &str| found.iter().find(|entry| entry.0 == name).unwrap();
         assert!(find("big").3 == big);
@@ -514,6 +1004,276 @@ fn damaged_disks_are_errors() {
     }
 }
 
+/// One wrong field each, in a disk that is fine otherwise.
+#[test]
+fn disks_that_would_give_wrong_files_are_refused() {
+    let attributes = [
+        ("SCHILY.xattr.user.a", &[1; 2000][..]),
+        ("SCHILY.xattr.user.b", &[2; 1900][..]),
+    ];
+    let (_, disk) = import(&tar(&[
+        ("dir/", EntryType::Directory, "", b"", &[]),
+        ("dir/file", EntryType::Regular, "", b"content", &[]),
+        ("empty", EntryType::Regular, "", b"", &[]),
+        ("link", EntryType::Symlink, "target", b"", &attributes),
+    ]));
+    let expected = entries(&export(&disk, ""));
+    let u32_at = |at: usize| u32::from_le_bytes(disk[at..at + 4].try_into().unwrap());
+    // There is one table of inodes. The writer numbers files from 12 on.
+    let inode = |number: usize| u32_at(4096 + 8) as usize * 4096 + (number - 1) * 256;
+    let [root, dir, empty, link, file] = [2, 12, 13, 14, 15].map(inode);
+    let attributes = u32_at(link + 104) as usize * 4096;
+    let export = |changes: &[(usize, &[u8])]| {
+        let mut disk = disk.clone();
+        for &(at, bytes) in changes {
+            disk[at..at + bytes.len()].copy_from_slice(bytes);
+        }
+        let mut archive = Vec::new();
+        let exported = export_layer(Cursor::new(disk), "", &mut archive);
+        exported.map(|_| entries(&archive))
+    };
+    let refused = |changes: &[(usize, &[u8])], expected: &str| {
+        let error = format!("{:#}", export(changes).unwrap_err());
+        assert!(error.contains(expected), "{error}");
+    };
+    let same = |changes: &[(usize, &[u8])]| assert_eq!(export(changes).unwrap(), expected);
+
+    // Blocks of 128 KiB.
+    refused(&[(1024 + 24, &[7])], "superblock");
+    // Without a journal, only the state says whether the disk was unmounted.
+    for state in [0, 2, 3] {
+        refused(&[(1024 + 58, &[state])], "e2fsck");
+    }
+    let features = 1024 + 96;
+    refused(&[(features, &[0x46])], "e2fsck");
+    // Each puts something in another place, or in another form.
+    for feature in [0x1, 0x8, 0x10, 0x400, 0x1000, 0x8000, 0x1_0000, 0x2_0000] {
+        let changed = (u32_at(features) | feature).to_le_bytes();
+        let expected = format!("features {feature:#x} are");
+        refused(&[(features, &changed)], &expected);
+    }
+    // Names say what kind of file they have. Nothing here needs that.
+    same(&[(features, &[0x40])]);
+    // Group descriptors that are twice as large have more bits for the number
+    // of a block, and the superblock has more for how many there are.
+    let [wide, size] = [(features, &[0xC2][..]), (1024 + 254, &[64])];
+    same(&[wide, size]);
+    refused(&[wide, size, (4096 + 40, &[1])], "block number");
+    refused(&[wide, size, (1024 + 336, &[0xFF; 4])], "superblock");
+
+    // The extent of a folder says where it is in the folder, and its length.
+    let extent = dir + 40 + 12;
+    refused(
+        &[(dir + 4, &(1u32 << 30).to_le_bytes())],
+        "dir/: the folder",
+    );
+    refused(&[(dir + 4, &8192u32.to_le_bytes())], "dir/: the ext4");
+    refused(&[(extent, &[1])], "dir/: the ext4");
+    refused(&[(extent + 4, &32769u16.to_le_bytes())], "dir/: the ext4");
+    same(&[(extent + 4, &[2])]);
+    refused(&[(root, &0x8000u16.to_le_bytes())], "directory");
+    // The file `empty` gets the name of the folder that comes before it.
+    let names = u32_at(root + 40 + 12 + 8) as usize * 4096;
+    refused(&[(names + 42, &[3]), (names + 44, b"dir")], "one name");
+    // Blocks that the file system doesn't have.
+    refused(&[(file + 40 + 12 + 8, &[0xFF; 4])], "dir/file: the ext4");
+    refused(&[(link + 104, &[0xFF; 4])], "link: the ext4");
+    refused(&[(link + 118, &[1])], "link: the ext4");
+    // Empty files can be without extents, as those that hcsshim writes are.
+    same(&[(empty + 32, &[0; 4])]);
+
+    // The blocks of a link count those of its attributes, which can be more
+    // than one.
+    same(&[(link + 28, &[128])]);
+    refused(&[(link + 40, b"a\0")], "link: the ext4");
+    refused(&[(link + 4, &[0])], "link: the ext4");
+
+    // The first attribute gets a kind that Linux doesn't know, another name,
+    // and a value that takes a part of the other one's.
+    let first = attributes + 32;
+    let found = export(&[(first + 1, &[99])]).unwrap();
+    let hidden = found.iter().find(|entry| entry.0 == "link").unwrap();
+    assert!(!hidden.4.contains("user.a=") && hidden.4.contains("user.b="));
+    refused(&[(first + 16, b"\0")], "link: the ext4");
+    refused(&[(first + 8, &4000u32.to_le_bytes())], "link: the ext4");
+    refused(
+        &[
+            (first + 2, &100u16.to_le_bytes()),
+            (first + 8, &3000u32.to_le_bytes()),
+        ],
+        "link: the ext4",
+    );
+}
+
+/// A damaged disk can have any number of files.
+#[test]
+fn an_export_has_a_limit_for_its_memory() {
+    let (_, disk) = import(&tar(&[
+        ("dir/", EntryType::Directory, "", b"", &[]),
+        ("dir/file", EntryType::Regular, "", b"", &[]),
+        ("hard", EntryType::Link, "dir/file", b"", &[]),
+    ]));
+    let new = || Export::new(Reader::open(Cursor::new(&disk)).unwrap(), io::sink());
+
+    // The paths of files that have other names too.
+    for (used, fits) in [(MAX_LINK_PATHS - 108, true), (MAX_LINK_PATHS - 107, false)] {
+        let mut export = new();
+        let root = export.disk.root().unwrap();
+        export.link_paths = used;
+        export.open(&root, 0).unwrap();
+        assert_eq!(export.walk().is_ok(), fits);
+    }
+
+    // The names in the folders that it isn't done with.
+    let mut export = new();
+    let (root, dir) = (export.disk.root().unwrap(), export.disk.inode(12).unwrap());
+    export.open(&root, 0).unwrap();
+    export.open[0].size = MAX_FOLDERS - 4095;
+    assert!(export.open(&dir, 0).is_err());
+    export.open[0].size -= 1;
+    export.seen.clear();
+    export.open(&dir, 0).unwrap();
+}
+
+#[test]
+fn only_folders_can_be_exported() {
+    let (_, disk) = import(&tar(&[
+        ("dir/file", EntryType::Regular, "", b"", &[]),
+        ("link", EntryType::Symlink, "dir", b"", &[]),
+    ]));
+    for (folder, code) in [
+        ("missing", codes::ERROR_FILE_NOT_FOUND),
+        ("dir/file", codes::ERROR_DIRECTORY),
+        ("link", codes::ERROR_DIRECTORY),
+    ] {
+        let error = export_layer(Cursor::new(&disk), folder, io::sink()).unwrap_err();
+        assert_eq!(error.code(), code, "{error:#}");
+        assert!(format!("{error:#}").contains(folder), "{error:#}");
+    }
+}
+
+/// Folders that an import never makes.
+#[test]
+fn folders_that_lead_too_far_are_refused() {
+    type Disk = Cursor<Vec<u8>>;
+    let refused = |fill: fn(&mut Writer<Disk>) -> io::Result<()>, expected: &str| {
+        let mut layer = Writer::new(Disk::default(), 1 << 20).unwrap();
+        fill(&mut layer).unwrap();
+        let (_, disk) = layer.finish().unwrap();
+        let error = export_layer(disk, "", io::sink()).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+    };
+    let in_itself = |layer: &mut Writer<Disk>| {
+        let dir = layer.directory(ROOT, b"dir", Metadata::default())?;
+        layer.link(dir, b"again", dir)
+    };
+    refused(in_itself, "dir/again/: the folder is in two places");
+    let deep = |layer: &mut Writer<Disk>| {
+        let mut dir = ROOT;
+        for _ in 0..17 {
+            dir = layer.directory(dir, &[b'd'; 250], Metadata::default())?;
+        }
+        Ok(())
+    };
+    refused(deep, "4,095");
+}
+
+/// What a container can do that an archive can't say.
+#[test]
+fn files_that_no_archive_can_have() {
+    type Disk = Cursor<Vec<u8>>;
+    let new = || Writer::new(Disk::default(), 1 << 20).unwrap();
+    let with = |xattrs: &[(&[u8], &[u8])]| Metadata {
+        xattrs: xattrs
+            .iter()
+            .map(|(name, value)| (name.to_vec(), value.to_vec()))
+            .collect(),
+        ..Metadata::default()
+    };
+    let finish = |layer: Writer<Disk>| layer.finish().unwrap().1.into_inner();
+
+    // What a socket replaces has to be hidden, in the folders that show what
+    // the layers below have.
+    let mut layer = new();
+    let origin = with(&[(ORIGIN_XATTR, b"id")]);
+    let copied = layer.directory(ROOT, b"copied", origin.clone()).unwrap();
+    let opaque = layer.directory(ROOT, b"opaque", origin).unwrap();
+    layer.set_opaque(opaque);
+    let new_one = layer.directory(ROOT, b"new", with(&[])).unwrap();
+    for folder in [ROOT, copied, opaque, new_one] {
+        let socket = layer.special(with(&[]), Kind::Socket).unwrap();
+        layer.link(folder, b"socket", socket).unwrap();
+    }
+    let found = entries(&export(&finish(layer), ""));
+    let names = found.iter().map(|entry| entry.0.as_str());
+    let expected = [
+        "copied/",
+        "copied/.wh.socket",
+        "new/",
+        "opaque/",
+        "opaque/.wh..wh..opq",
+        ".wh.socket",
+    ];
+    assert_eq!(names.collect::<Vec<_>>(), expected);
+    assert!(found.iter().all(|entry| !entry.4.contains("overlay")));
+
+    // An equals sign ends the name of an attribute.
+    let mut layer = new();
+    let attributes = with(&[(b"user.a=b", b"1"), (b"user.\xFF", b"2")]);
+    let file = layer.file(attributes, 0, io::empty()).unwrap();
+    layer.link(ROOT, b"file", file).unwrap();
+    let archive = export(&finish(layer), "");
+    let mut archive = Archive::new(archive.as_slice());
+    let records = archive.next_entry().unwrap().unwrap().records;
+    let expected = [(b"SCHILY.xattr.user.\xFF".to_vec(), b"2".to_vec())];
+    assert_eq!(records, expected.into());
+
+    // Everyone would take this for a deleted file. After an error, the archive
+    // doesn't look complete.
+    let mut layer = new();
+    for name in [&b".a"[..], b".wh.b"] {
+        let file = layer.file(with(&[]), 1, &b"x"[..]).unwrap();
+        layer.link(ROOT, name, file).unwrap();
+    }
+    let mut archive = Vec::new();
+    let error = export_layer(Cursor::new(finish(layer)), "", &mut archive).unwrap_err();
+    assert!(format!("{error:#}").contains(".wh.b: "), "{error:#}");
+    assert_eq!(archive.len(), 1024);
+}
+
+/// A header's octal digits end there.
+#[test]
+fn files_can_have_8_gib() {
+    let (_, mut disk) = import(&tar(&[("file", EntryType::Regular, "", b"", &[])]));
+    // The high half of the size, in inode 12 of the only table of inodes.
+    let table = u32::from_le_bytes(disk[4096 + 8..4096 + 12].try_into().unwrap());
+    disk[table as usize * 4096 + 11 * 256 + 108] = 2;
+    // Only has room for the header, not for the zeros.
+    let mut header = [0; 512];
+    assert!(export_layer(Cursor::new(disk), "", &mut header[..]).is_err());
+    let mut archive = Archive::new(&header[..]);
+    assert_eq!(archive.next_entry().unwrap().unwrap().size, 8 << 30);
+}
+
+#[test]
+fn an_archive_that_could_not_be_written_is_an_error() {
+    /// Notices it late, as a buffered writer does.
+    struct Full;
+
+    impl Write for Full {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Err(io::ErrorKind::StorageFull.into())
+        }
+    }
+
+    let (_, disk) = import(&tar(&[]));
+    assert!(export_layer(Cursor::new(disk), "", Full).is_err());
+}
+
 #[test]
 fn a_layer_on_disk_is_a_fixed_vhd() {
     let path = temp_file("layer").with_extension("vhd");
@@ -531,6 +1291,13 @@ fn a_layer_on_disk_is_a_fixed_vhd() {
     assert!(import_layer(&path, archive.as_slice()).is_err());
     assert!(path.exists());
     std::fs::remove_file(&path).unwrap();
+    // The footer is a part of the file.
+    for (size, fits) in [(imported.disk_size, true), (imported.disk_size - 1, false)] {
+        let options = LinuxLayerImport::new().max_disk_size(size);
+        assert_eq!(options.import(&path, archive.as_slice()).is_ok(), fits);
+        assert_eq!(path.exists(), fits);
+        let _ = std::fs::remove_file(&path);
+    }
     for (archive, expected) in [
         (&b"not a tar, but long enough"[..], ""),
         (b"\x28\xB5\x2F\xFD", "zstd"),
@@ -538,5 +1305,54 @@ fn a_layer_on_disk_is_a_fixed_vhd() {
         let error = import_layer(&path, archive).unwrap_err();
         assert!(format!("{error:#}").contains(expected), "{error:#}");
         assert!(!path.exists());
+    }
+}
+
+#[cfg(any(windows, feature = "pull"))]
+#[test]
+fn a_root_hash_is_what_the_disk_has() {
+    let path = temp_file("verity").with_extension("vhd");
+    let archive = tar(&[("file", EntryType::Regular, "", b"content", &[])]);
+    let _ = std::fs::remove_file(&path);
+    let plain = import_layer(&path, archive.as_slice()).unwrap();
+    assert_eq!(plain.root_hash, None);
+    let error = root_hash(&path).unwrap_err();
+    assert!(format!("{error:#}").contains("dm-verity"), "{error:#}");
+    std::fs::remove_file(&path).unwrap();
+
+    let options = LinuxLayerImport::new().dm_verity(true);
+    let hashed = options.import(&path, archive.as_slice()).unwrap();
+    assert_eq!(root_hash(&path).unwrap(), hashed.root_hash.unwrap());
+    let disk = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(disk.len() as u64, hashed.disk_size);
+    let (disk, footer) = disk.split_at(disk.len() - 512);
+    assert!(footer.starts_with(b"conectix"));
+    assert_eq!(footer[48..56], (disk.len() as u64).to_be_bytes());
+    // The file system itself is the same, and the hashes are behind it.
+    let (_, file_system) = import(&archive);
+    assert!(disk.starts_with(&file_system));
+    assert!(disk[file_system.len()..].starts_with(b"verity"));
+
+    for (size, fits) in [(hashed.disk_size, true), (hashed.disk_size - 1, false)] {
+        let options = options.clone().max_disk_size(size);
+        let result = options.import(&path, archive.as_slice());
+        // The same layer always gets the same root hash.
+        assert_eq!(result.ok(), fits.then_some(hashed));
+        assert_eq!(path.exists(), fits);
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+#[cfg(feature = "pull")]
+#[test]
+fn a_disk_says_whether_it_hides_the_layers_below() {
+    let path = temp_file("hides");
+    for (name, hides) in [(".wh..wh..opq", true), ("dir/.wh..wh..opq", false)] {
+        let (imported, disk) = import(&tar(&[(name, EntryType::Regular, "", b"", &[])]));
+        assert_eq!(imported.hides_layers_below, hides);
+        std::fs::write(&path, disk).unwrap();
+        assert_eq!(hides_layers_below(&path).unwrap(), hides);
+        std::fs::remove_file(&path).unwrap();
     }
 }

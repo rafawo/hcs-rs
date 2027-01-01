@@ -337,9 +337,10 @@ impl LinuxContainerBuilder {
     /// did, with the same path or ID.
     ///
     /// `layers` are the image's layers as ext4 disks, the base first, which
-    /// [`import_layer`] makes. Containers can share them. `scratch` is the
-    /// container's own disk, from [`create_linux_scratch`], and keeps what
-    /// the container changes.
+    /// [`import_layer`] makes. Containers can share them. If a layer hides
+    /// everything below it, as the import's result says, leave out the layers
+    /// below. `scratch` is the container's own disk, from
+    /// [`create_linux_scratch`], and keeps what the container changes.
     ///
     /// It isn't running yet: call [`LinuxContainer::start`]. It keeps the VM
     /// running, even if `vm` is dropped, until it is closed.

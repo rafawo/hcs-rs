@@ -15,8 +15,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use dkreg::{Client, ImageRef, ImageStore, Layer, Platform, Pull};
 use winerror_rs::{Error, Result, codes};
 
+use super::decompressed;
 use super::hash::Hashed;
-use super::{decompressed, linux};
+use super::linux::{LinuxLayerImport, hides_layers_below};
 use crate::error::{invalid, io_error};
 
 /// Where the simple functions keep an image's layers until they are unpacked.
@@ -92,14 +93,18 @@ impl super::LayerStore {
 }
 
 /// Pulls a Linux image, such as `alpine:3.23`, and writes each layer to a disk
-/// in `folder`, as [`linux::import_layer`] does. Returns the disks, the base
-/// layer's first.
+/// in `folder`, as [`linux::import_layer`](super::linux::import_layer) does.
+///
+/// Returns the disks to stack for a container, the base layer's first. They can
+/// be fewer than the image's layers: no disk is there twice, as overlayfs
+/// refuses that, and none is there that a layer above it hides completely.
 ///
 /// Takes the image for this computer's architecture. The disks are named by
 /// their layers' diff IDs, and a disk that is there already isn't pulled
 /// again, so images in one folder share them. A layer whose content doesn't
 /// match its diff ID fails with `ERROR_CRC`. Downloads are in the folder while
-/// they are needed. For more choices, use [`pull_linux_with`].
+/// they are needed. For more choices, such as disks of more than 16 GiB, use
+/// [`pull_linux_with`].
 ///
 /// Several threads and processes can use one folder. A pull that is killed
 /// can leave a file that ends in `.partial`.
@@ -114,12 +119,17 @@ pub fn pull_linux(folder: &Path, image: &str) -> Result<Vec<PathBuf>> {
     let pull = client
         .pull(&name)
         .platform(Platform::new("linux", architecture));
-    pull_linux_with(folder, pull, &downloads, false)
+    pull_linux_with(folder, pull, &downloads, false, &LinuxLayerImport::new())
 }
 
 /// Does `pull` into `downloads`, and writes the layers to disks in `folder`
-/// as [`pull_linux`] does. Set the pull's platform to a Linux one.
-/// `keep_downloads` says whether the packed layers stay in `downloads`.
+/// as [`pull_linux`] does, with the options in `import`. Set the pull's
+/// platform to a Linux one. `keep_downloads` says whether the packed layers
+/// stay in `downloads`.
+///
+/// Disks with [dm-verity](LinuxLayerImport::dm_verity) hashes have names of
+/// their own, so they can be in one folder with others.
+/// [`linux::root_hash`](super::linux::root_hash) reads their root hashes.
 ///
 /// Replaces the pull's [`skip_layers`](Pull::skip_layers).
 pub fn pull_linux_with(
@@ -127,8 +137,9 @@ pub fn pull_linux_with(
     pull: Pull<'_>,
     downloads: &ImageStore,
     keep_downloads: bool,
+    import: &LinuxLayerImport,
 ) -> Result<Vec<PathBuf>> {
-    let disk = |layer: &Layer| folder.join(format!("{}.vhd", layer.diff_id().hex()));
+    let disk = |layer: &Layer| folder.join(import.disk_name(&layer.diff_id().hex()));
     std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder.display()))?;
     let image = pull
         .skip_layers(|layer| disk(layer).exists())
@@ -138,10 +149,9 @@ pub fn pull_linux_with(
     for layer in image.layers() {
         let disk = disk(&layer);
         if !disk.exists() {
-            let written = layer
-                .open()
-                .map_err(failed)
-                .and_then(|archive| write_disk(&disk, &layer.diff_id().to_string(), archive));
+            let diff_id = layer.diff_id().to_string();
+            let archive = layer.open().map_err(failed);
+            let written = archive.and_then(|archive| write_disk(&disk, &diff_id, archive, import));
             // Another pull may have written the same disk, deleted the
             // download, and started to use the disk.
             if written.is_err() && !disk.exists() {
@@ -151,14 +161,31 @@ pub fn pull_linux_with(
         if !keep_downloads {
             layer.delete_download().map_err(failed)?;
         }
-        disks.push(disk);
+        let hides_layers_below = hides_layers_below(&disk)?;
+        stack(&mut disks, disk, hides_layers_below);
     }
     Ok(disks)
 }
 
+/// Puts `disk` on top of `disks`.
+fn stack(disks: &mut Vec<PathBuf>, disk: PathBuf, hides_layers_below: bool) {
+    if hides_layers_below {
+        disks.clear();
+    }
+    // An image can have a layer twice, such as an empty one. The upper one has
+    // all that the lower one has.
+    disks.retain(|other| *other != disk);
+    disks.push(disk);
+}
+
 /// Writes the layer in `archive` to `disk`, which only shows up once it is
 /// complete and has the content that `diff_id` promises.
-fn write_disk(disk: &Path, diff_id: &str, archive: impl Read) -> Result<()> {
+fn write_disk(
+    disk: &Path,
+    diff_id: &str,
+    archive: impl Read,
+    import: &LinuxLayerImport,
+) -> Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let partial = disk.with_extension(format!("{}-{number}.partial", std::process::id()));
@@ -166,7 +193,7 @@ fn write_disk(disk: &Path, diff_id: &str, archive: impl Read) -> Result<()> {
     let _ = std::fs::remove_file(&partial);
 
     let written = Hashed::new(decompressed(archive)?).and_then(|mut tar| {
-        linux::import_layer(&partial, &mut tar)?;
+        import.import(&partial, &mut tar)?;
         tar.verify(diff_id)?;
         std::fs::rename(&partial, disk).map_err(|error| io_error(error, disk.display()))
     });
@@ -195,17 +222,43 @@ mod tests {
         // An empty tar, and something behind it, which is a part of the digest.
         let archive = [0; 4096];
         let disk = folder.join("layer.vhd");
+        let import = LinuxLayerImport::new();
 
         let other = Digest::of(&archive[..1024]).to_string();
-        let error = write_disk(&disk, &other, archive.as_slice()).unwrap_err();
+        let error = write_disk(&disk, &other, archive.as_slice(), &import).unwrap_err();
         assert!(error.detail().unwrap().contains(&other), "{error:#}");
         assert!(files().is_empty(), "{:?}", files());
 
         let digest = Digest::of(&archive).to_string();
         for _ in 0..2 {
-            write_disk(&disk, &digest, archive.as_slice()).unwrap();
+            write_disk(&disk, &digest, archive.as_slice(), &import).unwrap();
             assert_eq!(files(), ["layer.vhd"]);
         }
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn overlayfs_can_stack_the_disks() {
+        let stacked = |layers: &[(&str, bool)]| {
+            let mut disks = Vec::new();
+            for &(disk, hides_layers_below) in layers {
+                stack(&mut disks, disk.into(), hides_layers_below);
+            }
+            disks
+        };
+        let layers = [("base", false), ("empty", false), ("app", false)];
+        let twice = [&layers[..], &[("empty", false)]].concat();
+        assert_eq!(stacked(&twice), ["base", "app", "empty"].map(PathBuf::from));
+        let hidden = [&layers[..], &[("new", true), ("top", false)]].concat();
+        assert_eq!(stacked(&hidden), ["new", "top"].map(PathBuf::from));
+    }
+
+    #[test]
+    fn disks_with_hashes_have_names_of_their_own() {
+        let name = |hashes| {
+            let import = LinuxLayerImport::new().dm_verity(hashes);
+            import.disk_name("1234")
+        };
+        assert_eq!([false, true].map(name), ["1234.vhd", "1234.verity.vhd"]);
     }
 }

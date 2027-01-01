@@ -23,6 +23,8 @@ use super::{ExportedLinuxLayer, export_layer};
 /// `vhd` is the container's scratch disk. Close the container first, so that
 /// the VM doesn't use the disk any more. The disk is attached read-only to
 /// this computer meanwhile, which needs administrator rights.
+///
+/// [`export_layer`] says what can't be exported, and what is left out.
 pub fn export_scratch(vhd: &Path, archive: impl Write) -> Result<ExportedLinuxLayer> {
     let disk = VirtualDisk::open(vhd).read_only(true).open()?;
     disk.attach()

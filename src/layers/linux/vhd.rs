@@ -43,7 +43,7 @@ pub(super) fn footer(size: u64) -> [u8; FOOTER_SIZE as usize] {
 }
 
 /// A random (version 4) UUID: two disks with the same can't both be attached.
-fn random_id() -> [u8; 16] {
+pub(super) fn random_id() -> [u8; 16] {
     let mut id = [0; 16];
     // Every `RandomState` has different random keys.
     for half in id.chunks_mut(8) {
@@ -73,4 +73,31 @@ fn geometry(size: u64) -> (u16, u8, u8) {
         }
     }
     ((tracks / heads) as u16, heads as u8, per_track as u8)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_checksum_is_of_all_other_bytes() {
+        let footer = footer(8 << 20);
+        let sum = |bytes: &[u8]| -> u32 { bytes.iter().map(|&byte| u32::from(byte)).sum() };
+        let others = sum(&footer[..64]) + sum(&footer[68..]);
+        assert_eq!(footer[64..68], (!others).to_be_bytes());
+    }
+
+    #[test]
+    fn larger_disks_have_more_sectors_per_track() {
+        for (mib, expected) in [
+            (8, (240, 4, 17)),
+            (100, (1003, 12, 17)),
+            (200, (825, 16, 31)),
+            (1024, (2080, 16, 63)),
+            (64 << 10, (32896, 16, 255)),
+            (200 << 10, (65535, 16, 255)),
+        ] {
+            assert_eq!(geometry(mib << 20), expected, "{mib} MiB");
+        }
+    }
 }

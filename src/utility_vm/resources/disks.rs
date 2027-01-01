@@ -448,7 +448,12 @@ impl Resources {
         let mut mounted = Vec::new();
         // The guest wants the top layer first.
         for layer in layers.iter().rev() {
-            mounted.push(json!({ "Path": self.linux_layer(layer).await? }));
+            let layer = json!({ "Path": self.linux_layer(layer).await? });
+            // An image can have a layer twice, such as an empty one, which
+            // overlayfs refuses. The upper one has all that the lower one has.
+            if !mounted.contains(&layer) {
+                mounted.push(layer);
+            }
         }
         let scratch = match self.use_attached(scratch).await? {
             Some(path) => path,

@@ -8,9 +8,10 @@
 
 //! Writes a read-only ext4 file system in one pass over its files.
 //!
-//! File contents go straight to the disk as they come. The rest follows once
-//! everything is known: directories, inodes and bitmaps, then the group
-//! descriptors and superblock at the front, where space was left for them.
+//! File contents and extended attributes go straight to the disk as they come.
+//! The rest follows once everything is known: directories, inodes and bitmaps,
+//! then the group descriptors and superblock at the front, where space was left
+//! for them.
 
 use std::collections::BTreeMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -29,6 +30,10 @@ const EXTENT_BLOCKS: u64 = 32768;
 /// Extents in the inode, and in a block of them.
 const INODE_EXTENTS: u64 = 4;
 const BLOCK_EXTENTS: u64 = (BLOCK - 12) / 12;
+/// What the group descriptors have room for.
+const MAX_BLOCKS: u64 = DESCRIPTOR_BLOCKS * BLOCK / DESCRIPTOR_SIZE as u64 * BLOCKS_PER_GROUP;
+/// What four blocks of extents have room for.
+const MAX_FILE: u64 = INODE_EXTENTS * BLOCK_EXTENTS * EXTENT_BLOCKS * BLOCK;
 /// A directory with more subdirectories has a link count of 1. Other files
 /// can't have more.
 const MAX_LINKS: u32 = 65_000;
@@ -40,32 +45,34 @@ pub(crate) type NodeId = usize;
 
 #[derive(Debug, Default)]
 struct Node {
+    /// Without the extended attributes, which are in a block already.
     metadata: Metadata,
     content: Content,
+    data: Data,
+    /// The names it got so far, and in the end the links that it has.
     links: u32,
     inode: u32,
     /// The block with the extended attributes, or 0.
     xattr_block: u64,
-    /// The block with the extents that don't fit in the inode, or 0.
+    /// Where the blocks start with the extents that don't fit in the inode, and
+    /// how many there are.
     extent_blocks: (u64, u64),
 }
 
-#[derive(Debug)]
+#[derive(Debug, Default)]
 enum Content {
     Directory {
         entries: BTreeMap<Vec<u8>, NodeId>,
         parent: NodeId,
-        data: Data,
+        /// Hides what the layers below have in it.
+        opaque: bool,
     },
-    File(Data),
-    Symlink(Vec<u8>, Data),
+    #[default]
+    File,
+    /// A target of less than 60 bytes, which is in the inode.
+    ShortSymlink(Vec<u8>),
+    Symlink,
     Other(Kind),
-}
-
-impl Default for Content {
-    fn default() -> Self {
-        Self::File(Data::default())
-    }
 }
 
 /// Where a file's bytes are: all in one run of blocks.
@@ -85,11 +92,11 @@ pub(crate) struct Writer<W> {
     disk: W,
     /// The first block that is not in use yet; the disk is at its start.
     next: u64,
+    /// Names of files without contents. Each counts as a block, so that an
+    /// archive with nothing but names can't take all memory.
+    names: u64,
+    max_blocks: u64,
     nodes: Vec<Node>,
-}
-
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
 /// How the file system is divided into block groups.
@@ -106,7 +113,7 @@ struct Layout {
 
 impl Layout {
     /// For `inodes` files, whose contents end before the block `next`.
-    fn new(inodes: u64, next: u64) -> io::Result<Self> {
+    fn new(inodes: u64, next: u64) -> Self {
         // How many groups it takes depends on the size, which depends on it.
         let mut groups = 1;
         loop {
@@ -116,30 +123,25 @@ impl Layout {
             // The last group must exist.
             let total = total.max((groups - 1) * BLOCKS_PER_GROUP + 1);
             if inodes_per_group <= MAX_INODES_PER_GROUP && total <= groups * BLOCKS_PER_GROUP {
-                let descriptor_blocks = (groups * DESCRIPTOR_SIZE as u64).div_ceil(BLOCK);
-                if descriptor_blocks > DESCRIPTOR_BLOCKS {
-                    return Err(invalid("the layer is larger than 512 GiB"));
-                }
-                return Ok(Self {
+                return Self {
                     groups,
                     inodes_per_group,
                     table_blocks,
-                    descriptor_blocks,
+                    descriptor_blocks: (groups * DESCRIPTOR_SIZE as u64).div_ceil(BLOCK),
                     total,
-                });
+                };
             }
             groups += 1;
         }
     }
 
-    fn superblock(&self, inodes: u64, free_blocks: u64) -> [u8; 1024] {
-        let all_inodes = self.groups * self.inodes_per_group;
+    fn superblock(&self, free_inodes: u32, free_blocks: u64) -> [u8; 1024] {
         let mut superblock = [0; 1024];
         let sb = &mut superblock;
-        put32(sb, 0, all_inodes as u32);
+        put32(sb, 0, (self.groups * self.inodes_per_group) as u32);
         put32(sb, 4, self.total as u32);
         put32(sb, 12, free_blocks as u32);
-        put32(sb, 16, all_inodes as u32 - inodes as u32);
+        put32(sb, 16, free_inodes);
         put32(sb, 24, 2); // 4 KiB blocks
         put32(sb, 28, 2);
         put32(sb, 32, BLOCKS_PER_GROUP as u32);
@@ -158,7 +160,9 @@ impl Layout {
             96,
             INCOMPAT_FILETYPE | INCOMPAT_EXTENTS | INCOMPAT_FLEX_BG,
         );
-        put32(sb, 100, 0x2 | 0x20 | 0x40); // large files, many links, extra inode size
+        // Large files, many links, extra inode size, and never mounted for
+        // writing, whatever the mount's options say.
+        put32(sb, 100, 0x2 | 0x20 | 0x40 | 0x1000);
         put16(sb, 348, 32);
         put16(sb, 350, 32);
         superblock
@@ -169,7 +173,8 @@ impl<W: Write + Seek> Writer<W> {
     pub(crate) const ROOT: NodeId = 0;
 
     /// Starts a file system at the beginning of `disk`, which must be empty.
-    pub(crate) fn new(mut disk: W) -> io::Result<Self> {
+    /// It gets at most `max_size` bytes, and never more than 512 GiB.
+    pub(crate) fn new(mut disk: W, max_size: u64) -> io::Result<Self> {
         let next = 1 + DESCRIPTOR_BLOCKS;
         disk.seek(SeekFrom::Start(next * BLOCK))?;
         let root = Node {
@@ -180,13 +185,15 @@ impl<W: Write + Seek> Writer<W> {
             content: Content::Directory {
                 entries: BTreeMap::new(),
                 parent: Self::ROOT,
-                data: Data::default(),
+                opaque: false,
             },
             ..Node::default()
         };
         Ok(Self {
             disk,
             next,
+            names: 0,
+            max_blocks: (max_size / BLOCK).min(MAX_BLOCKS),
             nodes: vec![root],
         })
     }
@@ -206,8 +213,22 @@ impl<W: Write + Seek> Writer<W> {
         matches!(self.nodes[node].content, Content::Other(WHITEOUT))
     }
 
-    pub(crate) fn metadata_mut(&mut self, node: NodeId) -> &mut Metadata {
-        &mut self.nodes[node].metadata
+    /// Replaces the metadata of `node`. An opaque directory stays one.
+    pub(crate) fn set_metadata(&mut self, node: NodeId, mut metadata: Metadata) -> io::Result<()> {
+        let xattrs = xattr_block(&core::mem::take(&mut metadata.xattrs))?;
+        self.nodes[node].metadata = metadata;
+        self.nodes[node].xattr_block = match xattrs {
+            Some(block) => self.write(&block)?.start,
+            None => 0,
+        };
+        Ok(())
+    }
+
+    /// Makes overlayfs hide what the layers below have in a directory.
+    pub(crate) fn set_opaque(&mut self, directory: NodeId) {
+        if let Content::Directory { opaque, .. } = &mut self.nodes[directory].content {
+            *opaque = true;
+        }
     }
 
     /// Puts `node` in `directory`, in place of what has that name.
@@ -215,20 +236,44 @@ impl<W: Write + Seek> Writer<W> {
         if name.is_empty() || name.len() > 255 {
             return Err(invalid("a file name must have 1 to 255 bytes"));
         }
+        if matches!(name, b"." | b"..") || name.contains(&b'/') || name.contains(&0) {
+            return Err(invalid("a file name is not valid"));
+        }
         match &mut self.nodes[directory].content {
             Content::Directory { entries, .. } => entries.insert(name.to_vec(), node),
             _ => return Err(invalid("not a directory")),
         };
+        let node = &mut self.nodes[node];
+        node.links += 1;
+        if node.links > MAX_LINKS {
+            return Err(invalid("a file has more than 65,000 names"));
+        }
+        // The first name of a file is counted with its contents.
+        if node.links > 1 || node.data.size == 0 {
+            self.names += 1;
+        }
+        self.check_room(0)
+    }
+
+    /// Fails if the file system has no room for that many more blocks.
+    fn check_room(&self, blocks: u64) -> io::Result<()> {
+        if self.next + self.names + blocks > self.max_blocks {
+            return Err(no_room());
+        }
         Ok(())
     }
 
-    fn add(&mut self, metadata: Metadata, content: Content) -> NodeId {
+    fn add(&mut self, metadata: Metadata, content: Content, data: Data) -> io::Result<NodeId> {
+        let node = self.nodes.len();
+        let extent_blocks = self.write_extents(data)?;
         self.nodes.push(Node {
-            metadata,
             content,
+            data,
+            extent_blocks,
             ..Node::default()
         });
-        self.nodes.len() - 1
+        self.set_metadata(node, metadata)?;
+        Ok(node)
     }
 
     /// Adds a directory to `parent`. Unlike other files, it is linked.
@@ -241,35 +286,48 @@ impl<W: Write + Seek> Writer<W> {
         let content = Content::Directory {
             entries: BTreeMap::new(),
             parent,
-            data: Data::default(),
+            opaque: false,
         };
-        let node = self.add(metadata, content);
+        let node = self.add(metadata, content, Data::default())?;
         self.link(parent, name, node)?;
         Ok(node)
     }
 
-    /// Adds a file with everything in `content`. [`link`](Self::link) it.
+    /// Adds a file with the `size` bytes in `content`. [`link`](Self::link) it.
     pub(crate) fn file(
         &mut self,
         metadata: Metadata,
-        content: &mut impl Read,
+        size: u64,
+        content: impl Read,
     ) -> io::Result<NodeId> {
+        if size > MAX_FILE {
+            let error = "a file is larger than 170 GiB";
+            return Err(io::Error::new(io::ErrorKind::FileTooLarge, error));
+        }
+        self.check_room(size.div_ceil(BLOCK))?;
         let start = self.next;
-        let size = io::copy(content, &mut self.disk)?;
+        let size = io::copy(&mut content.take(size), &mut self.disk)?;
         self.pad(start, size)?;
-        Ok(self.add(metadata, Content::File(Data { start, size })))
+        self.add(metadata, Content::File, Data { start, size })
     }
 
     pub(crate) fn symlink(&mut self, metadata: Metadata, target: &[u8]) -> io::Result<NodeId> {
-        if target.is_empty() || target.len() as u64 >= BLOCK {
-            return Err(invalid("a symbolic link must have 1 to 4095 bytes"));
+        if target.is_empty() || target.len() as u64 >= BLOCK || target.contains(&0) {
+            return Err(invalid(
+                "a symbolic link must have 1 to 4095 bytes, without a null byte",
+            ));
         }
-        Ok(self.add(metadata, Content::Symlink(target.to_vec(), Data::default())))
+        if target.len() < 60 {
+            let content = Content::ShortSymlink(target.to_vec());
+            return self.add(metadata, content, Data::default());
+        }
+        let data = self.write(target)?;
+        self.add(metadata, Content::Symlink, data)
     }
 
     /// Adds a device, FIFO or socket.
-    pub(crate) fn special(&mut self, metadata: Metadata, kind: Kind) -> NodeId {
-        self.add(metadata, Content::Other(kind))
+    pub(crate) fn special(&mut self, metadata: Metadata, kind: Kind) -> io::Result<NodeId> {
+        self.add(metadata, Content::Other(kind), Data::default())
     }
 
     /// Fills up the last block of the `size` bytes just written at `start`.
@@ -284,6 +342,7 @@ impl<W: Write + Seek> Writer<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<Data> {
         let start = self.next;
         let size = bytes.len() as u64;
+        self.check_room(size.div_ceil(BLOCK))?;
         self.disk.write_all(bytes)?;
         self.pad(start, size)?;
         Ok(Data { start, size })
@@ -292,26 +351,16 @@ impl<W: Write + Seek> Writer<W> {
     /// Writes everything but the files' contents. Returns the size of the
     /// file system in bytes, and the disk after its last byte.
     pub(crate) fn finish(mut self) -> io::Result<(u64, W)> {
-        let lost_found = self.lookup(Self::ROOT, b"lost+found");
-        if !lost_found.is_some_and(|node| self.is_directory(node)) {
-            // e2fsck wants one.
-            let metadata = Metadata {
-                mode: 0o700,
-                ..Metadata::default()
-            };
-            self.directory(Self::ROOT, b"lost+found", metadata)?;
-        }
         let live = self.number_inodes();
+        // Directories get their blocks now.
+        self.names = 0;
         for &node in &live {
-            if self.nodes[node].links > MAX_LINKS && !self.is_directory(node) {
-                return Err(invalid("a file has more than 65,000 names"));
-            }
-            self.write_node(node)?;
+            self.write_directory(node)?;
         }
-        // Inodes 1 to 10 are reserved, and the root is one of them.
-        let inodes = live.len() as u64 + 9;
+        // All but the root are numbered from 12 on.
+        let inodes = live.len() as u64 + 10;
 
-        let layout = Layout::new(inodes, self.next)?;
+        let layout = Layout::new(inodes, self.next);
         let metadata_start = self.next;
         let Layout {
             groups,
@@ -320,9 +369,10 @@ impl<W: Write + Seek> Writer<W> {
             total,
             ..
         } = layout;
+        self.check_room(total - self.next)?;
         let used = self.used_blocks(&live, layout.descriptor_blocks, groups * (2 + table_blocks));
         let mut descriptors = vec![0; (layout.descriptor_blocks * BLOCK) as usize];
-        let mut free_blocks_total = 0;
+        let (mut free_blocks_total, mut free_inodes_total) = (0, 0);
         let mut directories = vec![0u16; groups as usize];
         for &node in &live {
             if self.is_directory(node) {
@@ -365,6 +415,7 @@ impl<W: Write + Seek> Writer<W> {
                     free_inodes += 1;
                 }
             }
+            free_inodes_total += u32::from(free_inodes);
             self.write(&bitmap)?;
             self.write(&table)?;
 
@@ -384,7 +435,7 @@ impl<W: Write + Seek> Writer<W> {
             self.disk.write_all(&[0; BLOCK as usize])?;
         }
 
-        let superblock = layout.superblock(inodes, free_blocks_total);
+        let superblock = layout.superblock(free_inodes_total, free_blocks_total);
         self.disk.seek(SeekFrom::Start(0))?;
         self.disk.write_all(&[0; 1024])?;
         self.disk.write_all(&superblock)?;
@@ -398,9 +449,12 @@ impl<W: Write + Seek> Writer<W> {
     /// Gives each file in the tree an inode number, and counts its links.
     /// Returns the files that are in the tree.
     fn number_inodes(&mut self) -> Vec<NodeId> {
+        // Some of the names are gone again.
+        self.nodes.iter_mut().for_each(|node| node.links = 0);
         self.nodes[Self::ROOT].inode = ROOT_INODE;
         self.nodes[Self::ROOT].links = 2;
         let mut live = vec![Self::ROOT];
+        // That one stays free, as an export leaves it out.
         let mut next = LOST_FOUND_INODE + 1;
         let mut done = 0;
         while let Some(&directory) = live.get(done) {
@@ -408,11 +462,7 @@ impl<W: Write + Seek> Writer<W> {
             let Content::Directory { entries, .. } = &self.nodes[directory].content else {
                 continue;
             };
-            let children: Vec<_> = entries
-                .iter()
-                .map(|(name, &child)| (name == b"lost+found", child))
-                .collect();
-            for (lost_found, child) in children {
+            for child in entries.values().copied().collect::<Vec<_>>() {
                 if self.is_directory(child) {
                     // The child's own `.`, and its `..`.
                     self.nodes[child].links += 1;
@@ -422,62 +472,42 @@ impl<W: Write + Seek> Writer<W> {
                 if self.nodes[child].inode != 0 {
                     continue;
                 }
-                self.nodes[child].inode = if lost_found && directory == Self::ROOT {
-                    LOST_FOUND_INODE
-                } else {
-                    next += 1;
-                    next - 1
-                };
+                self.nodes[child].inode = next;
+                next += 1;
                 live.push(child);
             }
         }
         live
     }
 
-    /// Writes the blocks a file has besides its content and inode.
-    fn write_node(&mut self, id: NodeId) -> io::Result<()> {
-        let bytes = match &self.nodes[id].content {
-            Content::Directory {
-                entries, parent, ..
-            } => Some(self.directory_blocks(id, *parent, entries)),
-            Content::Symlink(target, _) if target.len() >= 60 => Some(target.clone()),
-            _ => None,
+    /// Writes the contents of a directory, if it is one.
+    fn write_directory(&mut self, id: NodeId) -> io::Result<()> {
+        let Content::Directory {
+            entries, parent, ..
+        } = &self.nodes[id].content
+        else {
+            return Ok(());
         };
-        if let Some(bytes) = bytes {
-            let written = self.write(&bytes)?;
-            match &mut self.nodes[id].content {
-                Content::Directory { data, .. } | Content::Symlink(_, data) => *data = written,
-                _ => unreachable!("other files have no blocks here"),
-            }
-        }
-        let data = self.data(id);
-        if data.blocks() > INODE_EXTENTS * EXTENT_BLOCKS {
-            let mut bytes = Vec::new();
-            for leaf in data_extents(data).chunks(BLOCK_EXTENTS as usize) {
-                let mut block = vec![0; BLOCK as usize];
-                write_extents(&mut block, leaf, BLOCK_EXTENTS as u16);
-                bytes.extend(block);
-            }
-            let written = self.write(&bytes)?;
-            if written.blocks() > INODE_EXTENTS {
-                return Err(invalid("a file is larger than 170 GiB"));
-            }
-            self.nodes[id].extent_blocks = (written.start, written.blocks());
-        }
-        if !self.nodes[id].metadata.xattrs.is_empty() {
-            let block = xattr_block(&self.nodes[id].metadata.xattrs)?;
-            self.nodes[id].xattr_block = self.write(&block)?.start;
-        }
+        let data = self.write(&self.directory_blocks(id, *parent, entries))?;
+        self.nodes[id].data = data;
+        self.nodes[id].extent_blocks = self.write_extents(data)?;
         Ok(())
     }
 
-    fn data(&self, id: NodeId) -> Data {
-        match &self.nodes[id].content {
-            Content::Directory { data, .. } | Content::File(data) | Content::Symlink(_, data) => {
-                *data
-            }
-            Content::Other(_) => Data::default(),
+    /// Writes the extents of `data`, if the inode has no room for them. Returns
+    /// where their blocks start, and how many there are.
+    fn write_extents(&mut self, data: Data) -> io::Result<(u64, u64)> {
+        if data.blocks() <= INODE_EXTENTS * EXTENT_BLOCKS {
+            return Ok((0, 0));
         }
+        let mut bytes = Vec::new();
+        for leaf in data_extents(data).chunks(BLOCK_EXTENTS as usize) {
+            let mut block = vec![0; BLOCK as usize];
+            put_extents(&mut block, leaf, BLOCK_EXTENTS as u16);
+            bytes.extend(block);
+        }
+        let written = self.write(&bytes)?;
+        Ok((written.start, written.blocks()))
     }
 
     fn directory_blocks(
@@ -525,12 +555,12 @@ impl<W: Write + Seek> Writer<W> {
     fn inode(&self, id: NodeId, bytes: &mut [u8]) {
         let node = &self.nodes[id];
         let metadata = &node.metadata;
-        let data = self.data(id);
+        let data = node.data;
         let mut size = data.size;
         let mut flags = 0;
         let block = &mut [0; 60];
         match &node.content {
-            Content::Symlink(target, _) if target.len() < 60 => {
+            Content::ShortSymlink(target) => {
                 block[..target.len()].copy_from_slice(target);
                 size = target.len() as u64;
             }
@@ -546,9 +576,9 @@ impl<W: Write + Seek> Writer<W> {
                 flags = FLAG_EXTENTS;
                 let (start, count) = node.extent_blocks;
                 if count == 0 {
-                    write_extents(block, &data_extents(data), INODE_EXTENTS as u16);
+                    put_extents(block, &data_extents(data), INODE_EXTENTS as u16);
                 } else {
-                    write_extents(block, &[], INODE_EXTENTS as u16);
+                    put_extents(block, &[], INODE_EXTENTS as u16);
                     put16(block, 2, count as u16);
                     put16(block, 6, 1);
                     for index in 0..count {
@@ -591,14 +621,19 @@ impl<W: Write + Seek> Writer<W> {
             put32(bytes, at, low as u32);
             put32(bytes, extra, epoch as u32 | time.nanoseconds << 2);
         }
+        if let Content::Directory { opaque: true, .. } = node.content {
+            // The room behind the fields, where Linux puts small attributes.
+            let (index, name) = split_xattr_name(OPAQUE_XATTR).expect("it has a known prefix");
+            put32(bytes, 160, XATTR_MAGIC);
+            put_xattrs(&mut bytes[164..], 0, &[(index, name, b"y".to_vec())]);
+        }
     }
 
     fn used_blocks(&self, live: &[NodeId], descriptor_blocks: u64, metadata: u64) -> Ranges {
         let mut ranges = vec![(0, 1 + descriptor_blocks), (self.next, metadata)];
         for &id in live {
             let node = &self.nodes[id];
-            let data = self.data(id);
-            ranges.push((data.start, data.blocks()));
+            ranges.push((node.data.start, node.data.blocks()));
             ranges.push(node.extent_blocks);
             ranges.push((node.xattr_block, u64::from(node.xattr_block != 0)));
         }
@@ -625,8 +660,8 @@ impl Content {
     fn mode(&self) -> u16 {
         match self {
             Self::Directory { .. } => S_IFDIR,
-            Self::File(_) => S_IFREG,
-            Self::Symlink(..) => S_IFLNK,
+            Self::File => S_IFREG,
+            Self::ShortSymlink(_) | Self::Symlink => S_IFLNK,
             Self::Other(Kind::CharDevice(..)) => S_IFCHR,
             Self::Other(Kind::BlockDevice(..)) => S_IFBLK,
             Self::Other(Kind::Fifo) => S_IFIFO,
@@ -644,7 +679,7 @@ fn data_extents(data: Data) -> Vec<(u64, u64, u64)> {
         .collect()
 }
 
-fn write_extents(bytes: &mut [u8], extents: &[(u64, u64, u64)], max: u16) {
+fn put_extents(bytes: &mut [u8], extents: &[(u64, u64, u64)], max: u16) {
     put16(bytes, 0, EXTENT_MAGIC);
     put16(bytes, 2, extents.len() as u16);
     put16(bytes, 4, max);
@@ -675,24 +710,25 @@ fn acl_to_disk(value: &[u8]) -> io::Result<Vec<u8>> {
     Ok(disk)
 }
 
-fn xattr_block(xattrs: &[(Vec<u8>, Vec<u8>)]) -> io::Result<Vec<u8>> {
+/// A block with extended attributes, or `None` if there are none to write.
+fn xattr_block(xattrs: &[(Vec<u8>, Vec<u8>)]) -> io::Result<Option<Vec<u8>>> {
     let mut entries = Vec::new();
     for (name, value) in xattrs {
-        let prefix = XATTR_PREFIXES
-            .iter()
-            .find(|(_, prefix)| name.starts_with(prefix));
-        let Some(&(index, prefix)) = prefix else {
-            let name = String::from_utf8_lossy(name);
-            return Err(invalid(format!("extended attribute {name} has no prefix")));
+        // Linux wouldn't show the others, such as those of macOS.
+        let Some((index, name)) = split_xattr_name(name) else {
+            continue;
         };
         let value = if matches!(index, 2 | 3) {
             acl_to_disk(value)?
         } else {
             value.clone()
         };
-        entries.push((index, name[prefix.len()..].to_vec(), value));
+        entries.push((index, name, value));
     }
-    entries.sort_by(|a, b| (a.0, a.1.len(), &a.1).cmp(&(b.0, b.1.len(), &b.1)));
+    if entries.is_empty() {
+        return Ok(None);
+    }
+    entries.sort_by(|a, b| (a.0, a.1.len(), a.1).cmp(&(b.0, b.1.len(), b.1)));
 
     let size: usize = entries
         .iter()
@@ -704,36 +740,102 @@ fn xattr_block(xattrs: &[(Vec<u8>, Vec<u8>)]) -> io::Result<Vec<u8>> {
         return Err(invalid("a file has more than 4 KiB of extended attributes"));
     }
     let mut block = vec![0; BLOCK as usize];
-    let mut at = 32;
-    let mut end = block.len();
-    let mut block_hash = 0u32;
-    for (index, name, value) in &entries {
-        end -= value.len().next_multiple_of(4);
-        block[end..end + value.len()].copy_from_slice(value);
-        let mut hash = 0u32;
-        for &byte in name {
-            hash = hash.rotate_left(5) ^ u32::from(byte);
-        }
-        for word in block[end..end + value.len().next_multiple_of(4)].chunks(4) {
-            hash = hash.rotate_left(16) ^ u32_at(word, 0);
-        }
-        block_hash = block_hash.rotate_left(16) ^ hash;
-        block[at] = name.len() as u8;
-        block[at + 1] = *index;
-        // An empty value has no place in the block.
-        put16(
-            &mut block,
-            at + 2,
-            if value.is_empty() { 0 } else { end as u16 },
-        );
-        put32(&mut block, at + 8, value.len() as u32);
-        put32(&mut block, at + 12, hash);
-        block[at + 16..at + 16 + name.len()].copy_from_slice(name);
-        at += 16 + name.len().next_multiple_of(4);
-    }
+    let hash = put_xattrs(&mut block, 32, &entries);
     put32(&mut block, 0, XATTR_MAGIC);
     put32(&mut block, 4, 1);
     put32(&mut block, 8, 1);
-    put32(&mut block, 12, block_hash);
-    Ok(block)
+    put32(&mut block, 12, hash);
+    Ok(Some(block))
+}
+
+/// Writes extended attributes, whose entries start at `at`, and whose values
+/// end with `area`. Returns the hash of all.
+fn put_xattrs(area: &mut [u8], mut at: usize, entries: &[(u8, &[u8], Vec<u8>)]) -> u32 {
+    let mut end = area.len();
+    let mut hash_of_all = 0u32;
+    for (index, name, value) in entries {
+        end -= value.len().next_multiple_of(4);
+        area[end..end + value.len()].copy_from_slice(value);
+        let mut hash = 0u32;
+        for &byte in *name {
+            hash = hash.rotate_left(5) ^ u32::from(byte);
+        }
+        for word in area[end..end + value.len().next_multiple_of(4)].chunks(4) {
+            hash = hash.rotate_left(16) ^ u32_at(word, 0);
+        }
+        hash_of_all = hash_of_all.rotate_left(16) ^ hash;
+        area[at] = name.len() as u8;
+        area[at + 1] = *index;
+        // An empty value has no place in the area.
+        put16(area, at + 2, if value.is_empty() { 0 } else { end as u16 });
+        put32(area, at + 8, value.len() as u32);
+        put32(area, at + 12, hash);
+        area[at + 16..at + 16 + name.len()].copy_from_slice(name);
+        at += 16 + name.len().next_multiple_of(4);
+    }
+    hash_of_all
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    const ROOT: NodeId = Writer::<Cursor<Vec<u8>>>::ROOT;
+
+    fn new() -> Writer<Cursor<Vec<u8>>> {
+        Writer::new(Cursor::new(Vec::new()), u64::MAX).unwrap()
+    }
+
+    /// The inode points to the blocks, and each has room for 340 extents.
+    #[test]
+    fn extents_of_a_file_can_take_several_blocks() {
+        const SECOND: u32 = 340 * 32768;
+        let mut layer = new();
+        // Nothing writes the 43 GiB here.
+        let data = Data {
+            start: 100,
+            size: u64::from(SECOND) * BLOCK + 1,
+        };
+        let file = layer.add(Metadata::default(), Content::File, data).unwrap();
+        let mut inode = [0; INODE_SIZE];
+        layer.inode(file, &mut inode);
+
+        let (blocks, 2) = layer.nodes[file].extent_blocks else {
+            panic!("{:?}", layer.nodes[file]);
+        };
+        let disk = layer.disk.into_inner();
+        let second = (blocks + 1) as usize * BLOCK as usize;
+        let blocks = blocks as u32;
+        let numbers = |bytes: &[u8]| -> Vec<u32> {
+            let numbers = bytes.chunks(4).map(|bytes| u32_at(bytes, 0));
+            numbers.collect()
+        };
+        // The magic number and how many entries there are, how many there can
+        // be and the depth, and a generation. Then the entries.
+        let index = [0x2_F30A, 0x1_0004, 0, 0, blocks, 0, SECOND, blocks + 1, 0];
+        assert_eq!(numbers(&inode[40..76]), index);
+        let extents = [0x1_F30A, 340, 0, SECOND, 1, 100 + SECOND];
+        assert_eq!(numbers(&disk[second..second + 24]), extents);
+    }
+
+    /// A link count has no room for them, so it's 1 then.
+    #[test]
+    fn a_folder_can_have_any_number_of_folders() {
+        let mut layer = new();
+        // The same two again and again, as each takes some time.
+        let folders = [b"a", b"b"].map(|name| {
+            let folder = layer.directory(ROOT, name, Metadata::default());
+            folder.unwrap()
+        });
+        for index in 0..65_000 {
+            let name = index.to_string();
+            layer
+                .link(ROOT, name.as_bytes(), folders[index % 2])
+                .unwrap();
+        }
+        let (_, disk) = layer.finish().unwrap();
+        assert_eq!(Reader::open(disk).unwrap().root().unwrap().links, 1);
+    }
 }
