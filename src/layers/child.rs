@@ -8,7 +8,7 @@
 
 //! A layer on top of others: see [`import_layer`](super::import_layer).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
@@ -31,8 +31,9 @@ pub(super) struct ChildLayer {
     /// From the topmost down to the base layer.
     parents: Vec<Root>,
     has_utility_vm: bool,
-    /// Lowercase names of the entries added so far.
-    added: HashSet<String>,
+    /// Lowercase names of the entries added so far, and whether they are
+    /// folders.
+    added: HashMap<String, bool>,
     tombstones: Vec<String>,
     /// Name, the parent the target is in (`None` for this layer), target.
     links: Vec<(String, Option<usize>, String)>,
@@ -67,7 +68,7 @@ impl ChildLayer {
             staging: Root::open(staging)?,
             parents: parents.collect::<Result<_>>()?,
             has_utility_vm: false,
-            added: HashSet::new(),
+            added: HashMap::new(),
             tombstones: Vec::new(),
             links: Vec::new(),
             link_folders: Vec::new(),
@@ -79,16 +80,33 @@ impl ChildLayer {
         self.has_utility_vm
     }
 
+    /// The layer's folder.
+    pub(super) fn root(&self) -> &Root {
+        &self.root
+    }
+
     /// Stages what is left once the archive is unpacked, before
     /// `HcsImportLayer`.
     pub(super) fn finish_staging(&mut self) -> Result<()> {
+        for name in core::mem::take(&mut self.tombstones) {
+            match self.added.get(&name.to_lowercase()) {
+                None => self.tombstones.push(name),
+                // A new file hides the deleted one.
+                Some(false) => {}
+                // If that was a folder, a new one would show its files.
+                Some(true) => {
+                    return Err(invalid(format!(
+                        "{name}: a layer can't delete something and add a folder in its place"
+                    )));
+                }
+            }
+        }
         self.add_missing_folders()?;
         // Folders that are links were left out while unpacking, so nothing
         // could be written through them.
-        let attributes = FILE_ATTRIBUTE_DIRECTORY;
         for folder in &self.link_folders {
             self.staging
-                .open_relative(&split(folder), Open::Create { attributes })?;
+                .open_relative(&split(folder), Open::Create { directory: true })?;
         }
         Ok(())
     }
@@ -111,7 +129,7 @@ impl ChildLayer {
     /// `HcsImportLayer` needs both, even for a layer without hives.
     fn add_missing_folders(&mut self) -> Result<()> {
         for name in ["Files", "Hives"] {
-            if !self.added.contains(&name.to_lowercase()) {
+            if !self.added.contains_key(&name.to_lowercase()) {
                 let info = BasicInfo {
                     attributes: FILE_ATTRIBUTE_DIRECTORY,
                     ..basic_info(self.staging.handle())?
@@ -127,12 +145,8 @@ impl ChildLayer {
         if self.has_utility_vm {
             return Ok(());
         }
-        self.root.open_relative(
-            &["UtilityVM"],
-            Open::Create {
-                attributes: FILE_ATTRIBUTE_DIRECTORY,
-            },
-        )?;
+        self.root
+            .open_relative(&["UtilityVM"], Open::Create { directory: true })?;
         let mut directories = Vec::new();
         self.clone_folder(&["UtilityVM", "Files"], &mut directories)
             .map_err(|error| error.context("could not clone the parent's utility VM image"))?;
@@ -166,8 +180,8 @@ impl ChildLayer {
         let name = path.join("/");
         let source = self.parents[0].open_relative(path, Open::Read)?;
         let info = basic_info(&source)?;
-        let attributes = info.attributes;
-        let copy = self.root.open_relative(path, Open::Create { attributes })?;
+        let directory = info.is_dir();
+        let copy = self.root.open_relative(path, Open::Create { directory })?;
         let mut copy = BackupStream::new(copy, &name, true);
         let read_error = |error| io_error(error, Path::new(&name));
         let mut records = BackupReader::new(FileBackup::new(&source, true));
@@ -202,7 +216,7 @@ impl ChildLayer {
                 self.root.remove_all(components)?;
             }
             Open::Create {
-                attributes: info.attributes,
+                directory: info.is_dir(),
             }
         };
         let handle = self.root.open_relative(components, open)?;
@@ -228,7 +242,8 @@ impl ChildLayer {
                 )));
             }
         }
-        self.added.insert(name.to_lowercase());
+        self.added
+            .insert(name.to_lowercase(), info.is_dir() && !is_link);
         if info.is_dir() {
             self.directories.push((name.clone(), *info));
         }
@@ -243,22 +258,15 @@ impl ChildLayer {
             if is_link {
                 self.link_folders.push(name.clone());
             } else {
-                self.staging.open_relative(
-                    components,
-                    Open::Create {
-                        attributes: FILE_ATTRIBUTE_DIRECTORY,
-                    },
-                )?;
+                self.staging
+                    .open_relative(components, Open::Create { directory: true })?;
             }
             metadata_name = format!("{}.$wcidirs$", components[components.len() - 1]);
             *path.last_mut().expect("names have a component") = &metadata_name;
         }
-        let handle = self.staging.open_relative(
-            &path,
-            Open::Create {
-                attributes: format::FILE_ATTRIBUTE_NORMAL,
-            },
-        )?;
+        let handle = self
+            .staging
+            .open_relative(&path, Open::Create { directory: false })?;
         // Setting the times stops later writes through this handle from
         // changing them. The attributes are written into the file instead.
         let times = BasicInfo {
@@ -302,7 +310,8 @@ impl Target for ChildLayer {
         }
         // The utility VM is already cloned, so its targets are all here. A
         // container file that this layer doesn't add is in a parent.
-        let source = if in_utility_vm(target) || self.added.contains(&target_text.to_lowercase()) {
+        let is_added = self.added.contains_key(&target_text.to_lowercase());
+        let source = if in_utility_vm(target) || is_added {
             None
         } else {
             let mut found = None;
@@ -318,7 +327,7 @@ impl Target for ChildLayer {
                 ))
             })?)
         };
-        self.added.insert(name_text.to_lowercase());
+        self.added.insert(name_text.to_lowercase(), false);
         self.links.push((name_text, source, target_text));
         Ok(())
     }

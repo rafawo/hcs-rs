@@ -29,7 +29,8 @@ const LAYER_NAMESPACE: Guid = Guid::from_fields(
 
 /// The ID HCS gives the layer at `path`: a version 5 (SHA-1) GUID of its
 /// folder name. The same folder name always gives the same ID, so don't rename
-/// the folder of a layer that others, or sandboxes, are built on.
+/// the folder of a layer that others, or sandboxes, are built on. Its case
+/// counts: `Layer` and `layer` are one folder with two IDs.
 pub fn layer_id(path: &Path) -> Result<Guid> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name =

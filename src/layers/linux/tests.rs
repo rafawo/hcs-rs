@@ -1308,7 +1308,7 @@ fn a_layer_on_disk_is_a_fixed_vhd() {
     }
 }
 
-#[cfg(any(windows, feature = "pull"))]
+#[cfg(any(windows, feature = "dkreg"))]
 #[test]
 fn a_root_hash_is_what_the_disk_has() {
     let path = temp_file("verity").with_extension("vhd");
@@ -1344,7 +1344,7 @@ fn a_root_hash_is_what_the_disk_has() {
     }
 }
 
-#[cfg(feature = "pull")]
+#[cfg(feature = "dkreg")]
 #[test]
 fn a_disk_says_whether_it_hides_the_layers_below() {
     let path = temp_file("hides");

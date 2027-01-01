@@ -29,7 +29,7 @@ pub fn import(store: &LayerStore) -> StoredLayer {
 pub fn image() -> &'static (LayerStore, StoredLayer) {
     static IMAGE: OnceLock<(LayerStore, StoredLayer)> = OnceLock::new();
     IMAGE.get_or_init(|| {
-        let store = LayerStore::open(&temp_dir("nanoserver")).unwrap();
+        let store = LayerStore::open(&temp_dir("nanoserver").join("layers")).unwrap();
         let top = import(&store);
         (store, top)
     })

@@ -11,6 +11,13 @@
 use winerror_rs::{Result, codes};
 use winutils_rs::security::with_privileges;
 
+/// Checks that this process has the rights to import and export Windows layers,
+/// such as before a long download. Fails with `ERROR_NOT_ALL_ASSIGNED` if it
+/// doesn't run as an administrator.
+pub fn check_can_import() -> Result<()> {
+    with_backup_privileges(|| Ok(()))
+}
+
 /// Runs `f` with the backup, restore, security and symbolic link privileges
 /// enabled on this thread only. For as long as it runs, the thread acts as
 /// the process does, even if it impersonated someone before.

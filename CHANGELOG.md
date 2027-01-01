@@ -70,7 +70,7 @@ Images and layers:
 
 - New feature `layers`: imports and exports Windows image layers as tar archives, without other tools. Metadata, links and streams are kept, and an archive can't write outside the layer's folder. `LayerStore` shares unpacked layers between images.
 - `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS. `LinuxLayerImport` limits how large such a disk gets, and adds the dm-verity hashes that confidential VMs need.
-- New feature `pull`: pulls Windows and Linux images from registries, and checks what is in their layers against the images' digests.
+- New feature `pull`: pulls Windows and Linux images from registries, with their configuration, and checks what is in their layers against the images' digests. The feature `dkreg` does the same without a TLS library, for programs that bring their own.
 - New feature `storage`: sets up base images, and the disks that containers and VMs write to.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
 - New feature `images`: reads, applies and captures WIM files, and installs one as a utility VM's image.

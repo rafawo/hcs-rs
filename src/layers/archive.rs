@@ -401,9 +401,10 @@ impl<R: Read> Read for Entry<'_, R> {
 
 /// A PAX header with `records`, which are about the entry that follows it. The
 /// `tar` crate only takes keys that are text.
-pub(super) fn pax_header(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
+pub(super) fn pax_header<K: AsRef<[u8]>>(records: &[(K, Vec<u8>)]) -> Vec<u8> {
     let mut content = Vec::new();
     for (key, value) in records {
+        let key = key.as_ref();
         let others = key.len() + value.len() + 3;
         // The length includes its own digits.
         let mut length = others;
@@ -411,7 +412,7 @@ pub(super) fn pax_header(records: &[(Vec<u8>, Vec<u8>)]) -> Vec<u8> {
             length = others + length.to_string().len();
         }
         content.extend(length.to_string().as_bytes());
-        content.extend([b" ", &key[..], b"=", value, b"\n"].concat());
+        content.extend([b" ", key, b"=", value, b"\n"].concat());
     }
     let mut header = tar::Header::new_ustar();
     header.set_entry_type(EntryType::XHeader);

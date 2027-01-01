@@ -54,10 +54,13 @@ The code has comments where Windows is surprising. These concern more than one p
 - A pause ends the Hyper-V sockets to a VM, except for those with the option `HVSOCKET_CONNECTED_SUSPEND`.
 - The end of the data in a pipe in message mode is an empty message. Who reads bytes misses one that is right behind data, so `PipeWriter` waits until everything was read before it sends it.
 - The agent of a Windows guest only finds disks on the first SCSI controller.
-- The tar crate ends a PAX record at its first newline, also in the middle of a file capability, and only writes keys that are text. So `layers::archive` reads archives, and writes the PAX headers of Linux layers.
+- The tar crate ends a PAX record at its first newline, also in the middle of a file capability, and only writes keys that are text. So `layers::archive` reads archives, and writes the PAX headers. No export uses the crate's builder, which ends the archive when it is dropped, also after an error.
 - An image can have the same layer twice: every build step that changes nothing adds the same empty one. overlayfs refuses that, so only the upper one is used.
 - overlayfs ignores the mark of a folder that hides what is below it if the folder is the root of a layer. So `layers::linux` reports such a layer, and `pull_linux` leaves out the ones below.
 - An ext4 disk without a journal, such as the ones that hcsshim makes, only says in its superblock's state that it is mounted or wasn't unmounted cleanly.
+- Windows refuses to rename a layer's folder while a container or a VM uses it, or a mounted sandbox from which one of its files was read. So `LayerStore` renames a layer before it deletes it, and one in use stays whole.
+- `HcsExportLayer` copies a layer's registry changes, and fails if there are none, as in layers that were built on Linux. It leaves out a utility VM image without an error. `layers::export_layer` says which of the two it is.
+- HCS can't export a sandbox that was never mounted, since mounting it sets up its registry. `layers::export_sandbox` mounts it for a moment.
 - computestorage.dll doesn't check the pointer to a document. So a call without options passes `{}`.
 - A sandbox refers to its layers by their IDs, and can only be mounted again with the same ones. `storage::layer_id` always gives the same ID for the same folder name.
 - `\\?\Volume{...}` is a device, and only `\\?\Volume{...}\` is the folder on it. `computestorage::layer_vhd_mount_path` adds the backslash that Windows leaves out.
