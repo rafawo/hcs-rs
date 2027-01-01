@@ -14,8 +14,11 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Mutex;
 
+use winerror_rs::Result;
+
 use super::Undo;
 use crate::Guid;
+use crate::error::invalid;
 use crate::json::host_path;
 use crate::sync::{Promise, lock};
 
@@ -26,20 +29,37 @@ pub(super) enum Key {
     Namespace(Guid),
     /// A disk, layer or folder, by its path on the host.
     Host(String),
+    /// A named pipe of the host, by its path in lower case.
+    Pipe(String),
+    /// The changes of a container on the disk with this path, which only one
+    /// container at a time can have there.
+    Scratch(String),
 }
 
 impl Key {
-    /// All ways to write a path are the same key. Windows ignores the case.
     pub(super) fn host(path: &Path) -> Self {
-        Self::Host(host_path(path).to_lowercase())
+        Self::Host(normalize(path))
     }
+
+    pub(super) fn scratch(path: &Path) -> Self {
+        Self::Scratch(normalize(path))
+    }
+}
+
+/// The same text for all ways to write `path`, also through links. Windows
+/// ignores the case.
+pub(super) fn normalize(path: &Path) -> String {
+    let real = std::fs::canonicalize(path);
+    let path = host_path(real.as_deref().unwrap_or(path)).to_lowercase();
+    path.trim_start_matches(r"\\?\").to_owned()
 }
 
 impl fmt::Display for Key {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Namespace(id) => write!(f, "the namespace {id}"),
-            Self::Host(path) => f.write_str(path),
+            Self::Host(path) | Self::Pipe(path) => f.write_str(path),
+            Self::Scratch(path) => write!(f, "a container's file system on {path}"),
         }
     }
 }
@@ -52,10 +72,24 @@ struct Shared {
     by_caller: bool,
     /// Is set unless its first user is adding it, or its last one removing it.
     settled: Promise<()>,
-    /// Removes it, last first.
+    /// Removes it, last step first.
     undo: Vec<Undo>,
+    /// How many steps remove all of it.
+    steps: usize,
     /// Where a disk or folder is in the guest, or a namespace's ID there.
     path: Option<String>,
+}
+
+impl Shared {
+    /// Counts one more user, unless a part of it is missing.
+    fn start_using(&mut self, key: &Key) -> Result<()> {
+        if self.undo.len() != self.steps {
+            let detail = format!("the VM still has a part of {key} that couldn't be removed");
+            return Err(invalid(detail));
+        }
+        self.users += 1;
+        Ok(())
+    }
 }
 
 /// What the containers in a VM share.
@@ -83,49 +117,69 @@ impl Sharing {
 
     /// Counts a user of `key`. Returns whether it is the first one, who has
     /// to add it to the VM and call [`added`](Self::added).
-    pub(super) async fn start_using(&self, key: &Key, by_caller: bool) -> bool {
+    pub(super) async fn start_using(&self, key: &Key, by_caller: bool) -> Result<bool> {
         self.when_settled(key, |all| {
             if let Some(shared) = all.get_mut(key) {
-                shared.users += 1;
-                return false;
+                return shared.start_using(key).map(|()| false);
             }
             let shared = Shared {
                 users: 1,
                 by_caller,
                 settled: Promise::new(),
                 undo: Vec::new(),
+                steps: 0,
                 path: None,
             };
             all.insert(key.clone(), shared);
-            true
+            Ok(true)
         })
         .await
     }
 
     /// Counts a user of `key` if the caller attached it, and returns whether
     /// they did.
-    pub(super) async fn start_using_attached(&self, key: &Key) -> bool {
+    pub(super) async fn start_using_attached(&self, key: &Key) -> Result<bool> {
         self.when_settled(key, |all| match all.get_mut(key) {
-            Some(shared) if shared.by_caller => {
-                shared.users += 1;
-                true
-            }
-            _ => false,
+            Some(shared) if shared.by_caller => shared.start_using(key).map(|()| true),
+            _ => Ok(false),
         })
         .await
     }
 
-    /// `key` is in the VM now, with this path in the guest. `undo` removes it.
-    pub(super) fn added(&self, key: &Key, path: Option<String>, undo: Vec<Undo>) {
+    /// Changes `key` with `change`. Nobody is adding or removing it any more.
+    fn settle(&self, key: &Key, change: impl FnOnce(&mut Shared)) {
         let settled = lock(&self.0).get_mut(key).map(|shared| {
-            shared.undo = undo;
-            shared.path = path;
+            change(shared);
             shared.settled.clone()
         });
         // Only now that the lock is released: what this wakes may use it.
         if let Some(settled) = settled {
             settled.set(());
         }
+    }
+
+    /// `key` is in the VM now, with this path in the guest. `undo` removes it.
+    pub(super) fn added(&self, key: &Key, path: Option<String>, undo: Vec<Undo>) {
+        self.settle(key, |shared| {
+            shared.steps = undo.len();
+            shared.undo = undo;
+            shared.path = path;
+        });
+    }
+
+    /// The only user of `key` couldn't remove it, and still uses it. `undo`
+    /// removes what is left.
+    pub(super) fn kept(&self, key: &Key, undo: Vec<Undo>) {
+        self.settle(key, |shared| {
+            shared.users = 1;
+            shared.undo = undo;
+        });
+    }
+
+    /// Nobody knows which part of `key` is in the VM, so nobody can use it any
+    /// more.
+    pub(super) fn lost(&self, key: &Key) {
+        self.settle(key, |shared| shared.steps = usize::MAX);
     }
 
     /// The path in the guest of what `key` is.
@@ -181,15 +235,18 @@ mod tests {
         }
     }
 
+    fn steps(count: u8) -> Vec<Undo> {
+        (0..count).map(Undo::Pmem).collect()
+    }
+
     #[test]
     fn a_second_user_waits_for_the_first() {
         let (sharing, key) = (Sharing::default(), Key::Host("layer".to_owned()));
-        assert!(now(sharing.start_using(&key, false)));
+        assert!(now(sharing.start_using(&key, false)).unwrap());
         let mut second = pin!(sharing.start_using(&key, false));
         assert!(poll(second.as_mut()).is_pending());
-        let undo = Undo::ShareName("s0".to_owned());
-        sharing.added(&key, Some("/layer".to_owned()), vec![undo]);
-        assert_eq!(poll(second), Poll::Ready(false));
+        sharing.added(&key, Some("/layer".to_owned()), steps(1));
+        assert!(!now(second).unwrap());
         assert_eq!(sharing.path(&key).unwrap(), "/layer");
 
         // The last one takes it away, and someone else adds it again.
@@ -198,14 +255,14 @@ mod tests {
         let mut third = pin!(sharing.start_using(&key, false));
         assert!(poll(third.as_mut()).is_pending());
         sharing.removed(&key);
-        assert_eq!(poll(third), Poll::Ready(true));
+        assert!(now(third).unwrap());
         assert!(sharing.path(&key).is_none());
     }
 
     #[test]
     fn a_second_user_takes_over_when_the_first_fails() {
         let (sharing, key) = (Sharing::default(), Key::Host("layer".to_owned()));
-        assert!(now(sharing.start_using(&key, false)));
+        assert!(now(sharing.start_using(&key, false)).unwrap());
         let mut others = [
             Box::pin(sharing.start_using(&key, false)),
             Box::pin(sharing.start_using(&key, false)),
@@ -216,27 +273,76 @@ mod tests {
         assert!(sharing.stop_using(&key).unwrap().is_empty());
         sharing.removed(&key);
         let [second, third] = &mut others;
-        assert_eq!(poll(second.as_mut()), Poll::Ready(true));
+        assert!(now(second.as_mut()).unwrap());
         assert!(poll(third.as_mut()).is_pending());
         sharing.added(&key, None, Vec::new());
-        assert_eq!(poll(third.as_mut()), Poll::Ready(false));
+        assert!(!now(third.as_mut()).unwrap());
+    }
+
+    #[test]
+    fn what_cant_be_removed_can_still_be_used() {
+        let (sharing, key) = (Sharing::default(), Key::Host("layer".to_owned()));
+        assert!(now(sharing.start_using(&key, false)).unwrap());
+        sharing.added(&key, None, steps(2));
+        let undo = sharing.stop_using(&key).unwrap();
+        let mut second = pin!(sharing.start_using(&key, false));
+        assert!(poll(second.as_mut()).is_pending());
+        sharing.kept(&key, undo);
+        assert!(!now(second).unwrap());
+        // Both use it now, so it takes both to remove it.
+        assert!(sharing.stop_using(&key).is_none());
+        assert_eq!(sharing.stop_using(&key).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn nobody_uses_what_is_half_removed() {
+        let (sharing, key) = (Sharing::default(), Key::Host("layer".to_owned()));
+        assert!(now(sharing.start_using(&key, true)).unwrap());
+        sharing.added(&key, None, steps(2));
+        assert_eq!(sharing.stop_using(&key).unwrap().len(), 2);
+        sharing.kept(&key, steps(1));
+        let error = now(sharing.start_using(&key, false)).unwrap_err();
+        assert!(
+            error.detail().unwrap().contains("a part of layer"),
+            "{error:?}"
+        );
+        assert!(now(sharing.start_using_attached(&key)).is_err());
+        // The one who tried it can try again.
+        assert_eq!(sharing.stop_using(&key).unwrap().len(), 1);
+        sharing.removed(&key);
+        assert!(now(sharing.start_using(&key, false)).unwrap());
+
+        // Nor what was only half added, and couldn't be taken back.
+        sharing.kept(&key, steps(1));
+        assert!(now(sharing.start_using(&key, false)).is_err());
+    }
+
+    #[test]
+    fn nobody_waits_for_what_is_lost() {
+        let (sharing, key) = (Sharing::default(), Key::Host("layer".to_owned()));
+        assert!(now(sharing.start_using(&key, false)).unwrap());
+        let mut second = pin!(sharing.start_using(&key, false));
+        assert!(poll(second.as_mut()).is_pending());
+        sharing.lost(&key);
+        assert!(now(second).is_err());
+        assert!(now(sharing.start_using(&key, true)).is_err());
     }
 
     #[test]
     fn only_what_the_caller_attached_is_attached() {
         let (sharing, key) = (Sharing::default(), Key::Host("disk".to_owned()));
-        assert!(!now(sharing.start_using_attached(&key)));
-        assert!(now(sharing.start_using(&key, false)));
+        assert!(!now(sharing.start_using_attached(&key)).unwrap());
+        assert!(now(sharing.start_using(&key, false)).unwrap());
         sharing.added(&key, None, Vec::new());
-        assert!(!now(sharing.start_using_attached(&key)));
+        assert!(!now(sharing.start_using_attached(&key)).unwrap());
         assert!(sharing.stop_using(&key).is_some());
         sharing.removed(&key);
 
-        assert!(now(sharing.start_using(&key, true)));
+        assert!(now(sharing.start_using(&key, true)).unwrap());
         let mut container = pin!(sharing.start_using_attached(&key));
         assert!(poll(container.as_mut()).is_pending());
         sharing.added(&key, None, Vec::new());
-        assert_eq!(poll(container), Poll::Ready(true));
+        assert!(now(container).unwrap());
         assert!(sharing.stop_using(&key).is_none());
     }
 
@@ -247,5 +353,8 @@ mod tests {
         let here = std::env::current_dir().unwrap();
         assert_eq!(key("one.vhd"), Key::host(&here.join("one.vhd")));
         assert_ne!(key(r"C:\one.vhd"), key(r"D:\one.vhd"));
+        // A file that exists, in the form that has no links.
+        let real = std::fs::canonicalize("Cargo.toml").unwrap();
+        assert_eq!(key("Cargo.toml"), Key::host(&real));
     }
 }

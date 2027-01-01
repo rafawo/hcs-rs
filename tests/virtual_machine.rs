@@ -26,19 +26,25 @@ mod socket;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::mpsc;
-use std::task::{Context, Waker};
-use std::time::Duration;
+use std::task::{Context, Poll, Waker};
+use std::time::{Duration, Instant};
 
 use common::{linux_guest, temp_dir};
 use hcs_rs::codes;
 use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
+use hcs_rs::computenetwork::{Endpoint, Namespace, Network};
 use hcs_rs::container::{
-    Container, ContainerBuilder, LinuxContainer, LinuxContainerBuilder, Signal, Stdio,
+    Child, Command, Container, ContainerBuilder, LinuxContainer, LinuxContainerBuilder, Signal,
+    Stdio,
 };
 use hcs_rs::layers::{LayerStore, linux};
+use hcs_rs::netschema::HostComputeEndpoint;
 use hcs_rs::schema::layer_management::FileSystemFilterType;
 use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::schema::responses::system::NotificationType;
+use hcs_rs::schema::virtual_machines::resources::storage::{
+    VirtualSmbShare, VirtualSmbShareOptions,
+};
 use hcs_rs::sockets::{NamedPipeOptions, NamedPipeStream};
 use hcs_rs::storage;
 use hcs_rs::utility_vm::{CpuGroup, DiskSlot, UtilityVm};
@@ -126,10 +132,10 @@ fn runs_a_hyper_v_isolated_container() {
     println!("limits: {:?}", vm.set_processor_limits(&half));
     println!("no group: {:?}", vm.set_cpu_group(None));
     vm.set_memory_mb(1280).unwrap();
-    let properties = vm
-        .system()
-        .properties(Some(r#"{"PropertyTypes":["Memory"]}"#));
-    println!("{}", properties.unwrap());
+    let memory = vm.memory().unwrap();
+    println!("{memory:?}");
+    let pages = memory.virtual_machine_memory.unwrap().assigned_memory;
+    assert_eq!(pages * 4096, 1280 << 20);
 
     let shared = dir.join("shared");
     std::fs::create_dir(&shared).unwrap();
@@ -171,18 +177,21 @@ fn runs_a_hyper_v_isolated_container() {
     run(r"/c echo from the container> C:\one.txt");
     assert_eq!(run(r"/c type C:\one.txt"), "from the host");
 
-    let child = container
-        .command("cmd")
-        .raw_arg(r"/c findstr host < \\.\pipe\host")
-        .stdout(Stdio::Piped)
-        .spawn()
-        .unwrap();
-    let mut stream = listener.accept(Some(TIMEOUT)).unwrap();
-    stream.write_all(b"from the host\r\n").unwrap();
-    drop(stream);
-    let mut line = String::new();
-    child.stdout.unwrap().read_to_string(&mut line).unwrap();
-    assert_eq!(line.trim(), "from the host");
+    let mut read_pipe = |container: &Container| {
+        let child = container
+            .command("cmd")
+            .raw_arg(r"/c findstr host < \\.\pipe\host")
+            .stdout(Stdio::Piped)
+            .spawn()
+            .unwrap();
+        let mut stream = listener.accept(Some(TIMEOUT)).unwrap();
+        stream.write_all(b"from the host\r\n").unwrap();
+        drop(stream);
+        let mut line = String::new();
+        child.stdout.unwrap().read_to_string(&mut line).unwrap();
+        assert_eq!(line.trim(), "from the host");
+    };
+    read_pipe(&container);
 
     nat.check(&container);
 
@@ -197,9 +206,11 @@ fn runs_a_hyper_v_isolated_container() {
         assert!(exit.expect("it doesn't end").success());
     }
 
-    // Another container in the same VM and network outlives the first.
+    // Another container in the same VM, with the same pipe and network,
+    // outlives the first.
     let second_sandbox = top.create_sandbox(&dir.join("second.vhdx")).unwrap();
     let second = Container::builder(&format!("{id}-second"))
+        .map_pipe(&pipe, "host")
         .network_namespace(nat.namespace)
         .create_in(&vm, &second_sandbox, &top.layer_data().unwrap())
         .unwrap();
@@ -224,11 +235,39 @@ fn runs_a_hyper_v_isolated_container() {
     let third_sandbox = layer.create_sandbox(&dir.join("third.vhdx")).unwrap();
     // Its disk and a share are where the test wants them.
     let disk = vm.disk(third_sandbox.vhd()).lun(9).guest_path(r"C:\chosen");
-    let disk = disk.attach().unwrap();
+    let mut disk = disk.attach().unwrap();
     println!("{:?} {:?}", disk.disk_slot(), disk.guest_path());
     let share = vm.share(&shared).read_only().name("Chosen");
-    let share = share.attach().unwrap();
+    let mut share = share.attach().unwrap();
     assert!(share.guest_path().unwrap().ends_with(r"\Chosen"));
+    // So are a folder and a file for the VM itself.
+    let more = dir.join("more");
+    std::fs::create_dir(&more).unwrap();
+    std::fs::write(more.join("more.txt"), "more from the host").unwrap();
+    let folder = vm.share(&more).read_only().guest_path(r"C:\shares\all");
+    let file = vm.share(&shared.join("from-host.txt"));
+    let mut mapped = [folder, file.guest_path(r"C:\shares\one\")].map(|share| {
+        let share = share.attach().unwrap();
+        println!("{:?}", share.guest_path());
+        share
+    });
+    let error = vm
+        .share(&dir)
+        .guest_path(r"c:\Shares")
+        .attach()
+        .unwrap_err();
+    assert!(error.detail().unwrap().contains("shares"), "{error:?}");
+    let in_vm = |line: &str| {
+        let output = vm.command("cmd").args(["/c", line]).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    let look = r"type C:\shares\all\more.txt& type C:\shares\one\from-host.txt";
+    assert_eq!(in_vm(look), "more from the hostfrom the host");
+    for share in &mut mapped {
+        share.detach().unwrap();
+    }
+    assert_eq!(in_vm(look), "");
     let third = Container::builder(&format!("{id}-third"))
         .map_path(&shared, r"C:\shared", true)
         .create_in(&vm, &third_sandbox, &layer.layer_data().unwrap())
@@ -244,9 +283,7 @@ fn runs_a_hyper_v_isolated_container() {
     assert!(output.starts_with("made in a VM"), "{output}");
     assert!(output.contains("from the container"), "{output}");
     assert!(output.ends_with("base"), "{output}");
-    let output = vm.command("cmd").args(["/c", r"type C:\chosen\made.txt"]);
-    let output = output.output().unwrap();
-    assert_eq!(text(&output.stdout), "made in a VM", "{output:?}");
+    assert_eq!(in_vm(r"type C:\chosen\made.txt"), "made in a VM");
     // It isn't in the network namespace of the others.
     nat.check_unreachable(&third);
     third.close().unwrap();
@@ -256,6 +293,7 @@ fn runs_a_hyper_v_isolated_container() {
     // It keeps the VM running.
     drop(vm);
     nat.check(&second);
+    read_pipe(&second);
     second.close().unwrap();
     nat.delete();
     assert!(ComputeSystem::open(&id).is_err());
@@ -297,7 +335,6 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     });
     let listening = listening.unwrap();
     socket::check(&listening);
-    listening.close().unwrap();
     vm.remove_socket_service(socket::SERVICE).unwrap();
 
     let host_process = start("host-process", &|builder| builder.host_process());
@@ -306,6 +343,7 @@ fn runs_host_processes_and_sockets_in_a_vm() {
         let error = host_process.unwrap_err();
         assert_eq!(error.code(), codes::HCS_E_INVALID_JSON);
         vm.close().unwrap();
+        listening.close().unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
         return;
     }
@@ -362,7 +400,9 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     assert_eq!(run(&elsewhere, look), "files");
     elsewhere.close().unwrap();
 
+    // A container stops with its VM, and can still be closed.
     vm.close().unwrap();
+    listening.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -463,6 +503,39 @@ fn runs_commands_in_a_linux_vm() {
     vm.close().unwrap();
 }
 
+/// VMs can use the same files, and leave their access lists as they were.
+#[test]
+fn gives_back_the_access_to_its_files() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-access");
+    let copy = |name: &str| {
+        let copy = dir.join(name);
+        std::fs::copy(guest.join(name), &copy).unwrap();
+        copy
+    };
+    let (kernel, initrd) = (copy("kernel"), copy("initrd.img"));
+    let access = || {
+        let list = std::process::Command::new("icacls").arg(&kernel).output();
+        let list = text(&list.unwrap().stdout);
+        println!("{list}");
+        // Windows marks what the file inherited once the list changes.
+        list.replace("(I)", "")
+    };
+    let create = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        UtilityVm::linux(&id, &kernel, &initrd).create().unwrap()
+    };
+    let before = access();
+    let one = create("access-one");
+    let two = create("access-two");
+    assert_ne!(access(), before);
+    one.close().unwrap();
+    two.start().unwrap();
+    two.close().unwrap();
+    assert_eq!(access(), before);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A kernel that panics is no clean exit, and its log comes with an event.
 #[test]
 fn reports_a_crash() {
@@ -477,6 +550,10 @@ fn reports_a_crash() {
             let _ = sender.send((event.kind(), data.to_owned()));
         })
         .unwrap();
+    let dir = temp_dir("linux-crash");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let mut disk = vm.disk(&layer).read_only().attach().unwrap();
     // The VM stops before the command does, so the command may fail.
     let crash = "echo c > /proc/sysrq-trigger";
     let command = vm.command("sh").args(["-c", crash]).output();
@@ -491,7 +568,9 @@ fn reports_a_crash() {
         .unwrap();
     assert!(report.contains("sysrq"), "{report}");
     drop(watching);
+    disk.detach().unwrap();
     vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// A small image of one layer.
@@ -733,7 +812,9 @@ fn sets_up_linux_processes() {
         .unwrap();
     runtime.block_on(container.close_async()).unwrap();
     let mounts = vm.command("cat").arg("/proc/mounts").output().unwrap();
-    assert!(!text(&mounts.stdout).contains("/run/hcs-rs"), "{mounts:?}");
+    for picked in ["/run/hcs-rs", "/run/mounts/scsi", "/run/gcs/c/0"] {
+        assert!(!text(&mounts.stdout).contains(picked), "{mounts:?}");
+    }
 
     // What a first process writes goes nowhere if nobody wants it, also if
     // somebody did before. It doesn't stop the process.
@@ -803,9 +884,9 @@ fn uses_what_was_attached() {
         text(&output.stdout)
     };
 
-    let attached_layer = vm
+    let mut attached_layer = vm
         .disk(&layer)
-        .read_only()
+        .configure(|disk| disk.read_only = true)
         .controller(1)
         .lun(5)
         .guest_path("/layers/alpine")
@@ -817,17 +898,25 @@ fn uses_what_was_attached() {
     };
     assert_eq!(attached_layer.disk_slot(), Some(slot));
     assert_eq!(attached_layer.guest_path(), Some("/layers/alpine"));
+    let written = in_vm("touch /layers/alpine/new && echo yes");
+    assert_eq!(written, "", "the layer isn't read-only");
     // Its place and the file are taken.
     let taken = vm.disk(&scratch).controller(1).lun(5).attach();
     println!("{:?}", taken.unwrap_err());
     let same_layer = dir.join(".").join("ALPINE.vhd");
     println!("{:?}", vm.disk(&same_layer).attach().unwrap_err());
+    // So is its folder, and the one that this is in.
+    for folder in ["/layers/alpine/", "/layers"] {
+        let share = vm.share(&shared).guest_path(folder);
+        let error = share.attach().unwrap_err();
+        assert!(error.detail().unwrap().contains("alpine"), "{error:?}");
+    }
     // Nothing stays attached if this stops waiting.
     let mut attach = Box::pin(vm.disk(&scratch).lun(9).attach_async());
     let mut context = Context::from_waker(Waker::noop());
     assert!(attach.as_mut().poll(&mut context).is_pending());
     drop(attach);
-    let attached_scratch = vm
+    let mut attached_scratch = vm
         .disk(&scratch)
         .format()
         .lun(9)
@@ -849,7 +938,7 @@ fn uses_what_was_attached() {
         .command(["sleep", "600"])
         .map_path(&shared, "/shared", true)
         .network_namespace(nat.namespace)
-        .root_path("/scratch/root-of-one")
+        .root_path("/scratch/one/rootfs")
         .bundle_path("/run/bundle-of-one")
         .create_in(&vm, &scratch, &[&same_layer])
         .unwrap();
@@ -859,7 +948,9 @@ fn uses_what_was_attached() {
     for mount in ["/layers/alpine", "/scratch", "/from-host"] {
         assert!(mounts.contains(&format!(" {mount} ")), "{mount}");
     }
-    assert!(!mounts.contains("/run/hcs-rs"), "something was picked");
+    for picked in ["/run/hcs-rs", "/run/mounts/scsi", "/run/gcs/c/0"] {
+        assert!(!mounts.contains(picked), "{picked}");
+    }
     let bundle = in_vm("test -e /run/bundle-of-one/config.json && echo yes");
     assert_eq!(bundle, "yes");
     let found = in_vm(&format!(
@@ -873,6 +964,14 @@ fn uses_what_was_attached() {
     };
     assert_eq!(run("cat /shared/from-host.txt"), "from the host");
     nat.check_with(|url| run(&format!("ip address; wget -T 20 -qO- {url}")));
+    // No other container can have its changes on the same disk.
+    let second = LinuxContainer::builder(&format!("{id}-second"));
+    let second = second.root_path("/scratch/second/rootfs");
+    let error = second.create_in(&vm, &scratch, &[&layer]).unwrap_err();
+    assert!(
+        error.detail().unwrap().contains("scratch.vhdx"),
+        "{error:?}"
+    );
 
     // The container keeps what it uses.
     attached_layer.detach().unwrap();
@@ -881,12 +980,201 @@ fn uses_what_was_attached() {
     let mounts = in_vm("cat /proc/mounts");
     assert!(!mounts.contains(" /layers/alpine "));
     assert!(mounts.contains(" /scratch "));
-    for device in [network, share, attached_scratch] {
+    // While a program uses a disk, it stays, and can be detached later.
+    let using = |folder: &str| {
+        let sleep = vm.command("sleep").arg("600").current_dir(folder);
+        sleep.spawn().unwrap()
+    };
+    let stop = |mut program: Child| {
+        in_vm(&format!("kill {}", program.id()));
+        program.wait().unwrap();
+    };
+    let program = using("/scratch");
+    let error = attached_scratch.detach().unwrap_err();
+    println!("{error:?}");
+    assert!(error.detail().unwrap().contains("stays attached"));
+    assert!(in_vm("cat /proc/mounts").contains(" /scratch "));
+    assert!(vm.disk(&scratch).attach().is_err());
+    stop(program);
+    for mut device in [network, share, attached_scratch] {
         device.detach().unwrap();
     }
     assert!(!in_vm("cat /proc/mounts").contains(" /scratch "));
     nat.delete();
+
+    // So does a container's file system, with its disk, and its layer, which
+    // others can use all the same.
+    let create = |name: &str| {
+        let scratch = dir.join(name).with_extension("vhdx");
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        LinuxContainer::builder(&format!("{id}-{name}"))
+            .root_path(&format!("/roots/{name}/rootfs"))
+            .create_in(&vm, &scratch, &[&layer])
+            .unwrap()
+    };
+    let folders = "^/(roots|run/mounts/scsi|run/gcs/c)/";
+    let mounts = || {
+        in_vm(&format!(
+            "cut -d ' ' -f 2 /proc/mounts | grep -E '{folders}'"
+        ))
+    };
+    let two = create("two");
+    let before = mounts();
+    assert!(before.contains("/roots/two/rootfs"));
+    let program = using("/roots/two/rootfs");
+    let error = two.close().unwrap_err();
+    println!("{error:?}");
+    assert!(error.detail().unwrap().contains("/roots/two/rootfs"));
+    assert_eq!(mounts(), before);
+    create("three").close().unwrap();
+    assert_eq!(mounts(), before);
+    // Its disk was unmounted cleanly, although it was never started. Nothing
+    // else is left of the containers either.
+    linux::export_scratch(&dir.join("three.vhdx"), &mut Vec::new()).unwrap();
+    assert_eq!(in_vm("runc list --quiet"), "");
+    stop(program);
+    // Once the VM has stopped, nothing has to be taken out of it.
+    let four = create("four");
+    let mut disk = vm.disk(&scratch).attach().unwrap();
     vm.close().unwrap();
+    four.close().unwrap();
+    disk.detach().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// If nobody waits for a container any more, it goes away by itself, with all
+/// that it added to its VM.
+#[test]
+fn a_container_that_nobody_waits_for_goes_away() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-cancelled");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let id = format!("hcs-rs-test-cancelled-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+    let mounts = || {
+        let look = "grep -E ' /run/(mounts/scsi|gcs/c)/' /proc/mounts";
+        let output = vm.command("sh").args(["-c", look]).output().unwrap();
+        text(&output.stdout)
+    };
+    let layers = [layer];
+    for wait in [0, 50, 100, 200, 400, 800].map(Duration::from_millis) {
+        let name = format!("{id}-{}", wait.as_millis());
+        let scratch = dir.join(&name).with_extension("vhdx");
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let builder = LinuxContainer::builder(&name);
+        let mut create = Box::pin(builder.create_in_async(&vm, &scratch, &layers));
+        let started = Instant::now();
+        let created = loop {
+            let mut context = Context::from_waker(Waker::noop());
+            match create.as_mut().poll(&mut context) {
+                Poll::Ready(container) => break Some(container.unwrap()),
+                Poll::Pending if started.elapsed() > wait => break None,
+                Poll::Pending => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        println!("created within {wait:?}: {}", created.is_some());
+        drop((create, created));
+        let dropped = Instant::now();
+        while !mounts().is_empty() {
+            assert!(dropped.elapsed() < TIMEOUT, "{}", mounts());
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        println!("gone after {:?}", dropped.elapsed());
+    }
+    vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A container can't stop while the output of its program fills the pipe. It can
+/// as soon as somebody reads the output, or drops it. If nobody does, closing the
+/// container fails after a while, and the VM can still be closed.
+#[test]
+fn closes_containers_whose_output_nobody_reads() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-unread");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let id = format!("hcs-rs-test-unread-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+    let start = |name: &str| {
+        let scratch = dir.join(name).with_extension("vhdx");
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let container = LinuxContainer::builder(&format!("{id}-{name}"))
+            .command(["yes"])
+            .stdout(Stdio::Piped)
+            .create_in(&vm, &scratch, &[&layer])
+            .unwrap();
+        let init = container.start().unwrap();
+        // It fills the pipe.
+        std::thread::sleep(Duration::from_secs(1));
+        (container, init)
+    };
+
+    let (container, init) = start("late");
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            std::thread::sleep(Duration::from_secs(1));
+            drop(init);
+        });
+        container.close().unwrap();
+    });
+
+    let (container, init) = start("never");
+    let error = container.close().unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_OPERATION_TIMEOUT);
+    vm.close().unwrap();
+    drop(init);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Two endpoints, which both have a default gateway. The second one is `eth0`.
+#[test]
+fn connects_a_container_to_two_endpoints() {
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-networks");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let scratch = dir.join("scratch.vhdx");
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let id = format!("hcs-rs-test-networks-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+
+    let nat = Nat::new();
+    let network = Network::open(nat.network).unwrap();
+    let second = HostComputeEndpoint::new(&id);
+    let second = network.add_endpoint(&second).unwrap();
+    let second = second.document().unwrap();
+    println!("{second:#?}");
+    let second_id = second.id.unwrap();
+    let namespace = Namespace::open(nat.namespace).unwrap();
+    namespace.add_endpoint(second_id).unwrap();
+    let adapters = vm.network(nat.namespace);
+    let adapters = adapters.adapter(second_id, Guid::new().unwrap());
+    let mut adapters = adapters.attach().unwrap();
+
+    let container = LinuxContainer::builder(&format!("{id}-container"))
+        .command(["sleep", "600"])
+        .network_namespace(nat.namespace)
+        .create_in(&vm, &scratch, &[&layer])
+        .unwrap();
+    container.start().unwrap();
+    let run = |line: &str| {
+        let output = container.command("sh").args(["-c", line]).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    let address = &second.ip_configurations[0].ip_address;
+    assert!(run("ip address show dev eth0").contains(address));
+    assert_eq!(run("ip route | grep -c ^default"), "2");
+    nat.check_with(|url| run(&format!("ip address; wget -T 20 -qO- {url}")));
+
+    container.close().unwrap();
+    adapters.detach().unwrap();
+    vm.close().unwrap();
+    namespace.remove_endpoint(second_id).unwrap();
+    Endpoint::delete(second_id).unwrap();
+    nat.delete();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -957,9 +1245,35 @@ fn talks_to_the_agent_without_hcs() {
     let error = GuestListener::bind_with_log(&vm, std::io::sink()).unwrap_err();
     assert_eq!(error.code(), codes::E_INVALIDARG);
     let mut listener = GuestListener::bind(&vm).unwrap();
+    // Nothing is attached that only the agent could mount.
+    let dir = temp_dir("agent-disks");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&folder).as_slice()).unwrap();
+    let error = vm.disk(&layer).attach().unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_CONNECTION_CLOSED);
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("{guest:?}");
+
+    let disk = vm.disk(&layer).read_only().guest_path("/layer");
+    let mut disk = disk.attach().unwrap();
+    let share = vm.share(&dir).guest_path("/from-host");
+    let mut share = share.attach().unwrap();
+    let look = ["/layer/etc/alpine-release", "/from-host/alpine.vhd"];
+    assert!(guest.command("ls").args(look).status().unwrap().success());
+    share.detach().unwrap();
+    assert!(!guest.command("ls").args(look).status().unwrap().success());
+    // The guest is asked to encrypt a disk, but has no program for it.
+    let scratch = dir.join("scratch.vhdx");
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let error = vm.disk(&scratch).encrypted().attach().unwrap_err();
+    println!("{error:?}");
+    assert!(format!("{error:?}").contains("cryptsetup"));
+    // HCS can't create a container here.
+    let container = LinuxContainer::builder("one");
+    let error = container.create_in(&vm, &layer, &[&layer]).unwrap_err();
+    println!("{error:?}");
+    assert!(error.detail().unwrap().contains("create_container"));
 
     let output = guest
         .command("sh")
@@ -1125,10 +1439,17 @@ fn talks_to_the_agent_without_hcs() {
     println!("{error:?}");
     println!("{} bytes of stacks", guest.dump_stacks().unwrap().len());
 
-    // The agent connects again if it has to.
+    // The agent connects again if it has to. Meanwhile, the disk stays.
     guest.close();
     assert!(guest.command("true").spawn().is_err());
+    let error = disk.detach().unwrap_err();
+    println!("{error:?}");
+    assert_eq!(error.code(), codes::HCS_E_CONNECTION_CLOSED);
+    assert!(vm.share(&dir).attach().is_err());
     let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+    disk.detach().unwrap();
+    let mounts = guest.command("cat").arg("/proc/mounts").output().unwrap();
+    assert!(!text(&mounts.stdout).contains(" /layer "), "{mounts:?}");
 
     // Without the VM, everything that waits ends.
     let sleep = guest.command("sleep").arg("1000").spawn().unwrap();
@@ -1143,6 +1464,7 @@ fn talks_to_the_agent_without_hcs() {
     let error = sleep.wait_timeout(TIMEOUT).unwrap_err();
     println!("{error:?}");
     assert!(guest.command("true").spawn().is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// The same with a Windows VM.
@@ -1161,6 +1483,8 @@ fn talks_to_a_windows_agent_without_hcs() {
     let id = format!("hcs-rs-test-wagent-{}", std::process::id());
     let vm = UtilityVm::windows(&id, &files, &scratch)
         .external_guest_connection()
+        // This machine has none to assign, but the VM starts.
+        .pci_devices()
         .create()
         .unwrap();
     let mut listener = GuestListener::bind(&vm).unwrap();
@@ -1196,6 +1520,20 @@ fn talks_to_a_windows_agent_without_hcs() {
     assert_eq!(output.status.code(), 7);
     assert_eq!(text(&output.stdout), "hello");
     assert_eq!(text(&output.stderr), "oops");
+
+    // It mounts a disk, and lets go of it.
+    let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
+    let disk = vm.disk(sandbox.vhd()).guest_path(r"C:\disk");
+    let mut disk = disk.attach().unwrap();
+    let run = |line: &str| {
+        let output = guest.command("cmd").raw_arg(line).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    let write = r"/c echo kept> C:\disk\new.txt& type C:\disk\new.txt";
+    assert_eq!(run(write), "kept");
+    disk.detach().unwrap();
+    assert_eq!(run(r"/c if exist C:\disk\new.txt echo still"), "");
 
     // The agent connects again if it has to.
     guest.close();
@@ -1244,6 +1582,7 @@ impl Write for Log {
 fn gives_the_agent_a_security_policy() {
     use hcs_rs::guest::GuestListener;
     use hcs_rs::utility_vm::confidential::SecurityPolicy;
+    use serde_json::json;
 
     let Some(folder) = linux_guest() else { return };
     let id = format!("hcs-rs-test-policy-{}", std::process::id());
@@ -1270,8 +1609,73 @@ fn gives_the_agent_a_security_policy() {
     assert!(format!("{error:?}").contains("already"), "{error:?}");
     assert!(guest.command("true").status().unwrap().success());
 
+    // A container as `confidential`'s documentation sets it up. Only its disk
+    // isn't encrypted, since this guest has no program for that.
+    let dir = temp_dir("policy");
+    let (layer, scratch) = (dir.join("layer.vhd"), dir.join("scratch.vhdx"));
+    let import = linux::LinuxLayerImport::new().dm_verity(true);
+    let import = import.import(&layer, linux_layer(&folder).as_slice());
+    assert!(import.unwrap().root_hash.is_some());
+    storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+    let id = format!("{:064x}", std::process::id());
+    let bundle = format!("/run/gcs/c/{id}");
+    let root = format!("{bundle}/rootfs");
+    let changes = format!("{bundle}/scratch/{id}");
+    let mut layer = vm.disk(&layer).read_only().attach().unwrap();
+    let scratch = vm.disk(&scratch).format().guest_path(&bundle).attach();
+    let mut scratch = scratch.unwrap();
+    let change_root = |request: &str| {
+        guest.modify(&json!({
+            "ResourceType": "CombinedLayers",
+            "RequestType": request,
+            "Settings": {
+                "ContainerID": id,
+                "Layers": [{ "Path": layer.guest_path() }],
+                "ScratchPath": changes,
+                "ContainerRootPath": root,
+            },
+        }))
+    };
+    change_root("Add").unwrap();
+    let namespaces = ["pid", "ipc", "uts", "mount", "network"];
+    let document = json!({
+        "SchemaVersion": { "Major": 2, "Minor": 1 },
+        "OciBundlePath": bundle,
+        "OciSpecification": {
+            "ociVersion": "1.0.2",
+            "process": {
+                "args": ["sh", "-c", "touch /new && test -e /etc/alpine-release && exit 7"],
+                "cwd": "/",
+                "env": ["PATH=/bin"],
+                "user": { "uid": 0, "gid": 0 },
+            },
+            "root": { "path": root },
+            "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc" }],
+            "annotations": {
+                "io.kubernetes.cri.container-type": "sandbox",
+                "io.microsoft.cri.skip-pod-networking": "true",
+            },
+            "linux": { "namespaces": namespaces.map(|kind| json!({ "type": kind })) },
+        },
+        "ScratchDirPath": changes,
+    });
+    let container = guest.create_container(&id, &document).unwrap();
+    container.start().unwrap();
+    assert_eq!(container.init().status().unwrap().code(), 7);
+    container.wait(Some(TIMEOUT)).unwrap();
+    change_root("Remove").unwrap();
+    // It can't delete the folder where the disk is.
+    println!("{:?}", guest.delete_container_state(&id).unwrap_err());
+    scratch.detach().unwrap();
+    layer.detach().unwrap();
+    let mounts = guest.command("cat").arg("/proc/mounts").output().unwrap();
+    let mounts = text(&mounts.stdout);
+    assert!(!mounts.contains(&bundle), "{mounts}");
+    assert!(!mounts.contains("/run/mounts/scsi"), "{mounts}");
+
     vm.close().unwrap();
     log.print();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[cfg(feature = "confidential")]
@@ -1306,16 +1710,18 @@ fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
 #[cfg(feature = "guest")]
 #[test]
 fn saves_and_restores_a_linux_vm() {
-    use hcs_rs::computecore::processor_compatibility_from_saved_state;
+    use hcs_rs::computecore::{grant_vm_access, processor_compatibility_from_saved_state};
     use hcs_rs::guest::GuestListener;
     use hcs_rs::schema::processors::VmProcessorRequirements;
+    use hcs_rs::schema::virtual_machines::resources::storage::Attachment;
 
     let Some(folder) = linux_guest() else { return };
     let dir = temp_dir("saved-vm");
     let state = dir.join("state.vmrs");
+    let id = |name: &str| format!("hcs-rs-test-{name}-{}", std::process::id());
     let describe = |name: &str| {
-        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
-        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+        let (kernel, initrd) = (folder.join("kernel"), folder.join("initrd.img"));
+        UtilityVm::linux(&id(name), &kernel, &initrd)
             .memory_mb(512)
             .external_guest_connection()
             .guest_log()
@@ -1327,6 +1733,16 @@ fn saves_and_restores_a_linux_vm() {
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("booted in {:?}", booting.elapsed());
+    let run = |guest: &hcs_rs::guest::GuestConnection, script: &str| {
+        let output = guest.command("sh").args(["-c", script]).output().unwrap();
+        text(&output.stdout)
+    };
+    // A disk that it gets while it runs.
+    let disk = dir.join("data.vhdx");
+    storage::create_linux_scratch(&disk, 1 << 30).unwrap();
+    let data = vm.disk(&disk).format().lun(5).guest_path("/data");
+    let data = data.attach().unwrap();
+    run(&guest, "echo before > /data/file");
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
 
@@ -1364,6 +1780,7 @@ fn saves_and_restores_a_linux_vm() {
     );
     drop((counter, guest));
     vm.close().unwrap();
+    drop(data);
     let needs = processor_compatibility_from_saved_state(&state).unwrap();
     println!("the processor needs {needs}");
     let needs: VmProcessorRequirements = serde_json::from_str(&needs).unwrap();
@@ -1371,16 +1788,34 @@ fn saves_and_restores_a_linux_vm() {
 
     // Twice from the same file.
     for name in ["restored-1", "restored-2"] {
+        let copy = dir.join(format!("{name}.vhdx"));
+        std::fs::copy(&disk, &copy).unwrap();
+        grant_vm_access(&id(name), &copy).unwrap();
         let restoring = std::time::Instant::now();
-        let vm = describe(name).restored_from(&state).create().unwrap();
+        let vm = describe(name)
+            .configure(|vm| {
+                let data = Attachment {
+                    path: copy.to_string_lossy().into_owned(),
+                    ..Attachment::default()
+                };
+                for controller in vm.devices.scsi.values_mut() {
+                    controller.attachments.insert(5, data.clone());
+                }
+            })
+            .restored_from(&state)
+            .create()
+            .unwrap();
         let log = Log::default();
         let mut listener = GuestListener::bind_with_log(&vm, log.clone()).unwrap();
         vm.start().unwrap();
         println!("{name} runs after {:?}", restoring.elapsed());
         let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
         println!("{name} answers after {:?}", restoring.elapsed());
-        let marker = guest.command("cat").arg("/marker").output().unwrap();
-        assert_eq!(text(&marker.stdout), "was here");
+        assert_eq!(run(&guest, "cat /marker"), "was here");
+        // Without the cache, this needs the disk.
+        let script = "echo after >> /data/file && sync && \
+                      echo 3 > /proc/sys/vm/drop_caches && cat /data/file";
+        assert_eq!(run(&guest, script), "before\nafter");
         let now = count(&guest);
         println!("{name}: {before} to {now}");
         assert!((before..before + 200).contains(&now));
@@ -1445,7 +1880,7 @@ fn clones_a_linux_vm() {
     // What one changes, the others don't see.
     for (name, vm, guest) in clones {
         assert_eq!(run(&guest, "cat /marker"), name);
-        println!("{name}: {:?}", vm.statistics().unwrap().memory);
+        println!("{name}: {:?}", vm.memory().unwrap());
         vm.close().unwrap();
     }
 }
@@ -1458,12 +1893,16 @@ fn saves_and_restores_a_windows_vm() {
     let files = top.utility_vm().unwrap();
     let scratch = dir.join("vm.vhdx");
     storage::create_utility_vm_scratch(&scratch, &files).unwrap();
-    let describe = |name: &str, scratch: &Path| {
+    let describe = |name: &str, scratch: &Path, shares: &[VirtualSmbShare]| {
         let id = format!("hcs-rs-test-{name}-{}", std::process::id());
-        UtilityVm::windows(&id, &files, scratch).savable()
+        let vm = UtilityVm::windows(&id, &files, scratch).configure(|vm| {
+            let smb = vm.devices.virtual_smb.as_mut().unwrap();
+            smb.shares.extend_from_slice(shares);
+        });
+        vm.savable()
     };
     let booting = std::time::Instant::now();
-    let vm = describe("wsaved", &scratch).create().unwrap();
+    let vm = describe("wsaved", &scratch, &[]).create().unwrap();
     vm.start().unwrap();
     println!("booted in {:?}", booting.elapsed());
     let run = |vm: &UtilityVm, script: &str| {
@@ -1471,32 +1910,91 @@ fn saves_and_restores_a_windows_vm() {
         text(&output.stdout)
     };
     run(&vm, r"echo was here> C:\marker.txt");
+    // It can also be paused with a container, and with shares that it got later.
+    let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
+    let container = Container::builder(&format!("hcs-rs-test-paused-{}", std::process::id()))
+        .create_in(&vm, &sandbox, &top.layer_data().unwrap())
+        .unwrap();
+    container.start().unwrap();
+    let shares = [vm.share(&dir), vm.share(&files).read_only()];
+    let shares = shares.map(|share| share.attach().unwrap());
+    let waiting = |command: Command| {
+        let command = command.arg("/q").stdin(Stdio::Piped);
+        command.stdout(Stdio::Piped).spawn().unwrap()
+    };
+    let stays = waiting(vm.command("cmd"));
+    let mut ends = [vm.command("cmd"), container.command("cmd")].map(waiting);
     vm.pause().unwrap();
+    // HCS can't reach the programs meanwhile.
+    for _ in 0..2 {
+        let error = stays.kill().unwrap_err();
+        println!("{error:#}");
+        assert!(format!("{error:#}").contains("still runs"));
+    }
+    for child in &mut ends {
+        drop(child.stdin.take());
+    }
+    std::thread::sleep(Duration::from_secs(1));
     vm.resume().unwrap();
+    // But it tells these the end of their input as soon as it can.
+    for child in &ends {
+        assert!(child.wait_timeout(TIMEOUT).unwrap().is_some());
+    }
+    assert!(stays.wait_timeout(Duration::ZERO).unwrap().is_none());
+    stays.kill().unwrap();
+    assert!(stays.wait_timeout(TIMEOUT).unwrap().is_some());
+    container.close().unwrap();
+    drop(shares);
     assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
 
+    // A share with other options keeps it from being paused.
     let state = dir.join("state.vmrs");
+    let share = vm
+        .share(&dir)
+        .smb_options(VirtualSmbShareOptions::default());
+    let mut share = share.attach().unwrap();
+    println!("{:?}", vm.save(&state).unwrap_err());
+    assert!(!state.exists());
+    share.detach().unwrap();
+    assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
+
+    // The guest can also use one that it can write to, before and after. And it
+    // can be paused before it is saved.
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    let data = vm.share(&shared).name("data").attach().unwrap();
+    let file = format!(r"{}\file.txt", data.guest_path().unwrap());
+    run(&vm, &format!("echo from the first> {file}"));
+    vm.pause().unwrap();
     vm.save(&state).unwrap();
     println!("saved {} bytes", std::fs::metadata(&state).unwrap().len());
     vm.close().unwrap();
+    let data = [VirtualSmbShare {
+        name: "data".to_owned(),
+        path: shared.display().to_string(),
+        ..VirtualSmbShare::default()
+    }];
     let copy = dir.join("copy.vhdx");
     std::fs::copy(&scratch, &copy).unwrap();
     let restoring = std::time::Instant::now();
-    let vm = describe("wrestored", &copy)
+    let vm = describe("wrestored", &copy, &data)
         .restored_from(&state)
         .create()
         .unwrap();
     vm.start().unwrap();
     println!("runs after {:?}", restoring.elapsed());
+    std::fs::remove_file(&state).unwrap();
     assert_eq!(run(&vm, r"type C:\marker.txt"), "was here");
     println!("answered after {:?}", restoring.elapsed());
+    assert_eq!(run(&vm, &format!("type {file}")), "from the first");
+    run(&vm, &format!("echo from the second> {file}"));
 
     // And as a template.
     vm.save_as_template().unwrap();
     let second = dir.join("clone.vhdx");
     std::fs::copy(&copy, &second).unwrap();
     let cloning = std::time::Instant::now();
-    let clone = describe("wclone", &second)
+    let clone = describe("wclone", &second, &data)
         .cloned_from(&vm)
         .create()
         .unwrap();
@@ -1504,82 +2002,133 @@ fn saves_and_restores_a_windows_vm() {
     println!("a clone runs after {:?}", cloning.elapsed());
     assert_eq!(run(&clone, r"type C:\marker.txt"), "was here");
     println!("a clone answered after {:?}", cloning.elapsed());
+    assert_eq!(run(&clone, &format!("type {file}")), "from the second");
+    // It doesn't need the template any more.
+    vm.close().unwrap();
+    assert_eq!(run(&clone, r"type C:\marker.txt"), "was here");
     clone.close().unwrap();
-    drop(vm);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Moves a Linux VM to another one, on the same host. Windows Server 2022
-/// can't.
+/// Moves a Linux VM to another one, on the same host, and on from there.
+/// Windows Server 2022 can't.
 #[cfg(feature = "guest")]
 #[test]
 fn migrates_a_running_vm() {
     use hcs_rs::guest::GuestListener;
     use hcs_rs::schema::migration::MigrationFinalOperation;
-    use std::net::{TcpListener, TcpStream};
+    use hcs_rs::utility_vm::MigrationInfo;
+    use std::net::{Shutdown, TcpListener, TcpStream};
 
     let Some(folder) = linux_guest() else { return };
-    let describe = |side: &str| {
-        let id = format!("hcs-rs-test-{side}-{}", std::process::id());
+    let describe = |name: &str| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
         UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
             .memory_mb(512)
             .external_guest_connection()
             .migratable()
     };
-    let source = describe("source").create().unwrap();
-    let mut listener = GuestListener::bind(&source).unwrap();
-    source.start().unwrap();
-    let guest = listener.accept(Some(TIMEOUT)).unwrap();
+    let mut vm = describe("source").create().unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let mut guest = listener.accept(Some(TIMEOUT)).unwrap();
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
-    let before = count(&guest);
-
-    // On another host, this and the connection would go over the network.
-    let info = source.prepare_migration();
     if common::windows_build() < 26100 {
-        assert_eq!(info.unwrap_err().code(), codes::ERROR_PROC_NOT_FOUND);
-        source.close().unwrap();
+        let error = vm.prepare_migration().unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
+        vm.close().unwrap();
         return;
     }
-    let info = info.unwrap();
-    let info = serde_json::from_str(&serde_json::to_string(&info).unwrap()).unwrap();
-    let destination = describe("destination")
-        .migrated_from(info)
-        .create()
-        .unwrap();
-    let mut listener = GuestListener::bind(&destination).unwrap();
-    let network = TcpListener::bind("127.0.0.1:0").unwrap();
-    let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
-    let (far, _) = network.accept().unwrap();
-    let started = std::time::Instant::now();
-    std::thread::scope(|scope| {
-        let receiving = scope.spawn(|| destination.receive(&far));
-        source.send(&near).unwrap();
-        receiving.join().unwrap().unwrap();
-    });
-    source
-        .finish_migration(MigrationFinalOperation::Stop)
-        .unwrap();
-    destination
-        .finish_migration(MigrationFinalOperation::Resume)
-        .unwrap();
-    println!("moved in {:?}", started.elapsed());
-    source.close().unwrap();
 
-    // The same programs still run.
-    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
-    let output = guest.command("cat").arg("/marker").output().unwrap();
-    assert_eq!(text(&output.stdout), "was here");
-    let after = count(&guest);
-    println!("counted to {before}, then {after}");
-    assert!(after >= before);
-    std::thread::sleep(Duration::from_secs(1));
-    assert!(count(&guest) > after);
+    for name in ["destination", "next-destination"] {
+        let before = count(&guest);
+        let started = std::time::Instant::now();
+        let info = vm.prepare_migration().unwrap();
+        // On another host, this and the connection would go over the network.
+        let info = serde_json::to_string(&info).unwrap();
+        let info: MigrationInfo = serde_json::from_str(&info).unwrap();
+        let destination = describe(name).migrated_from(&info).create().unwrap();
+        let mut listener = GuestListener::bind(&destination).unwrap();
+        let network = TcpListener::bind("127.0.0.1:0").unwrap();
+        let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
+        let (far, _) = network.accept().unwrap();
+        std::thread::scope(|scope| {
+            let receiving = scope.spawn(|| destination.receive(&far, &info));
+            let sent = vm.send(&near, &info);
+            if sent.is_err() {
+                // The other side would wait forever.
+                near.shutdown(Shutdown::Both).unwrap();
+            }
+            let received = receiving.join().unwrap();
+            println!("sent: {sent:?}, received: {received:?}");
+            sent.and(received).unwrap();
+        });
+        vm.finish_migration(MigrationFinalOperation::Stop).unwrap();
+        destination
+            .finish_migration(MigrationFinalOperation::Resume)
+            .unwrap();
+        println!("moved in {:?}", started.elapsed());
+        vm.close().unwrap();
+
+        // The same programs still run.
+        vm = destination;
+        guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+        let output = guest.command("cat").arg("/marker").output().unwrap();
+        assert_eq!(text(&output.stdout), "was here");
+        let after = count(&guest);
+        println!("counted to {before}, then {after}");
+        assert!(after >= before);
+        std::thread::sleep(Duration::from_secs(1));
+        assert!(count(&guest) > after);
+    }
+
     let counter = guest.open_process(counter.id()).unwrap();
     let short = Duration::from_millis(200);
     assert!(counter.wait_timeout(short).unwrap().is_none());
     let id = counter.id().to_string();
     guest.command("kill").arg("-9").arg(&id).status().unwrap();
     assert!(counter.wait_timeout(TIMEOUT).unwrap().is_some());
-    destination.close().unwrap();
+    vm.close().unwrap();
+}
+
+/// If a VM can't be sent, its programs go on, but Windows can only end it. This
+/// VM must not have moved before: the Host Compute Service would crash then.
+#[cfg(feature = "guest")]
+#[test]
+fn a_vm_that_was_not_sent_can_only_be_closed() {
+    use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::migration::MigrationFinalOperation;
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    let Some(folder) = linux_guest() else { return };
+    if common::windows_build() < 26100 {
+        return;
+    }
+    let id = format!("hcs-rs-test-not-sent-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+        .memory_mb(512)
+        .external_guest_connection()
+        .migratable()
+        .create()
+        .unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
+    let _counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+
+    let info = vm.prepare_migration().unwrap();
+    let network = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
+    near.shutdown(Shutdown::Both).unwrap();
+    println!("not sent: {:#}", vm.send(&near, &info).unwrap_err());
+    let resumed = vm.finish_migration(MigrationFinalOperation::Resume);
+    assert_eq!(resumed.unwrap_err().code(), codes::HCS_E_INVALID_STATE);
+    let canceled = vm.cancel_migration().unwrap_err();
+    assert_eq!(canceled.code(), codes::ERROR_PROC_NOT_FOUND);
+    let before = count(&guest);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(count(&guest) > before);
+    vm.close().unwrap();
 }

@@ -17,6 +17,7 @@ use winerror_rs::Result;
 
 use super::{Key, Resources, Undo};
 use crate::error::invalid;
+use crate::ffi::absolute;
 use crate::json::{host_path, to_value};
 use crate::schema;
 use crate::schema::containers::resources::{MappedDirectory, MappedPipe};
@@ -83,7 +84,7 @@ impl ShareNames {
 #[derive(Debug, Clone, Default)]
 pub(in crate::utility_vm) struct ShareOptions {
     pub(in crate::utility_vm) name: Option<String>,
-    /// For Linux guests. Windows ones see all shares in one folder.
+    /// A Windows guest has the share among all others too.
     pub(in crate::utility_vm) guest_path: Option<String>,
     pub(in crate::utility_vm) read_only: bool,
     /// For Windows guests, instead of what `read_only` implies.
@@ -109,9 +110,25 @@ pub(in crate::utility_vm) fn image_share() -> VirtualSmbShareOptions {
     }
 }
 
+/// Leaves out what a VM can't be saved with.
+pub(in crate::utility_vm) fn make_savable(options: &mut VirtualSmbShareOptions) {
+    options.no_locks = true;
+    options.no_directmap = true;
+    if options.read_only {
+        // With `pseudo_oplocks`, which these shares have anyway.
+        options.pseudo_dirnotify = true;
+    } else {
+        // HCS refuses the pseudo ones for shares that the guest can write to.
+        options.no_oplocks = true;
+        options.no_dirnotify = true;
+    }
+}
+
 /// The folder and the name of `host` if it is a file. Only folders can be
 /// shared, so a file is the only one to see in its folder.
 fn single_file(host: &Path) -> Option<(String, String)> {
+    // A name without a folder gets one.
+    let host = absolute(host).ok()?;
     let (folder, file) = (host.parent()?, host.file_name()?);
     host.is_file()
         .then(|| (host_path(folder), file.to_string_lossy().into_owned()))
@@ -125,26 +142,62 @@ impl Resources {
         host: &Path,
         options: ShareOptions,
     ) -> Result<String> {
+        if self.machine.guest == Guest::Linux && options.smb.is_some() {
+            return Err(invalid("only shares for Windows guests have SMB options"));
+        }
         let key = Key::host(host);
         self.start_attaching(&key).await?;
-        let first = self.undo.len();
-        let path = match self.machine.guest {
-            Guest::Linux => self.plan9_share(host, &options).await?,
-            Guest::Windows if options.guest_path.is_some() => {
-                return Err(invalid(
-                    "a Windows guest has its shares in one folder, and only their names \
-                     can be chosen",
-                ));
+        let (share, path) = match self.machine.guest {
+            Guest::Linux => {
+                let path = self.plan9_share(host, &options).await?;
+                (path.clone(), path)
             }
             Guest::Windows => {
-                let smb = options.smb.unwrap_or_else(|| match options.read_only {
-                    true => read_only_share(),
-                    false => VirtualSmbShareOptions::default(),
+                if let Some(folder) = &options.guest_path {
+                    self.machine.require_agent()?;
+                    self.take_folder(folder)?;
+                }
+                let smb = options.smb.unwrap_or_else(|| {
+                    let options = match options.read_only {
+                        true => read_only_share(),
+                        false => VirtualSmbShareOptions::default(),
+                    };
+                    self.machine.devices().share_options(options)
                 });
-                self.smb_share(host, options.name.as_deref(), smb).await?
+                let read_only = smb.read_only;
+                let name = options.name.as_deref();
+                let share = self.smb_share(host, name, smb).await?;
+                let path = match options.guest_path {
+                    Some(folder) => self.map_share(host, &share, &folder, read_only).await?,
+                    None => share.clone(),
+                };
+                (share, path)
             }
         };
-        self.finish_sharing(&key, first, Some(path.clone()));
+        self.finish_sharing(&key, Some(share));
+        Ok(path)
+    }
+
+    /// Makes `share`, the path of a share in a Windows guest, show up in
+    /// `folder` too. Returns its path there.
+    async fn map_share(
+        &mut self,
+        host: &Path,
+        share: &str,
+        folder: &str,
+        read_only: bool,
+    ) -> Result<String> {
+        let mut path = folder.trim_end_matches(['\\', '/']).to_owned();
+        if let Some((_, file)) = single_file(host) {
+            path = format!(r"{path}\{file}");
+        }
+        let settings = json!({ "HostPath": share, "ContainerPath": path, "ReadOnly": read_only });
+        self.add_in_guest(
+            ModifyResourceType::MappedDirectory,
+            settings.clone(),
+            settings,
+        )
+        .await?;
         Ok(path)
     }
 
@@ -157,7 +210,10 @@ impl Resources {
     ) -> Result<String> {
         match self.use_attached(host).await? {
             Some(path) => Ok(path),
-            None => self.smb_share(host, None, options).await,
+            None => {
+                let options = self.machine.devices().share_options(options);
+                self.smb_share(host, None, options).await
+            }
         }
     }
 
@@ -176,7 +232,7 @@ impl Resources {
 
     fn take_share_name(&mut self, chosen: Option<&str>) -> Result<String> {
         let name = self.machine.devices().share_names.take(chosen)?;
-        self.undo.push(Undo::ShareName(name.clone()));
+        self.current().undo.push(Undo::ShareName(name.clone()));
         Ok(name)
     }
 
@@ -207,11 +263,13 @@ impl Resources {
     }
 
     async fn plan9_share(&mut self, host: &Path, options: &ShareOptions) -> Result<String> {
+        self.machine.require_agent()?;
         let name = self.take_share_name(options.name.as_deref())?;
         let mount = match &options.guest_path {
             Some(path) => path.clone(),
             None => format!("{LINUX_SHARES}{name}"),
         };
+        self.take_folder(&mount)?;
         let mut guest = mount.clone();
         let mut flags = Plan9Share::LINUX_METADATA;
         if options.read_only {
@@ -261,14 +319,19 @@ impl Resources {
             *host_path = self.windows_folder(Path::new(host_path), options).await?;
         }
         for MappedPipe { host_path, .. } in &mut container.mapped_pipes {
-            let Some(name) = host_path.strip_prefix(PIPE_PREFIX).map(str::to_owned) else {
+            let Some(name) = host_path.strip_prefix(PIPE_PREFIX) else {
                 return Err(invalid(format!(
                     r"{host_path} doesn't start with {PIPE_PREFIX}"
                 )));
             };
-            let path = format!("VirtualMachine/Devices/MappedPipes/{host_path}");
-            self.add(&path, Value::Null, Value::Null).await?;
-            *host_path = format!(r"{SMB_FOLDER}IPC$\{name}");
+            let key = Key::Pipe(host_path.to_lowercase());
+            if self.start_sharing(&key).await? {
+                let path = format!("VirtualMachine/Devices/MappedPipes/{host_path}");
+                self.add(&path, Value::Null, Value::Null).await?;
+                let guest = format!(r"{SMB_FOLDER}IPC$\{name}");
+                self.finish_sharing(&key, Some(guest));
+            }
+            *host_path = self.shared_path(&key)?;
         }
         Ok(())
     }
@@ -277,6 +340,45 @@ impl Resources {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::utility_vm::{UtilityVm, UtilityVmBuilder};
+
+    #[test]
+    fn later_shares_have_what_the_vm_needs() {
+        let vm = || UtilityVm::windows("vm", Path::new("files"), Path::new("disk"));
+        let options = |vm: UtilityVmBuilder, options: &VirtualSmbShareOptions| {
+            let devices = super::super::Devices::new(&vm.machine.devices);
+            to_value(&devices.share_options(options.clone()))
+        };
+        let (writable, image) = (VirtualSmbShareOptions::default(), image_share());
+        assert_eq!(options(vm(), &writable), to_value(&writable));
+        assert_eq!(options(vm(), &image), to_value(&image));
+        assert_eq!(
+            options(vm().pci_devices(), &writable),
+            json!({ "NoDirectmap": true })
+        );
+        assert_eq!(
+            options(vm().savable(), &writable),
+            json!({
+                "NoOplocks": true,
+                "NoDirectmap": true,
+                "NoLocks": true,
+                "NoDirnotify": true,
+            })
+        );
+        assert_eq!(
+            options(vm().savable(), &image),
+            json!({
+                "ReadOnly": true,
+                "ShareRead": true,
+                "CacheIo": true,
+                "TakeBackupPrivilege": true,
+                "NoDirectmap": true,
+                "NoLocks": true,
+                "PseudoOplocks": true,
+                "PseudoDirnotify": true,
+            })
+        );
+    }
 
     #[test]
     fn picked_names_avoid_chosen_ones() {
@@ -287,5 +389,14 @@ mod tests {
         assert!(names.take(Some("s1")).is_err());
         names.free("S1");
         assert_eq!(names.take(Some("s1")).unwrap(), "s1");
+    }
+
+    #[test]
+    fn a_file_is_shared_with_its_folder() {
+        // Tests run in the folder that this is in.
+        let (folder, file) = single_file(Path::new("Cargo.toml")).unwrap();
+        assert_eq!(Path::new(&folder), std::env::current_dir().unwrap());
+        assert_eq!(file, "Cargo.toml");
+        assert!(single_file(Path::new("src")).is_none());
     }
 }

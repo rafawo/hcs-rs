@@ -37,31 +37,42 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 
 The code has comments where Windows is surprising. These concern more than one place:
 
+### Compute systems and what runs in them
+
 - Closing the last handle of a compute system stops it in the background, with its files still in use. Everything here terminates, waits, and then closes.
 - HCS replays a system's exit to a callback that is registered after it. The exit futures rely on that.
 - HCS completes a shutdown only when the system has stopped, however long that takes. For a container without a VM, it doesn't even return from the call before the container's programs are done. So `container::system::shutdown` makes the call on another thread and doesn't wait for it. Then a caller's limit on the wait for the exit works.
-- Setting a job object's limits replaces all of them, and fails if the job has an affinity for a processor group. `container::job` takes that off first, and puts it back.
+- HCS never calls back about an operation whose handle is closed, although the call goes on. So a change to a VM happens even if its future is dropped. `utility_vm::resources` keeps the request until its answer is known, and only then notes how to take the change back. A removal stops at the first step that fails, so that nothing is taken away which the guest still uses.
+- Microsoft doesn't say what happens if the handle of a process is closed while HCS works on a request made through it, and hcsshim never does that. So what goes on in the background, such as the end of the input or a `kill_on_drop`, keeps the process until HCS has answered, and then `computecore::drop_on_pool` drops it outside of HCS's callback.
 - HCS hands out the pipes of a new process once per call. `HcsGetProcessInfo` has others, for the same streams.
 - HCS has a handle of its own to the pipe of a process's input. So the input ends only when the crate has closed its end and HCS got the request to close the other one. `ChildStdin` does both, in that order.
 - hcsshim doesn't trust HCS to report the exit of every process. So once a signal or a kill is told that the process is gone, `Child` gives HCS one more second to say how it ended, and then asks for it. Its waits fail if HCS doesn't know.
 - `HCS_E_INVALID_STATE` doesn't say that a process is gone. HCS also answers it for one that runs on, while its container is shutting down or its VM is paused. The process's properties tell the two apart. So a `kill` fails then, and `ChildStdin` ends the input as soon as HCS can reach the process again.
-- While a Windows VM is paused, HCS says that it ended the input of a process in a container, but the process never gets to know. So `ChildStdin` waits until the VM goes on before it asks for that.
-- For a container without an HCN namespace, HCS makes a network compartment, which stays until Windows restarts, on the host or in the container's VM. After 4,095 of them, no program can create a container. So `ContainerBuilder` gives a container without a network an empty namespace, and `Container::close` deletes it.
+- The end of the data in a pipe in message mode is an empty message. Who reads bytes misses one that is right behind data, so `PipeWriter` waits until everything was read before it sends it.
+- Setting a job object's limits replaces all of them, and fails if the job has an affinity for a processor group. `container::job` takes that off first, and puts it back.
 - HCS takes the storage limits of a container in its document, but doesn't apply them, and creates no container in a VM that has some. So `Container::set_storage_limits` sets them on the container's job object, which only the system account can open.
-- HCS never calls back about an operation whose handle is closed, although the call goes on. So a change to a VM happens even if its future is dropped, and `utility_vm::resources` notes how to take one back before it asks for it.
-- Microsoft doesn't say what happens if the handle of a process is closed while HCS works on a request made through it, and hcsshim never does that. So what goes on in the background, such as the end of the input or a `kill_on_drop`, keeps the process until HCS has answered, and then `computecore::drop_on_pool` drops it outside of HCS's callback.
-- HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
+- For a container without an HCN namespace, HCS makes a network compartment, which stays until Windows restarts, on the host or in the container's VM. After 4,095 of them, no program can create a container. So `ContainerBuilder` gives a container without a network an empty namespace, and `Container::close` deletes it.
 - Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process::shell` escapes them.
+- HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
+- In documents, and from the guests' agents, HCS's own codes start with `0xC037` instead of `0x8037`. `error::from_document` translates them.
+
+### Guests and their agents
+
 - A Linux guest finds new disks in its own time, and doesn't always notice that one is gone. So before HCS detaches a disk, `utility_vm::resources` lets the guest's agent wait for it and then unplug it.
+- The agent of a Windows guest only finds disks on the first SCSI controller.
 - HCS reports the exit of a process in a VM only after the host has read its output, as far as the pipe doesn't hold the rest. It also doesn't tell a process that the host closed its output, so that one stops when the pipe is full, and its exit is never reported. If its container ends in such a state, HCS gets no answers from the VM's agent any more, whoever asks, until somebody reads the rest. So when the output of a `Child` is dropped, a `PipeReader` goes on reading it in the background.
+- While a Windows VM is paused, HCS says that it ended the input of a process in a container, but the process never gets to know. So `ChildStdin` waits until the VM goes on before it asks for that.
 - A Linux guest's agent closes the output that nobody asked for, and the process then ends when it prints, or prints into the next file that it opens. In a host process container in a Windows VM, printing fails. So `Command` asks for these pipes anyway, and throws away what they bring.
 - Linux's agent connects a process's streams before it answers, but never if its policy forbids them, and it doesn't say so. So each stream waits for its connection when it is first used, or for the process to exit.
 - Linux's agent takes the ID of a container once in a VM's life, and gives a network namespace with a certain ID to one container only. So the namespace of a Linux container gets a new ID in the guest, whatever its ID on the host is.
-- In documents, and from the guests' agents, HCS's own codes start with `0xC037` instead of `0x8037`. `error::from_document` translates them.
+- HCS doesn't tell Linux's agent when a container is closed. So `runc` would remember it, and the first process of one that was never started would go on waiting, and use the container's disks. `utility_vm::resources` has `runc` delete it.
 - The agent of a Linux guest stops if it sends its log and nobody reads it, and then the VM crashes. So `guest` reads it on a thread for as long as the VM runs.
 - A pause ends the Hyper-V sockets to a VM, except for those with the option `HVSOCKET_CONNECTED_SUSPEND`.
-- The end of the data in a pipe in message mode is an empty message. Who reads bytes misses one that is right behind data, so `PipeWriter` waits until everything was read before it sends it.
-- The agent of a Windows guest only finds disks on the first SCSI controller.
+- On Windows Server 2025, the Host Compute Service crashes if the source finishes a live migration whose transfer failed, whether it is to resume or to stop the VM. So `UtilityVm::finish_migration` refuses it. Windows ends such a VM after five minutes. If that VM had come by a migration itself, the service also crashes when it ends, whoever ends it. Nothing in this crate can prevent that.
+- A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it. An access list has room for about 1,600 VMs, and `HcsRevokeVmAccess` also removes an entry that all VMs share. So `utility_vm::resources` takes back only what it added.
+
+### Layers and disks
+
 - The tar crate ends a PAX record at its first newline, also in the middle of a file capability, and only writes keys that are text. So `layers::archive` reads archives, and writes the PAX headers. No export uses the crate's builder, which ends the archive when it is dropped, also after an error.
 - An image can have the same layer twice: every build step that changes nothing adds the same empty one. overlayfs refuses that, so only the upper one is used.
 - overlayfs ignores the mark of a folder that hides what is below it if the folder is the root of a layer. So `layers::linux` reports such a layer, and `pull_linux` leaves out the ones below.
@@ -72,10 +83,9 @@ The code has comments where Windows is surprising. These concern more than one p
 - computestorage.dll doesn't check the pointer to a document. So a call without options passes `{}`.
 - A sandbox refers to its layers by their IDs, and can only be mounted again with the same ones. `storage::layer_id` always gives the same ID for the same folder name.
 - `\\?\Volume{...}` is a device, and only `\\?\Volume{...}\` is the folder on it. `computestorage::layer_vhd_mount_path` adds the backslash that Windows leaves out.
-- Windows Server 2022 loses the volumes of some disks while others with the same ID come or go, such as the sandboxes of one layer. `HcsGetLayerVhdMountPath` waits for a minute then, and returns an empty path without an error. So `storage::volume_path` has virtdisk-rs wait for the volume first, which takes such a disk offline and online again.
 - Attaching the storage filters of several layers at once can time out, so `sync::lock_layer_filters` lets only one thread do it.
+- Windows Server 2022 loses the volumes of some disks while others with the same ID come or go, such as the sandboxes of one layer. `HcsGetLayerVhdMountPath` waits for a minute then, and returns an empty path without an error. So `storage::volume_path` has virtdisk-rs wait for the volume first, which takes such a disk offline and online again.
 - Windows Server 2022 uses a CimFS image for about a second after it was dismounted if this program has read from it through the cache, and sometimes for good if it is mounted and read again meanwhile. So `layers::cim` copies the registry of a parent without the cache, and `cimfs::remove_image` waits.
-- A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it.
 
 ## Tests
 

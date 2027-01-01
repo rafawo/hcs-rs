@@ -11,17 +11,16 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use winerror_rs::{Error, Result, codes};
 
-use super::resources::{guest_request, read_only_share};
+use super::resources::{Addition, in_guest, on_host, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::Guid;
 use crate::computecore::block_on;
 use crate::json::to_value;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
-use crate::schema::requests::system::ModifySettingRequest;
 use crate::schema::virtual_machines::resources::vpci::{VirtualPciDevice, VirtualPciFunction};
 
 /// What pnputil exits with when it had nothing better to install.
@@ -42,13 +41,27 @@ fn vpci_device(instance_path: &str, function: u16) -> VirtualPciDevice {
 }
 
 impl UtilityVmBuilder {
-    /// Prepares the VM for [`UtilityVm::assign_device`]: the host reserves
-    /// all of its memory, which devices access directly, and a Linux kernel
-    /// looks for PCI devices. **Not tested**, see [`AssignedDevice`].
+    /// Prepares the VM for [`UtilityVm::assign_device`]. **Not tested**, see
+    /// [`AssignedDevice`].
+    ///
+    /// Devices access the VM's memory directly, so the host
+    /// [reserves](Self::reserve_memory) all of it, and doesn't map the files of
+    /// shares into it. [`virtual_pmem`](Self::virtual_pmem) does map files, so
+    /// leave it out. A Linux kernel looks for PCI devices, which it doesn't
+    /// otherwise.
+    ///
+    /// A device with much memory of its own, such as a GPU, needs more room in
+    /// the VM's address space: set
+    /// `compute_topology.memory.high_mmio_gap_in_mb` with
+    /// [`configure`](Self::configure).
+    ///
+    /// An emulated device only needs the kernel to look for PCI devices, see
+    /// [`hypervdevicevirtualization`](crate::hypervdevicevirtualization).
     pub fn pci_devices(mut self) -> Self {
-        let memory = &mut self.machine.compute_topology.memory;
-        memory.allow_overcommit = false;
-        memory.enable_hot_hint = false;
+        self = self.reserve_memory();
+        for share in self.own_shares() {
+            share.options.no_directmap = true;
+        }
         if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
             kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(NO_PCI, " ");
         }
@@ -58,7 +71,8 @@ impl UtilityVmBuilder {
 
 /// A PCI device of the host that a VM uses, from
 /// [`UtilityVm::assign_device`]. The VM gives it back when this is dropped,
-/// or with [`remove`](Self::remove), which returns errors.
+/// or with [`remove`](Self::remove), which returns errors. Until then, it keeps
+/// the VM running, as a container in it does.
 ///
 /// A Linux container in the VM doesn't get the device's files. Add them to
 /// `linux.devices` and `linux.resources.devices` with
@@ -73,7 +87,8 @@ impl UtilityVmBuilder {
 /// ```no_run
 /// # fn main() -> hcs_rs::Result<()> {
 /// # fn vm() -> hcs_rs::utility_vm::UtilityVm { todo!() }
-/// // A running VM whose builder had `pci_devices`.
+/// // A running Windows VM whose builder had `pci_devices`. A Linux VM needs the
+/// // drivers before the device.
 /// let vm = vm();
 /// // Dismounted from the host before, with PowerShell's
 /// // Dismount-VMHostAssignableDevice.
@@ -84,9 +99,10 @@ impl UtilityVmBuilder {
 /// # }
 /// ```
 #[derive(Debug)]
+#[must_use = "dropping it takes the device from the VM"]
 pub struct AssignedDevice {
     id: Guid,
-    resources: Resources,
+    resources: Addition,
 }
 
 impl AssignedDevice {
@@ -102,46 +118,65 @@ impl AssignedDevice {
         format!(r"VMBUS\{PCI_CHANNEL}\{{{}}}", self.id)
     }
 
-    /// Takes the device from the VM.
-    pub fn remove(self) -> Result<()> {
+    /// Takes the device from the VM. If this fails, the VM keeps it, and it
+    /// can be tried again.
+    pub fn remove(&mut self) -> Result<()> {
         block_on(self.remove_async())
     }
 
-    /// Takes the device from the VM as [`remove`](Self::remove) does.
-    pub async fn remove_async(mut self) -> Result<()> {
-        self.resources.release().await
+    /// Takes the device from the VM as [`remove`](Self::remove) does. If the
+    /// future is dropped, call it again.
+    pub async fn remove_async(&mut self) -> Result<()> {
+        self.resources.remove().await
     }
 }
 
 /// Drivers from [`UtilityVm::install_drivers`]. Keep it for as long as the
-/// VM uses them: dropping it takes their files away.
+/// VM uses them: dropping it takes their files away, as
+/// [`remove`](Self::remove) does, which returns errors. Until then, it keeps
+/// the VM running, as a container in it does.
 #[derive(Debug)]
+#[must_use = "dropping it takes the drivers' files from the VM"]
 pub struct InstalledDrivers {
-    _resources: Resources,
+    resources: Addition,
+}
+
+impl InstalledDrivers {
+    /// Takes the drivers' files from the VM. Drivers that run already stay. If
+    /// this fails, the VM keeps the files, and it can be tried again.
+    pub fn remove(&mut self) -> Result<()> {
+        block_on(self.remove_async())
+    }
+
+    /// Takes the files from the VM as [`remove`](Self::remove) does. If the
+    /// future is dropped, call it again.
+    pub async fn remove_async(&mut self) -> Result<()> {
+        self.resources.remove().await
+    }
 }
 
 impl Resources {
     async fn pci_device(&mut self, id: &Guid, device: &VirtualPciDevice) -> Result<()> {
-        let mut add = ModifySettingRequest {
-            resource_path: format!("VirtualMachine/Devices/VirtualPci/{id}"),
-            settings: to_value(device),
-            ..ModifySettingRequest::default()
-        };
-        let remove = ModifySettingRequest {
-            resource_path: add.resource_path.clone(),
-            request_type: ModifyRequestType::Remove,
-            ..ModifySettingRequest::default()
-        };
         // A Linux guest answers when the device showed up. A Windows guest
         // needs no request.
-        if self.machine.guest == Guest::Linux {
-            add.guest_request = guest_request(
+        let linux = self.machine.guest == Guest::Linux;
+        if linux {
+            self.machine.require_agent()?;
+        }
+        self.begin(format!("the device {id}"));
+        let path = format!("VirtualMachine/Devices/VirtualPci/{id}");
+        let add = on_host(ModifyRequestType::Add, &path, to_value(device));
+        let remove = on_host(ModifyRequestType::Remove, &path, Value::Null);
+        self.change(&add, [remove]).await?;
+        if linux {
+            let wait = in_guest(
                 ModifyRequestType::Add,
                 ModifyResourceType::VPCIDevice,
                 json!({ "VMBusGUID": id }),
             );
+            self.change(&wait, []).await?;
         }
-        self.change(&add, [remove]).await
+        Ok(())
     }
 }
 
@@ -191,11 +226,16 @@ impl UtilityVm {
         resources
             .pci_device(&id, &vpci_device(instance_path, function))
             .await?;
-        Ok(AssignedDevice { id, resources })
+        Ok(AssignedDevice {
+            id,
+            resources: resources.into(),
+        })
     }
 
-    /// Installs drivers of the host in the running VM, such as an assigned
-    /// device's.
+    /// Installs drivers of the host in the running VM, such as those of a
+    /// device: after it was [assigned](Self::assign_device) to a Windows VM, but
+    /// before it is assigned to a Linux VM, which looks for its driver when it
+    /// shows up.
     ///
     /// For a Windows VM, `drivers` is a folder with the .inf files and what
     /// belongs to them, in subfolders too. For a Linux VM it is a VHD with
@@ -209,11 +249,20 @@ impl UtilityVm {
 
     /// Installs drivers as [`install_drivers`](Self::install_drivers) does.
     pub async fn install_drivers_async(&self, drivers: &Path) -> Result<InstalledDrivers> {
+        #[cfg(feature = "guest")]
+        let guest = self.machine.guest_connection()?;
+        let command = |program| {
+            #[cfg(feature = "guest")]
+            if let Some(guest) = &guest {
+                return guest.command(program);
+            }
+            self.command(program)
+        };
         let mut resources = Resources::new(Arc::clone(&self.machine));
         let command = match self.machine.guest {
             Guest::Windows => {
                 let folder = resources.windows_folder(drivers, read_only_share()).await?;
-                self.command(r"C:\Windows\System32\pnputil.exe").args([
+                command(r"C:\Windows\System32\pnputil.exe").args([
                     "/add-driver",
                     &format!(r"{folder}\*.inf"),
                     "/subdirs",
@@ -224,7 +273,7 @@ impl UtilityVm {
                 let disk = resources.linux_drivers(drivers).await?;
                 // The agent's tool writes next to the read-only disk.
                 let writable = format!("/run/drivers/{}", Guid::new()?);
-                self.command("/bin/install-drivers").args([writable, disk])
+                command("/bin/install-drivers").args([writable, disk])
             }
         };
         let output = command.output_async().await?;
@@ -239,7 +288,7 @@ impl UtilityVm {
             ));
         }
         Ok(InstalledDrivers {
-            _resources: resources,
+            resources: resources.into(),
         })
     }
 }

@@ -247,14 +247,19 @@ impl LinuxContainerBuilder {
     /// Connects the container to the endpoints in an HCN
     /// [`Namespace`](crate::computenetwork::Namespace), which no other
     /// container can use until this one is closed. Without it, the container
-    /// has no network.
+    /// has no network. To choose which endpoint is `eth0`, connect the VM first,
+    /// see [`NetworkBuilder::adapter`](crate::utility_vm::NetworkBuilder::adapter).
     pub fn network_namespace(mut self, id: Guid) -> Self {
         self.spec["windows"]["network"]["networkNamespace"] = id.to_string().into();
         self
     }
 
-    /// Where the VM puts the container's root file system together. It is on
-    /// the scratch disk otherwise.
+    /// Where the VM puts the container's root file system together, such as
+    /// `/containers/one/rootfs`. It is on the scratch disk otherwise.
+    ///
+    /// The folder that it is in, here `/containers/one`, is for this container
+    /// only. The VM deletes it with everything in it when the container is
+    /// closed.
     pub fn root_path(mut self, path: &str) -> Self {
         self.root_path = Some(path.to_owned());
         self
@@ -577,8 +582,12 @@ impl LinuxContainer {
     ///
     /// It is stopped at once, as [`terminate`](Self::terminate) does. To let
     /// its programs finish what they do, call [`shutdown`](Self::shutdown) and
-    /// [`wait`](Self::wait) first. If it takes longer than a minute to stop,
-    /// this fails with `HCS_E_OPERATION_TIMEOUT`.
+    /// [`wait`](Self::wait) first.
+    ///
+    /// If it takes longer than a minute to stop, this fails with
+    /// `HCS_E_OPERATION_TIMEOUT`. That happens if a program has written more than
+    /// its pipe holds and nobody reads it: read its output or drop the [`Child`]
+    /// before. What the container uses in the VM then stays there.
     pub fn close(self) -> Result<()> {
         self.container.close()
     }

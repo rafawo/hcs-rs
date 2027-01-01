@@ -66,14 +66,18 @@ use std::time::Duration;
 use winerror_rs::Result;
 
 use crate::Guid;
-use crate::computecore::{ComputeSystem, block_on, grant_vm_access};
-use crate::container::{Command, system};
+use crate::computecore::{ComputeSystem, block_on};
+use crate::container::{Command, Runner, system};
+use crate::error::unexpected;
+#[cfg(feature = "guest")]
+use crate::guest::LastConnection;
 use crate::json::{host_path, to_json};
 use crate::schema;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
 use crate::schema::processors::{self, ProcessorLimits};
 use crate::schema::registry::{RegistryHive, RegistryKey, RegistryValue, RegistryValueType};
-use crate::schema::responses::system::{Statistics, SystemExitStatus};
+use crate::schema::requests::system::PropertyType;
+use crate::schema::responses::system::{MemoryInformationForVm, Statistics, SystemExitStatus};
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualPMemController, VirtualSmb, VirtualSmbShare,
@@ -85,7 +89,9 @@ use crate::schema::virtual_machines::{Devices, GuestConnection};
 
 pub use attach::{AttachedDevice, DiskBuilder, NetworkBuilder, PmemBuilder, ShareBuilder};
 pub use cpu_group::CpuGroup;
+pub use migration::MigrationInfo;
 pub use pci::{AssignedDevice, InstalledDrivers};
+use resources::Access;
 pub use resources::DiskSlot;
 pub(crate) use resources::Resources;
 
@@ -105,7 +111,15 @@ const SCSI_CONTROLLER: &str = SCSI_CONTROLLERS[0];
 
 /// Finding that there is no serial port takes the kernel a while.
 const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
-const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200";
+const SERIAL_PORT: &str = if cfg!(target_arch = "aarch64") {
+    "console=ttyAMA0,115200"
+} else {
+    "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200"
+};
+
+/// A kernel that also has sockets for other hypervisors built in would use
+/// those, and the agent couldn't reach the host.
+const NO_OTHER_SOCKETS: &str = "initcall_blacklist=virtio_vsock_init";
 
 /// What `/init` runs in a Linux VM: the agent.
 const AGENT: &str = "-- /bin/gcs";
@@ -144,10 +158,20 @@ impl UtilityVmBuilder {
         self
     }
 
-    /// The VM's memory, in MiB, which its containers share. Default 1024.
-    /// The host only backs what the VM uses.
+    /// The VM's memory, in MiB, which its containers share. HCS only takes an
+    /// even number. Default 1024. The host only backs what the VM uses.
     pub fn memory_mb(mut self, size: u64) -> Self {
         self.machine.compute_topology.memory.size_in_mb = size;
+        self
+    }
+
+    /// Has the host reserve physical memory for all of the VM's, instead of only
+    /// backing what the VM uses.
+    pub fn reserve_memory(mut self) -> Self {
+        let memory = &mut self.machine.compute_topology.memory;
+        memory.allow_overcommit = false;
+        // Such memory is always there, so there is nothing to hint at.
+        memory.enable_hot_hint = false;
         self
     }
 
@@ -178,7 +202,8 @@ impl UtilityVmBuilder {
 
     /// Connects the VM's serial port to the named pipe `pipe`, such as
     /// `\\.\pipe\vm-console`, for its boot messages. The VM creates the
-    /// pipe when it starts; connect to it then.
+    /// pipe when it starts; connect to it then. **Not tested** with a Linux VM
+    /// on Arm64.
     pub fn console_pipe(mut self, pipe: &str) -> Self {
         let port = ComPort {
             named_pipe: pipe.to_owned(),
@@ -201,9 +226,9 @@ impl UtilityVmBuilder {
     /// its own.
     ///
     /// A layer that is larger than `max_bytes`, or that finds no free device,
-    /// is a SCSI disk as before. hcsshim uses 64 devices of 4 GiB. The kernel
-    /// needs the drivers for them (`CONFIG_ACPI_NFIT` and
-    /// `CONFIG_BLK_DEV_PMEM`).
+    /// is a SCSI disk as before. `max_bytes` must be a multiple of 4096. hcsshim
+    /// uses 64 devices of 4 GiB, and none on Arm64. The kernel needs the drivers
+    /// for them (`CONFIG_ACPI_NFIT` and `CONFIG_BLK_DEV_PMEM`).
     pub fn virtual_pmem(mut self, count: u8, max_bytes: u64) -> Self {
         self.machine.devices.virtual_pmem = Some(VirtualPMemController {
             maximum_count: count,
@@ -227,8 +252,17 @@ impl UtilityVmBuilder {
     }
 
     /// Leaves the connection to the VM's agent to this program, which must
-    /// make it with a [`GuestListener`](crate::guest::GuestListener). HCS
-    /// then can't run commands or containers in the VM.
+    /// accept it with a [`GuestListener`](crate::guest::GuestListener). HCS
+    /// then can't run commands or containers in the VM, but the
+    /// [`GuestConnection`](crate::guest::GuestConnection) can.
+    ///
+    /// What [`UtilityVm::disk`] and the methods like it need from the agent
+    /// also goes through the connection, the last one that was accepted. So
+    /// keep that open until everything is detached. Without it, they fail
+    /// before they attach anything. Only a disk that is
+    /// [`unmounted`](DiskBuilder::unmounted) doesn't need it, and in a Windows
+    /// VM a PCI device, or a share without a
+    /// [`guest_path`](ShareBuilder::guest_path).
     #[cfg(feature = "guest")]
     pub fn external_guest_connection(mut self) -> Self {
         self.machine.guest_connection = None;
@@ -252,10 +286,34 @@ impl UtilityVmBuilder {
     }
 
     /// Changes the VM's document directly, for what the other methods don't
-    /// cover.
+    /// cover. The VM can only open a file that this adds after
+    /// [`grant_vm_access`](crate::computecore::grant_vm_access).
+    ///
+    /// Everything that HCS knows works, whatever schema version added it: HCS
+    /// doesn't compare that with the version that the document names.
+    ///
+    /// To change a Linux VM's command line, call this last, because other
+    /// methods replace parts of it. Arguments for the kernel go before ` -- `,
+    /// and those for the guest's agent to the end:
+    ///
+    /// ```no_run
+    /// # fn vm() -> hcs_rs::utility_vm::UtilityVmBuilder { todo!() }
+    /// let vm = vm().configure(|vm| {
+    ///     if let Some(kernel) = &mut vm.chipset.linux_kernel_direct {
+    ///         let line = kernel.kernel_cmd_line.replace(" -- ", " loglevel=7 -- ");
+    ///         kernel.kernel_cmd_line = line + " -disable-time-sync";
+    ///     }
+    /// });
+    /// ```
     pub fn configure(mut self, change: impl FnOnce(&mut schema::VirtualMachine)) -> Self {
         change(&mut self.machine);
         self
+    }
+
+    /// The shares that a Windows VM is created with.
+    fn own_shares(&mut self) -> impl Iterator<Item = &mut VirtualSmbShare> {
+        let smb = self.machine.devices.virtual_smb.iter_mut();
+        smb.flat_map(|smb| &mut smb.shares)
     }
 
     /// Creates the VM. It isn't running yet: call [`UtilityVm::start`].
@@ -265,16 +323,17 @@ impl UtilityVmBuilder {
 
     /// Creates the VM as [`create`](Self::create) does.
     pub async fn create_async(self) -> Result<UtilityVm> {
-        for file in &self.files {
-            grant_vm_access(&self.id, file)?;
-        }
+        let files = self.files.iter();
+        let files = files.map(|file| Access::grant(&self.id, file));
+        let files = files.collect::<Result<_>>()?;
         let sends_log = match &self.machine.chipset.linux_kernel_direct {
             Some(kernel) => kernel.kernel_cmd_line.contains("vsockexec"),
             // The files of a confidential VM have a command line of their own.
             None => self.confidential && self.guest == Guest::Linux,
         };
         let devices = resources::Devices::new(&self.machine.devices);
-        let destination = self.machine.migration_options.is_some();
+        let hcs_has_agent = self.machine.guest_connection.is_some();
+        let arriving = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
             owner: self.owner,
             schema_version: self.version,
@@ -288,10 +347,15 @@ impl UtilityVmBuilder {
             machine: Arc::new(Machine {
                 id: self.id,
                 system: Arc::new(system),
-                _template: self.template,
-                destination,
+                _files: files,
+                template: self.template,
+                arriving: AtomicBool::new(arriving),
+                transferred: Arc::default(),
                 confidential: self.confidential,
                 unread_log: AtomicBool::new(sends_log),
+                hcs_has_agent,
+                #[cfg(feature = "guest")]
+                agent: Arc::default(),
                 guest: self.guest,
                 devices: Mutex::new(devices),
                 sharing: resources::Sharing::default(),
@@ -314,16 +378,25 @@ pub(crate) struct Machine {
     pub(crate) guest: Guest,
     /// Shared with what waits for its exit without keeping the VM running.
     pub(crate) system: Arc<ComputeSystem>,
+    /// What the VM was created with. It stopped before this is dropped.
+    _files: Vec<Access>,
     /// The VM that this one was cloned from, which must outlive it.
-    _template: Option<Arc<Machine>>,
-    /// Whether it started as the destination of a live migration.
-    destination: bool,
+    template: Option<Arc<Machine>>,
+    /// Whether it is the destination of a live migration that isn't finished.
+    arriving: AtomicBool,
+    /// Whether all of it was sent or received, and that isn't finished.
+    transferred: Arc<AtomicBool>,
     /// Whether its agent expects a security policy.
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) confidential: bool,
     /// Whether its agent sends its log, and nothing reads it yet.
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) unread_log: AtomicBool,
+    /// Whether HCS is connected to its agent, or leaves that to this program.
+    hcs_has_agent: bool,
+    /// This program's connection to it.
+    #[cfg(feature = "guest")]
+    pub(crate) agent: Arc<LastConnection>,
     devices: Mutex<resources::Devices>,
     sharing: resources::Sharing,
 }
@@ -471,14 +544,26 @@ impl UtilityVm {
     /// WSL 2's. `initrd` is the VM's file system, loaded into memory: any
     /// Linux distribution's, plus Microsoft's guest agent for Linux
     /// (`/init` and `/bin/gcs`), which hcsshim's repository builds.
+    ///
+    /// The agent runs other programs of the distribution:
+    ///
+    /// - `runc` for containers, and `mkfs.ext4` for their scratch disks.
+    /// - `chronyd`, which keeps the clock right.
+    /// - `udhcpc` for endpoints without an address.
+    /// - `depmod` and `modprobe` for [`install_drivers`](Self::install_drivers).
+    ///
+    /// The VM stops at the start if the kernel has no PTP clock of Hyper-V, or
+    /// no memory limits for control groups: it needs `CONFIG_CGROUP_BPF` for
+    /// version 2 of them, or `CONFIG_MEMCG_V1` for version 1.
+    /// [`console_pipe`](UtilityVmBuilder::console_pipe) shows what went wrong.
     pub fn linux(id: &str, kernel: &Path, initrd: &Path) -> UtilityVmBuilder {
         let kernel_direct = LinuxKernelDirect {
             kernel_file_path: host_path(kernel),
             init_rd_path: host_path(initrd),
             // What comes after `--` is for `/init`: the agent to run.
             kernel_cmd_line: format!(
-                "{NO_SERIAL_PORT} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 {AGENT} \
-                 -v4 -log-format text -loglevel info"
+                "{NO_SERIAL_PORT} {NO_OTHER_SOCKETS} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 \
+                 {AGENT} -v4 -log-format text -loglevel info"
             ),
         };
         let machine = schema::VirtualMachine {
@@ -523,7 +608,8 @@ impl UtilityVm {
         &self.machine.system
     }
 
-    /// Starts the VM and waits until its guest services answer.
+    /// Starts the VM, and waits until the guest's agent answers, unless that is
+    /// left to [this program](UtilityVmBuilder::external_guest_connection).
     pub fn start(&self) -> Result<()> {
         self.system().start(None)
     }
@@ -538,16 +624,17 @@ impl UtilityVm {
     /// accounts of its own to log on. In a Linux VM it runs as root, and
     /// starts in `/`.
     pub fn command(&self, program: &str) -> Command<'_> {
+        let runner = Runner::Hcs(self.system(), Some(&self.machine.system));
         match self.machine.guest {
-            Guest::Windows => Command::new(self.system(), program).user(r"NT AUTHORITY\SYSTEM"),
-            Guest::Linux => Command::linux(self.system(), program),
+            Guest::Windows => Command::windows_on(runner, program).user(r"NT AUTHORITY\SYSTEM"),
+            Guest::Linux => Command::linux_on(runner, program),
         }
     }
 
     /// The processor time the VM used so far, in
     /// [`total_runtime100ns`](crate::schema::responses::system::ProcessorStats::total_runtime100ns).
     /// Windows doesn't know more about a VM: the rest, such as the memory, is
-    /// missing or means nothing.
+    /// missing or means nothing. See [`memory`](Self::memory) for that.
     pub fn statistics(&self) -> Result<Statistics> {
         block_on(self.statistics_async())
     }
@@ -557,7 +644,28 @@ impl UtilityVm {
         system::statistics(self.system()).await
     }
 
-    /// Changes the memory of the running VM, in MiB.
+    /// The memory that the VM has now, which
+    /// [`set_memory_mb`](Self::set_memory_mb) changes.
+    ///
+    /// HCS doesn't say how much of it the host backs. That is the working set of
+    /// the host's process `vmmem` that runs as the VM's user.
+    pub fn memory(&self) -> Result<MemoryInformationForVm> {
+        block_on(self.memory_async())
+    }
+
+    /// The memory, as [`memory`](Self::memory) returns.
+    pub async fn memory_async(&self) -> Result<MemoryInformationForVm> {
+        let properties = system::properties(self.system(), Some(PropertyType::Memory)).await?;
+        properties
+            .memory
+            .ok_or_else(|| unexpected("Windows returned nothing about the VM's memory"))
+    }
+
+    /// Changes the memory of the running VM, in MiB. HCS only takes an even
+    /// number.
+    ///
+    /// The containers in a Linux VM share a limit, which the guest's agent
+    /// changes within a minute.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
         block_on(self.set_memory_mb_async(size))
     }
@@ -650,12 +758,12 @@ impl UtilityVm {
         system::remove(self.system(), &socket_service_path(service)).await
     }
 
-    /// Stops the VM at once, with everything in it.
+    /// Stops the VM at once, with everything in it, as a power failure would.
     pub fn terminate(&self) -> Result<()> {
         system::stopping(self.system().terminate(None))
     }
 
-    /// Stops the VM at once, with everything in it.
+    /// Stops the VM as [`terminate`](Self::terminate) does.
     pub async fn terminate_async(&self) -> Result<()> {
         system::stopping(self.system().terminate_async(None).await)
     }
@@ -673,6 +781,9 @@ impl UtilityVm {
 
     /// Stops the VM, with everything in it, and waits until it stopped, so
     /// that its files are free.
+    ///
+    /// For the guest this is a power failure. What it didn't write to its disks
+    /// yet is lost, so close containers and detach disks before.
     pub fn close(self) -> Result<()> {
         system::within(Some(CLOSE_TIMEOUT), system::stop(self.system()))
     }
@@ -680,6 +791,8 @@ impl UtilityVm {
     /// Stops the VM as [`close`](Self::close) does, but waits for it as long
     /// as it takes.
     pub async fn close_async(self) -> Result<()> {
-        system::stop(self.system()).await
+        let stopped = system::stop(self.system()).await;
+        Machine::let_go(self.machine).await;
+        stopped
     }
 }

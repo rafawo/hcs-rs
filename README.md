@@ -124,7 +124,9 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 
 - CPU groups (`CpuGroup`), and changing the processor limits of a running VM.
 - PCI devices in VMs (`UtilityVm::assign_device`).
-- Confidential VMs (`utility_vm::confidential`), and the dm-verity hashes that `LinuxLayerImport` adds to layers for them. A test compares the hashes with those of hcsshim.
+- Confidential VMs (`utility_vm::confidential`) with their encrypted disks (`DiskBuilder::encrypted`), and the dm-verity hashes that `LinuxLayerImport` adds to layers for them. A test compares the hashes with those of hcsshim.
+- Physical disks of the host in a VM (`DiskBuilder::configure`), and the console of a Linux VM on Arm64 (`UtilityVmBuilder::console_pipe`).
+- Cancelling a live migration (`UtilityVm::cancel_migration`), which Windows Server 2025 can't do yet, and moving a Windows VM.
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
 - Networks other than NAT and private ones, most policies of networks and endpoints, load balancers (`computenetwork::LoadBalancer`) and routes (`computenetwork::SdnRoute`).
@@ -134,7 +136,6 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 These wrap functions of Windows that no test calls:
 
 - `Operation::add_resource` and `submit_wer_report`.
-- `ComputeSystem::cancel_live_migration`, which Windows Server 2025 doesn't have yet.
 - `computenetwork::GuestNetworkService`, whose settings Microsoft doesn't describe.
 - `computestorage::setup_base_os_volume`, `export_legacy_writable_layer` and `initialize_legacy_writable_layer`.
 - For emulated devices: `deliver_guest_interrupt`, MMIO ranges backed by a section, and device hosts in another process (`initialize_for_proxy`, `proxy_device_host`).
