@@ -21,7 +21,8 @@ use winerror_rs::{HResult, Result};
 use winutils_rs::wide;
 
 use super::{HcnRegisterServiceCallback, HcnUnregisterServiceCallback};
-use crate::sync::{Registration, Registry};
+use crate::ffi::check;
+use crate::sync::{Registration, Registry, lock};
 
 /// What a [`Notification`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -43,13 +44,17 @@ pub enum NotificationKind {
     GuestNetworkServiceCreate,
     /// A guest network service was deleted.
     GuestNetworkServiceDelete,
-    /// An endpoint was attached to a network.
+    /// An endpoint was attached to a network. In Microsoft's header this is for
+    /// the callbacks of a network, but no function registers one.
     NetworkEndpointAttached,
-    /// An endpoint was detached from a network.
+    /// An endpoint was detached from a network. This is for the callbacks of a
+    /// network, too.
     NetworkEndpointDetached,
-    /// A guest network service changed state.
+    /// A guest network service changed state. This goes to the callbacks of
+    /// that service.
     GuestNetworkServiceStateChanged,
-    /// A guest network service interface changed state.
+    /// A guest network service interface changed state. This goes to the
+    /// callbacks of that service.
     GuestNetworkServiceInterfaceStateChanged,
     /// The connection to the HCN service was lost.
     ServiceDisconnect,
@@ -113,9 +118,13 @@ static LIVE: Registry<NotificationFn> = Registry::new();
 pub(super) type Unregister = unsafe fn(*const c_void) -> Result<HRESULT>;
 
 /// A registered HCN notification callback, from [`register_service_callback`]
-/// or [`GuestNetworkService::register_callback`](super::GuestNetworkService::register_callback). Dropping it unregisters
-/// the callback.
+/// or [`GuestNetworkService::register_callback`](super::GuestNetworkService::register_callback).
+///
+/// Dropping it unregisters the callback. Don't do that while you hold a lock
+/// that the callback takes: HCN may wait for a call that is running.
+#[must_use = "dropping it unregisters the callback"]
 pub struct NotificationCallback {
+    /// Null once it was unregistered.
     handle: *mut c_void,
     unregister: Unregister,
     /// Goes after `unregister` was called.
@@ -147,20 +156,33 @@ impl NotificationCallback {
     {
         let callback = LIVE.register(Mutex::new(Box::new(callback)));
         let mut handle = core::ptr::null_mut();
-        HResult(register(callback.context(), &mut handle)?).ok()?;
+        check(register(callback.context(), &mut handle)?)?;
         Ok(Self {
             handle,
             unregister,
             _callback: callback,
         })
     }
+
+    /// Unregisters the callback, as dropping it does.
+    pub fn close(mut self) -> Result<()> {
+        self.unregister()
+    }
+
+    fn unregister(&mut self) -> Result<()> {
+        let handle = core::mem::replace(&mut self.handle, core::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the callback handle came from the matching register call
+        // and is unregistered once.
+        check(unsafe { (self.unregister)(handle) }?)
+    }
 }
 
 impl Drop for NotificationCallback {
     fn drop(&mut self) {
-        // SAFETY: the callback handle came from the matching register call
-        // and is unregistered once.
-        let _ = unsafe { (self.unregister)(self.handle) };
+        let _ = self.unregister();
     }
 }
 
@@ -194,7 +216,84 @@ pub(super) unsafe extern "system" fn notification_callback(
         // call.
         data: (!data.is_null()).then(|| unsafe { wide::from_wide_ptr_lossy(data) }),
     };
-    if let Ok(mut callback) = callback.lock() {
-        let _ = catch_unwind(AssertUnwindSafe(|| callback(&notification)));
+    // A panic can come from the callback, or from dropping it if it
+    // unregistered itself. It must not leave this function, which Windows calls.
+    let _ = catch_unwind(AssertUnwindSafe(|| lock(&callback)(&notification)));
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(callback)));
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Arc, mpsc};
+
+    use winerror_rs::codes;
+
+    use super::*;
+
+    /// Registers `callback` without HCN, and returns the context that HCN
+    /// would get, too.
+    fn register(
+        callback: impl FnMut(&Notification) + Send + 'static,
+        unregister: Unregister,
+    ) -> (NotificationCallback, *const c_void) {
+        let mut context = core::ptr::null();
+        let callback = NotificationCallback::register(callback, unregister, |value, handle| {
+            context = value;
+            // SAFETY: `handle` is valid for a write, as HCN needs it.
+            unsafe { *handle = core::ptr::dangling_mut() };
+            Ok(0)
+        });
+        (callback.unwrap(), context)
+    }
+
+    /// Reports a notification the way HCN does.
+    fn report(context: *const c_void, kind: HCN_NOTIFICATIONS) {
+        // SAFETY: the notification has no data.
+        unsafe { notification_callback(kind as u32, context, 0, core::ptr::null()) };
+    }
+
+    #[test]
+    fn nothing_comes_after_close() {
+        static UNREGISTERED: AtomicU32 = AtomicU32::new(0);
+        let (sender, receiver) = mpsc::channel();
+        let (callback, context) = register(
+            move |notification| sender.send(notification.kind()).unwrap(),
+            |_| {
+                UNREGISTERED.fetch_add(1, Ordering::Relaxed);
+                Ok(codes::E_ACCESSDENIED.0)
+            },
+        );
+        report(context, HcnNotificationNetworkCreate);
+        let error = callback.close().unwrap_err();
+        assert_eq!(error.code(), codes::E_ACCESSDENIED);
+        assert_eq!(UNREGISTERED.load(Ordering::Relaxed), 1);
+        report(context, HcnNotificationNetworkDelete);
+        assert_eq!(receiver.recv(), Ok(NotificationKind::NetworkCreate));
+        assert_eq!(receiver.recv(), Err(mpsc::RecvError));
+    }
+
+    #[test]
+    fn a_callback_can_unregister_itself() {
+        struct Panics;
+        impl Drop for Panics {
+            fn drop(&mut self) {
+                panic!("the callback was dropped");
+            }
+        }
+
+        let own = Arc::new(Mutex::new(None));
+        let (inside, captured) = (Arc::clone(&own), Panics);
+        let (callback, context) = register(
+            move |_| {
+                let _ = &captured;
+                drop(lock(&inside).take());
+            },
+            |_| Ok(0),
+        );
+        *lock(&own) = Some(callback);
+        report(context, HcnNotificationNetworkDelete);
+        assert!(lock(&own).is_none());
+        assert_eq!(Arc::strong_count(&own), 1);
     }
 }

@@ -22,6 +22,7 @@ use winutils_rs::wide;
 
 use super::DeviceInstance;
 use crate::error::{invalid, unexpected};
+use crate::sync::{Registration, Registry};
 
 /// One of the six base address registers of a PCI device
 /// (`HDV_PCI_BAR_SELECTOR`).
@@ -119,10 +120,15 @@ pub struct PciDetails {
 
 /// An emulated PCI device. HDV calls these methods from its own threads,
 /// possibly several at the same time, so a device keeps its mutable state
-/// behind a `Mutex`, atomics or similar.
+/// behind a `Mutex`, atomics or similar. An `Arc` or a `Box` of a device is a
+/// device too, so a program can keep a clone of the `Arc` that it hands over,
+/// or pick the type of a device at run time.
 ///
-/// An error a method returns goes back to HDV as its `HRESULT`. A panic is
-/// caught, and reported as `E_FAIL` where the callback returns a result.
+/// Offsets are in bytes. The guest waits for the answer when it reads.
+///
+/// An error a method returns goes back to HDV as its `HRESULT`. Microsoft
+/// doesn't say what the guest sees then. A panic is caught, and reported as
+/// `E_FAIL` where the callback returns a result.
 pub trait PciDevice: Send + Sync + 'static {
     /// Called as the VM powers on (`HDV_PCI_DEVICE_INITIALIZE`). `device`
     /// is the instance this device was created as: keep a clone of it to
@@ -132,7 +138,15 @@ pub trait PciDevice: Send + Sync + 'static {
         Ok(())
     }
 
-    /// Called when the device is torn down (`HDV_PCI_DEVICE_TEARDOWN`).
+    /// Called when the device is torn down (`HDV_PCI_DEVICE_TEARDOWN`), after
+    /// [`stop`](Self::stop), when the VM stops. Windows removes the mappings of
+    /// guest memory right after this returned, so this is the last place to use
+    /// a [`GuestMemoryAperture`](super::GuestMemoryAperture). If the device is
+    /// torn down because its host is, calls through the [`DeviceInstance`] fail
+    /// already.
+    ///
+    /// If the process that runs the VM dies, Windows doesn't call this. The
+    /// device is only dropped then, with its host.
     fn teardown(&self) {}
 
     /// Called with the device's configuration strings from the VM's
@@ -164,94 +178,139 @@ pub trait PciDevice: Send + Sync + 'static {
     fn write_config_space(&self, offset: u32, value: u32) -> Result<()>;
 
     /// Handles a guest read of `data.len()` bytes at `offset` in `bar`
-    /// (`HDV_PCI_READ_INTERCEPTED_MEMORY`). By default it fails with
-    /// `E_NOTIMPL`, for devices that map no memory.
+    /// (`HDV_PCI_READ_INTERCEPTED_MEMORY`): 1, 2, 4 or 8. `data` has only
+    /// zeros, and the guest gets what the device leaves in it. By default it
+    /// fails with `E_NOTIMPL`, for devices that map no memory.
     fn read_intercepted_memory(&self, bar: PciBar, offset: u64, data: &mut [u8]) -> Result<()> {
         let _ = (bar, offset, data);
         Err(Error::new(codes::E_NOTIMPL))
     }
 
     /// Handles a guest write of `data` at `offset` in `bar`
-    /// (`HDV_PCI_WRITE_INTERCEPTED_MEMORY`). By default it fails with
-    /// `E_NOTIMPL`, for devices that map no memory.
+    /// (`HDV_PCI_WRITE_INTERCEPTED_MEMORY`): 1, 2, 4 or 8 bytes. By default
+    /// it fails with `E_NOTIMPL`, for devices that map no memory.
     fn write_intercepted_memory(&self, bar: PciBar, offset: u64, data: &[u8]) -> Result<()> {
         let _ = (bar, offset, data);
         Err(Error::new(codes::E_NOTIMPL))
     }
 }
 
-/// A device's callback table and context. It is only made in an `Arc`, so
-/// that their addresses stay put while HDV holds them.
-pub(super) struct Slot<D> {
-    interface: HDV_PCI_DEVICE_INTERFACE,
-    device: D,
+macro_rules! device_behind {
+    ($pointer:ident) => {
+        impl<D: PciDevice + ?Sized> PciDevice for $pointer<D> {
+            fn initialize(&self, device: &DeviceInstance) -> Result<()> {
+                (**self).initialize(device)
+            }
+
+            fn teardown(&self) {
+                (**self).teardown();
+            }
+
+            fn set_configuration(&self, values: &[String]) -> Result<()> {
+                (**self).set_configuration(values)
+            }
+
+            fn details(&self) -> Result<PciDetails> {
+                (**self).details()
+            }
+
+            fn start(&self) -> Result<()> {
+                (**self).start()
+            }
+
+            fn stop(&self) {
+                (**self).stop();
+            }
+
+            fn read_config_space(&self, offset: u32) -> Result<u32> {
+                (**self).read_config_space(offset)
+            }
+
+            fn write_config_space(&self, offset: u32, value: u32) -> Result<()> {
+                (**self).write_config_space(offset, value)
+            }
+
+            fn read_intercepted_memory(
+                &self,
+                bar: PciBar,
+                offset: u64,
+                data: &mut [u8],
+            ) -> Result<()> {
+                (**self).read_intercepted_memory(bar, offset, data)
+            }
+
+            fn write_intercepted_memory(
+                &self,
+                bar: PciBar,
+                offset: u64,
+                data: &[u8],
+            ) -> Result<()> {
+                (**self).write_intercepted_memory(bar, offset, data)
+            }
+        }
+    };
+}
+
+device_behind!(Arc);
+device_behind!(Box);
+
+/// A device, and its way back into the VM.
+pub(super) struct Slot {
+    device: Box<dyn PciDevice>,
     instance: OnceLock<DeviceInstance>,
 }
 
-impl<D: PciDevice> Slot<D> {
-    pub(super) fn new(device: D) -> Arc<Self> {
-        Arc::new(Self {
-            interface: HDV_PCI_DEVICE_INTERFACE {
-                Version: HdvPciDeviceInterfaceVersion1,
-                Initialize: Some(initialize::<D>),
-                Teardown: Some(teardown::<D>),
-                SetConfiguration: Some(set_configuration::<D>),
-                GetDetails: Some(get_details::<D>),
-                Start: Some(start::<D>),
-                Stop: Some(stop::<D>),
-                ReadConfigSpace: Some(read_config_space::<D>),
-                WriteConfigSpace: Some(write_config_space::<D>),
-                ReadInterceptedMemory: Some(read_intercepted_memory::<D>),
-                WriteInterceptedMemory: Some(write_intercepted_memory::<D>),
-            },
-            device,
-            instance: OnceLock::new(),
-        })
-    }
+/// The devices that HDV can call.
+static DEVICES: Registry<Slot> = Registry::new();
 
-    pub(super) fn interface(&self) -> *const c_void {
-        (&self.interface as *const HDV_PCI_DEVICE_INTERFACE).cast()
-    }
+/// The callbacks of every device. HDV passes each one the context of the
+/// device's [`Registration`].
+pub(super) static INTERFACE: HDV_PCI_DEVICE_INTERFACE = HDV_PCI_DEVICE_INTERFACE {
+    Version: HdvPciDeviceInterfaceVersion1,
+    Initialize: Some(initialize),
+    Teardown: Some(teardown),
+    SetConfiguration: Some(set_configuration),
+    GetDetails: Some(get_details),
+    Start: Some(start),
+    Stop: Some(stop),
+    ReadConfigSpace: Some(read_config_space),
+    WriteConfigSpace: Some(write_config_space),
+    ReadInterceptedMemory: Some(read_intercepted_memory),
+    WriteInterceptedMemory: Some(write_intercepted_memory),
+};
 
-    pub(super) fn context(&self) -> *const c_void {
-        (self as *const Self).cast()
-    }
+/// Lets HDV call `device` until the returned value is dropped.
+pub(super) fn register(device: impl PciDevice) -> Registration<Slot> {
+    DEVICES.register(Slot {
+        device: Box::new(device),
+        instance: OnceLock::new(),
+    })
+}
 
-    /// Gives the device the way back into its VM, for `initialize`.
-    pub(super) fn set_instance(&self, instance: DeviceInstance) {
-        let _ = self.instance.set(instance);
+/// Gives a device the way back into its VM, for `initialize`.
+pub(super) fn set_instance(device: &Registration<Slot>, instance: DeviceInstance) {
+    if let Some(slot) = DEVICES.get(device.context()) {
+        let _ = slot.instance.set(instance);
     }
 }
 
-/// Runs `f` on the slot behind `context`, turning errors and panics into
-/// an HRESULT.
-///
-/// # Safety
-///
-/// `context` must be the context of a live `Slot<D>`.
-unsafe fn call<D: PciDevice>(
-    context: *const c_void,
-    f: impl FnOnce(&Slot<D>) -> Result<()>,
-) -> HRESULT {
-    // SAFETY: the caller guarantees `context` points to a live `Slot<D>`.
-    let slot = unsafe { &*context.cast::<Slot<D>>() };
-    match catch_unwind(AssertUnwindSafe(|| f(slot))) {
+/// Runs `f` with the device for which HDV passed `context`, and turns errors
+/// and panics into an HRESULT.
+fn call(context: *const c_void, f: impl FnOnce(&Slot) -> Result<()>) -> HRESULT {
+    // Nothing is found once the host is torn down.
+    let Some(slot) = DEVICES.get(context) else {
+        return codes::E_HANDLE.0;
+    };
+    let result = catch_unwind(AssertUnwindSafe(|| f(&slot)));
+    // This frees the device if the host was torn down meanwhile. A panic in
+    // its destructor must not leave the callback either.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(slot)));
+    match result {
         Ok(Ok(())) => 0,
         // An error can be made with a code that means success.
         Ok(Err(error)) if error.code().is_err() => error.code().0,
         Ok(Err(_)) | Err(_) => codes::E_FAIL.0,
     }
-}
-
-/// As [`call`], for callbacks that return nothing.
-///
-/// # Safety
-///
-/// As for [`call`].
-unsafe fn notify<D: PciDevice>(context: *const c_void, f: impl FnOnce(&D)) {
-    // SAFETY: the caller guarantees `context` points to a live `Slot<D>`.
-    let slot = unsafe { &*context.cast::<Slot<D>>() };
-    let _ = catch_unwind(AssertUnwindSafe(|| f(&slot.device)));
 }
 
 fn bar(raw: HDV_PCI_BAR_SELECTOR) -> Result<PciBar> {
@@ -265,194 +324,192 @@ fn length(length: u64) -> Result<usize> {
     usize::try_from(length).map_err(|_| Error::new(codes::E_INVALIDARG))
 }
 
-// The callbacks below are the ones in the table `Slot::new` builds. HDV
-// passes each one the slot's context, which lives until the host is torn
-// down.
-
-unsafe extern "system" fn initialize<D: PciDevice>(context: *const c_void) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| match slot.instance.get() {
-            Some(instance) => slot.device.initialize(instance),
-            None => Err(unexpected(
-                "the device was initialized before it was created",
-            )),
-        })
-    }
+extern "system" fn initialize(context: *const c_void) -> HRESULT {
+    call(context, |slot| match slot.instance.get() {
+        Some(instance) => slot.device.initialize(instance),
+        None => Err(unexpected(
+            "the device was initialized before it was created",
+        )),
+    })
 }
 
-unsafe extern "system" fn teardown<D: PciDevice>(context: *const c_void) {
-    // SAFETY: see above.
-    unsafe { notify::<D>(context, |device| device.teardown()) }
+extern "system" fn teardown(context: *const c_void) {
+    call(context, |slot| {
+        slot.device.teardown();
+        Ok(())
+    });
+    // In a call of its own, so that it runs if the device panicked.
+    call(context, |slot| {
+        if let Some(instance) = slot.instance.get() {
+            instance.end_apertures();
+        }
+        Ok(())
+    });
 }
 
-unsafe extern "system" fn set_configuration<D: PciDevice>(
+unsafe extern "system" fn set_configuration(
     context: *const c_void,
     count: u32,
     values: *const PCWSTR,
 ) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            let values = if count == 0 || values.is_null() {
-                Vec::new()
-            } else {
-                // SAFETY: HDV passes `count` strings, each null or
-                // NUL-terminated, valid for the call.
-                core::slice::from_raw_parts(values, count as usize)
-                    .iter()
-                    .map(|&value| {
-                        if value.is_null() {
-                            String::new()
-                        } else {
-                            wide::from_wide_ptr_lossy(value)
-                        }
-                    })
-                    .collect()
-            };
-            slot.device.set_configuration(&values)
-        })
-    }
+    call(context, |slot| {
+        let values = if count == 0 || values.is_null() {
+            &[][..]
+        } else {
+            // SAFETY: HDV passes `count` strings, valid for the call.
+            unsafe { core::slice::from_raw_parts(values, count as usize) }
+        };
+        let values: Vec<String> = values
+            .iter()
+            .map(|&value| {
+                if value.is_null() {
+                    String::new()
+                } else {
+                    // SAFETY: each string is null or NUL-terminated, and
+                    // valid for the call.
+                    unsafe { wide::from_wide_ptr_lossy(value) }
+                }
+            })
+            .collect();
+        slot.device.set_configuration(&values)
+    })
 }
 
-unsafe extern "system" fn get_details<D: PciDevice>(
+unsafe extern "system" fn get_details(
     context: *const c_void,
     pnp_id: *mut HDV_PCI_PNP_ID,
     probed_bars_count: u32,
     probed_bars: *mut u32,
 ) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            let details = slot.device.details()?;
-            if !pnp_id.is_null() {
-                // SAFETY: HDV passes a writable PnP ID.
-                pnp_id.write(details.pnp_id.to_raw());
-            }
-            if !probed_bars.is_null() {
-                let count = probed_bars_count.min(HDV_PCI_BAR_COUNT) as usize;
-                // SAFETY: HDV passes room for `probed_bars_count` values.
-                core::slice::from_raw_parts_mut(probed_bars, count)
-                    .copy_from_slice(&details.probed_bars[..count]);
-            }
-            Ok(())
-        })
-    }
+    call(context, |slot| {
+        let details = slot.device.details()?;
+        if !pnp_id.is_null() {
+            // SAFETY: HDV passes a writable PnP ID.
+            unsafe { pnp_id.write(details.pnp_id.to_raw()) };
+        }
+        if !probed_bars.is_null() {
+            let count = probed_bars_count.min(HDV_PCI_BAR_COUNT) as usize;
+            let bars = details.probed_bars.as_ptr();
+            // SAFETY: HDV passes room for `probed_bars_count` values, and
+            // the array has six.
+            unsafe { probed_bars.copy_from_nonoverlapping(bars, count) };
+        }
+        Ok(())
+    })
 }
 
-unsafe extern "system" fn start<D: PciDevice>(context: *const c_void) -> HRESULT {
-    // SAFETY: see above.
-    unsafe { call::<D>(context, |slot| slot.device.start()) }
+extern "system" fn start(context: *const c_void) -> HRESULT {
+    call(context, |slot| slot.device.start())
 }
 
-unsafe extern "system" fn stop<D: PciDevice>(context: *const c_void) {
-    // SAFETY: see above.
-    unsafe { notify::<D>(context, |device| device.stop()) }
+extern "system" fn stop(context: *const c_void) {
+    call(context, |slot| {
+        slot.device.stop();
+        Ok(())
+    });
 }
 
-unsafe extern "system" fn read_config_space<D: PciDevice>(
+unsafe extern "system" fn read_config_space(
     context: *const c_void,
     offset: u32,
     value: *mut u32,
 ) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            let read = slot.device.read_config_space(offset)?;
-            if value.is_null() {
-                return Err(Error::new(codes::E_POINTER));
-            }
-            // SAFETY: HDV passes a writable value.
-            value.write(read);
-            Ok(())
-        })
-    }
+    call(context, |slot| {
+        let read = slot.device.read_config_space(offset)?;
+        if value.is_null() {
+            return Err(Error::new(codes::E_POINTER));
+        }
+        // SAFETY: HDV passes a writable value.
+        unsafe { value.write(read) };
+        Ok(())
+    })
 }
 
-unsafe extern "system" fn write_config_space<D: PciDevice>(
-    context: *const c_void,
-    offset: u32,
-    value: u32,
-) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            slot.device.write_config_space(offset, value)
-        })
-    }
+extern "system" fn write_config_space(context: *const c_void, offset: u32, value: u32) -> HRESULT {
+    call(context, |slot| {
+        slot.device.write_config_space(offset, value)
+    })
 }
 
-unsafe extern "system" fn read_intercepted_memory<D: PciDevice>(
+unsafe extern "system" fn read_intercepted_memory(
     context: *const c_void,
     bar_index: HDV_PCI_BAR_SELECTOR,
     offset: u64,
     len: u64,
     value: *mut u8,
 ) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            let (bar, len) = (bar(bar_index)?, length(len)?);
-            let data = if len == 0 {
-                &mut [][..]
-            } else if value.is_null() {
-                return Err(Error::new(codes::E_POINTER));
-            } else {
-                // SAFETY: HDV passes `len` writable bytes for the call.
+    call(context, |slot| {
+        let (bar, len) = (bar(bar_index)?, length(len)?);
+        let data = if len == 0 {
+            &mut [][..]
+        } else if value.is_null() {
+            return Err(Error::new(codes::E_POINTER));
+        } else {
+            // SAFETY: HDV passes `len` writable bytes for the call. Nothing
+            // says that they are initialized, and the guest gets those that
+            // the device leaves alone, so they are zeroed first.
+            unsafe {
+                value.write_bytes(0, len);
                 core::slice::from_raw_parts_mut(value, len)
-            };
-            slot.device.read_intercepted_memory(bar, offset, data)
-        })
-    }
+            }
+        };
+        slot.device.read_intercepted_memory(bar, offset, data)
+    })
 }
 
-unsafe extern "system" fn write_intercepted_memory<D: PciDevice>(
+unsafe extern "system" fn write_intercepted_memory(
     context: *const c_void,
     bar_index: HDV_PCI_BAR_SELECTOR,
     offset: u64,
     len: u64,
     value: *const u8,
 ) -> HRESULT {
-    // SAFETY: see above.
-    unsafe {
-        call::<D>(context, |slot| {
-            let (bar, len) = (bar(bar_index)?, length(len)?);
-            let data = if len == 0 {
-                &[][..]
-            } else if value.is_null() {
-                return Err(Error::new(codes::E_POINTER));
-            } else {
-                // SAFETY: HDV passes `len` readable bytes for the call.
-                core::slice::from_raw_parts(value, len)
-            };
-            slot.device.write_intercepted_memory(bar, offset, data)
-        })
-    }
+    call(context, |slot| {
+        let (bar, len) = (bar(bar_index)?, length(len)?);
+        let data = if len == 0 {
+            &[][..]
+        } else if value.is_null() {
+            return Err(Error::new(codes::E_POINTER));
+        } else {
+            // SAFETY: HDV passes `len` readable bytes for the call.
+            unsafe { core::slice::from_raw_parts(value, len) }
+        };
+        slot.device.write_intercepted_memory(bar, offset, data)
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
-    use std::sync::Arc;
     use std::sync::Mutex;
 
-    use crate::hypervdevicevirtualization::instance::HostState;
+    use winerror_rs::HResult;
+
+    use super::super::GuestMemoryAperture;
+    use super::*;
 
     /// Records what HDV asked of it. Config space is 32 dwords; BAR 0 is
     /// 16 bytes of memory.
     #[derive(Default)]
     struct Recorder {
+        calls: Mutex<Vec<&'static str>>,
+        aperture: OnceLock<GuestMemoryAperture>,
         initialized: Mutex<Option<DeviceInstance>>,
         configuration: Mutex<Vec<String>>,
         config_space: Mutex<[u32; 32]>,
         bar0: Mutex<[u8; 16]>,
-        stopped: Mutex<bool>,
     }
 
     impl PciDevice for Recorder {
         fn initialize(&self, device: &DeviceInstance) -> Result<()> {
             *self.initialized.lock().unwrap() = Some(device.clone());
             Ok(())
+        }
+
+        fn teardown(&self) {
+            // Its memory is still there.
+            self.aperture.get().unwrap().read(0, &mut [0]).unwrap();
+            self.calls.lock().unwrap().push("teardown");
+            panic!("a panicking teardown must not unwind into HDV");
         }
 
         fn set_configuration(&self, values: &[String]) -> Result<()> {
@@ -471,8 +528,14 @@ mod tests {
             })
         }
 
+        fn start(&self) -> Result<()> {
+            self.calls.lock().unwrap().push("start");
+            // An error that looks like a success must not become one.
+            Err(Error::new(HResult::S_OK))
+        }
+
         fn stop(&self) {
-            *self.stopped.lock().unwrap() = true;
+            self.calls.lock().unwrap().push("stop");
             panic!("a panicking stop must not unwind into HDV");
         }
 
@@ -495,8 +558,10 @@ mod tests {
         fn read_intercepted_memory(&self, bar: PciBar, offset: u64, data: &mut [u8]) -> Result<()> {
             assert_eq!(bar, PciBar::Bar0);
             let memory = self.bar0.lock().unwrap();
-            let offset = offset as usize;
-            data.copy_from_slice(&memory[offset..offset + data.len()]);
+            // Only what there is, as a device does that knows some registers.
+            let memory = &memory[offset as usize..];
+            let len = data.len().min(memory.len());
+            data[..len].copy_from_slice(&memory[..len]);
             Ok(())
         }
 
@@ -508,68 +573,59 @@ mod tests {
         }
     }
 
-    fn slot() -> Arc<Slot<Recorder>> {
-        let slot = Slot::new(Recorder::default());
-        let instance =
-            DeviceInstance::new(core::ptr::dangling_mut(), Arc::new(HostState::default()));
-        slot.set_instance(instance);
-        slot
-    }
-
-    #[test]
-    fn interface_table_is_version_1() {
-        let slot = slot();
-        assert_eq!(slot.interface.Version, HdvPciDeviceInterfaceVersion1);
-        assert_eq!(
-            slot.interface() as usize,
-            &slot.interface as *const _ as usize
-        );
+    /// A device as HDV has it, and the test's own view of it.
+    fn recorder() -> (Registration<Slot>, Arc<Recorder>) {
+        let recorder = Arc::new(Recorder::default());
+        let registration = register(Arc::clone(&recorder));
+        let instance = DeviceInstance::new(core::ptr::dangling_mut(), Arc::default());
+        set_instance(&registration, instance);
+        (registration, recorder)
     }
 
     #[test]
     fn initialize_passes_the_instance() {
-        let slot = slot();
-        // SAFETY: the context is the slot's own.
-        let hr = unsafe { slot.interface.Initialize.unwrap()(slot.context()) };
+        let (device, recorder) = recorder();
+        // SAFETY: the callback follows no pointer.
+        let hr = unsafe { INTERFACE.Initialize.unwrap()(device.context()) };
         assert_eq!(hr, 0);
-        let initialized = slot.device.initialized.lock().unwrap();
+        let initialized = recorder.initialized.lock().unwrap();
         assert_eq!(
             initialized.as_ref().unwrap().as_raw(),
-            slot.instance.get().unwrap().as_raw()
+            core::ptr::dangling_mut()
         );
     }
 
     #[test]
     fn initialize_before_creation_is_unexpected() {
-        let slot = Slot::new(Recorder::default());
-        // SAFETY: the context is the slot's own.
-        let hr = unsafe { slot.interface.Initialize.unwrap()(slot.context()) };
+        let device = register(Recorder::default());
+        // SAFETY: the callback follows no pointer.
+        let hr = unsafe { INTERFACE.Initialize.unwrap()(device.context()) };
         assert_eq!(hr, codes::E_UNEXPECTED.0);
     }
 
     #[test]
     fn configuration_strings() {
-        let slot = slot();
+        let (device, recorder) = recorder();
         let (first, second) = (wide::to_wide("first"), wide::to_wide("second"));
         let values = [first.as_ptr(), core::ptr::null(), second.as_ptr()];
         // SAFETY: three strings, null or NUL-terminated, live across the call.
         let hr =
-            unsafe { slot.interface.SetConfiguration.unwrap()(slot.context(), 3, values.as_ptr()) };
+            unsafe { INTERFACE.SetConfiguration.unwrap()(device.context(), 3, values.as_ptr()) };
         assert_eq!(hr, 0);
         assert_eq!(
-            *slot.device.configuration.lock().unwrap(),
+            *recorder.configuration.lock().unwrap(),
             ["first", "", "second"]
         );
     }
 
     #[test]
     fn details_fill_the_pnp_id_and_bars() {
-        let slot = slot();
+        let (device, _) = recorder();
         let mut pnp_id = HDV_PCI_PNP_ID::default();
         let mut bars = [1u32; 6];
         // SAFETY: both out pointers are valid.
         let hr = unsafe {
-            slot.interface.GetDetails.unwrap()(slot.context(), &mut pnp_id, 6, bars.as_mut_ptr())
+            INTERFACE.GetDetails.unwrap()(device.context(), &mut pnp_id, 6, bars.as_mut_ptr())
         };
         assert_eq!(hr, 0);
         assert_eq!((pnp_id.VendorID, pnp_id.DeviceID), (0x1414, 0xabcd));
@@ -578,84 +634,143 @@ mod tests {
 
     #[test]
     fn config_space_round_trip_and_errors() {
-        let slot = slot();
-        let context = slot.context();
-        // SAFETY: the context is the slot's own, and `value` is writable.
+        let (device, _) = recorder();
+        let context = device.context();
+        let (read, write) = (
+            INTERFACE.ReadConfigSpace.unwrap(),
+            INTERFACE.WriteConfigSpace.unwrap(),
+        );
+        let mut value = 0;
+        // SAFETY: `value` is writable.
         unsafe {
-            assert_eq!(
-                slot.interface.WriteConfigSpace.unwrap()(context, 8, 0x1234),
-                0
-            );
-            let mut value = 0;
-            assert_eq!(
-                slot.interface.ReadConfigSpace.unwrap()(context, 8, &mut value),
-                0
-            );
+            assert_eq!(write(context, 8, 0x1234), 0);
+            assert_eq!(read(context, 8, &mut value), 0);
             assert_eq!(value, 0x1234);
-            assert_eq!(
-                slot.interface.ReadConfigSpace.unwrap()(context, 4096, &mut value),
-                codes::E_INVALIDARG.0
-            );
-            assert_eq!(
-                slot.interface.WriteConfigSpace.unwrap()(context, 0xdead, 0),
-                codes::E_FAIL.0
-            );
+            assert_eq!(read(context, 4096, &mut value), codes::E_INVALIDARG.0);
+            assert_eq!(write(context, 0xdead, 0), codes::E_FAIL.0);
         }
     }
 
     #[test]
     fn intercepted_memory_round_trip() {
-        let slot = slot();
-        let context = slot.context();
+        let (device, _) = recorder();
+        let context = device.context();
+        let (read, write) = (
+            INTERFACE.ReadInterceptedMemory.unwrap(),
+            INTERFACE.WriteInterceptedMemory.unwrap(),
+        );
         let written = [1u8, 2, 3, 4];
-        let mut read = [0u8; 4];
+        // As HDV may pass it: nothing says that the buffer is empty.
+        let mut value = [0xee; 8];
         // SAFETY: the buffers have the lengths passed.
         unsafe {
+            assert_eq!(write(context, 0, 12, 4, written.as_ptr()), 0);
+            assert_eq!(read(context, 0, 12, 8, value.as_mut_ptr()), 0);
             assert_eq!(
-                slot.interface.WriteInterceptedMemory.unwrap()(context, 0, 4, 4, written.as_ptr()),
-                0
-            );
-            assert_eq!(
-                slot.interface.ReadInterceptedMemory.unwrap()(context, 0, 4, 4, read.as_mut_ptr()),
-                0
-            );
-            assert_eq!(
-                slot.interface.ReadInterceptedMemory.unwrap()(context, 6, 0, 4, read.as_mut_ptr()),
+                read(context, 6, 0, 8, value.as_mut_ptr()),
                 codes::E_INVALIDARG.0
             );
         }
-        assert_eq!(read, written);
+        assert_eq!(value, [1, 2, 3, 4, 0, 0, 0, 0]);
     }
 
     #[test]
-    fn panicking_stop_is_contained() {
-        let slot = slot();
-        // SAFETY: the context is the slot's own.
-        unsafe { slot.interface.Stop.unwrap()(slot.context()) };
-        assert!(*slot.device.stopped.lock().unwrap());
+    fn start_stop_and_teardown() {
+        let (device, recorder) = recorder();
+        let slot = DEVICES.get(device.context()).unwrap();
+        let mut memory = [0];
+        let aperture = GuestMemoryAperture::of(slot.instance.get().unwrap(), &mut memory);
+        let aperture = recorder.aperture.get_or_init(|| aperture);
+        // SAFETY: the callbacks follow no pointer.
+        unsafe {
+            assert_eq!(INTERFACE.Start.unwrap()(device.context()), codes::E_FAIL.0);
+            INTERFACE.Stop.unwrap()(device.context());
+            INTERFACE.Teardown.unwrap()(device.context());
+        }
+        assert_eq!(
+            *recorder.calls.lock().unwrap(),
+            ["start", "stop", "teardown"]
+        );
+        let error = aperture.read(0, &mut [0]).unwrap_err();
+        assert_eq!(error.code(), codes::E_HANDLE);
+    }
+
+    /// A device with no more than it needs.
+    struct ConfigOnly;
+
+    impl PciDevice for ConfigOnly {
+        fn details(&self) -> Result<PciDetails> {
+            Ok(PciDetails::default())
+        }
+
+        fn read_config_space(&self, _: u32) -> Result<u32> {
+            Ok(0)
+        }
+
+        fn write_config_space(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
     }
 
     #[test]
     fn default_intercepted_memory_is_not_implemented() {
-        struct ConfigOnly;
-        impl PciDevice for ConfigOnly {
-            fn details(&self) -> Result<PciDetails> {
-                Ok(PciDetails::default())
-            }
-            fn read_config_space(&self, _: u32) -> Result<u32> {
-                Ok(0)
-            }
-            fn write_config_space(&self, _: u32, _: u32) -> Result<()> {
-                Ok(())
-            }
-        }
-        let slot = Slot::new(ConfigOnly);
+        let device: Box<dyn PciDevice> = Box::new(ConfigOnly);
+        let device = register(device);
         let mut byte = 0u8;
         // SAFETY: one writable byte.
         let hr = unsafe {
-            slot.interface.ReadInterceptedMemory.unwrap()(slot.context(), 0, 0, 1, &mut byte)
+            INTERFACE.ReadInterceptedMemory.unwrap()(device.context(), 0, 0, 1, &mut byte)
         };
         assert_eq!(hr, codes::E_NOTIMPL.0);
+    }
+
+    /// Removes itself while a call runs, as a host does whose teardown doesn't
+    /// wait for the call.
+    struct Leaving {
+        registration: Mutex<Option<Registration<Slot>>>,
+        alive: Arc<()>,
+    }
+
+    impl PciDevice for Leaving {
+        fn details(&self) -> Result<PciDetails> {
+            Ok(PciDetails::default())
+        }
+
+        fn read_config_space(&self, _: u32) -> Result<u32> {
+            drop(self.registration.lock().unwrap().take());
+            Ok(Arc::strong_count(&self.alive) as u32)
+        }
+
+        fn write_config_space(&self, _: u32, _: u32) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for Leaving {
+        fn drop(&mut self) {
+            panic!("a panicking destructor must not unwind into HDV");
+        }
+    }
+
+    #[test]
+    fn a_call_that_runs_keeps_the_device() {
+        let alive = Arc::new(());
+        let device = Arc::new(Leaving {
+            registration: Mutex::new(None),
+            alive: Arc::clone(&alive),
+        });
+        let registration = register(Arc::clone(&device));
+        let context = registration.context();
+        *device.registration.lock().unwrap() = Some(registration);
+        drop(device);
+        let read = INTERFACE.ReadConfigSpace.unwrap();
+        let mut value = 0;
+        // SAFETY: `value` is writable.
+        unsafe {
+            assert_eq!(read(context, 0, &mut value), 0);
+            assert_eq!((value, Arc::strong_count(&alive)), (2, 1));
+            assert_eq!(read(context, 0, &mut value), codes::E_HANDLE.0);
+        }
     }
 
     #[test]

@@ -16,7 +16,9 @@ mod common;
 use std::sync::mpsc;
 use std::time::Duration;
 
-use hcs_rs::computenetwork::{self, Endpoint, LoadBalancer, Namespace, Network, NotificationKind};
+use hcs_rs::computenetwork::{
+    self, Endpoint, LoadBalancer, Namespace, Network, NotificationKind, PortProtocol, SdnRoute,
+};
 use winerror_rs::codes;
 use winutils_rs::guid::Guid;
 
@@ -26,18 +28,20 @@ fn enumerate_everything() {
     println!("endpoints: {}", Endpoint::enumerate(None).unwrap());
     println!("namespaces: {}", Namespace::enumerate(None).unwrap());
     println!("load balancers: {}", LoadBalancer::enumerate(None).unwrap());
+    println!("routes: {}", SdnRoute::enumerate(None).unwrap());
 }
 
 #[test]
 fn open_missing_network() {
-    let error = Network::open(&Guid::new().unwrap()).unwrap_err();
+    let error = Network::open(Guid::new().unwrap()).unwrap_err();
     println!("{error:?}");
     assert_eq!(error.code(), codes::HCN_E_NETWORK_NOT_FOUND);
     // These have no code of their own.
     let id = Guid::new().unwrap();
     let not_found = codes::ERROR_NOT_FOUND;
-    assert_eq!(Namespace::open(&id).unwrap_err().code(), not_found);
-    assert_eq!(LoadBalancer::open(&id).unwrap_err().code(), not_found);
+    assert_eq!(Namespace::open(id).unwrap_err().code(), not_found);
+    assert_eq!(LoadBalancer::open(id).unwrap_err().code(), not_found);
+    println!("{:?}", SdnRoute::open(id).unwrap_err());
 }
 
 #[test]
@@ -48,22 +52,31 @@ fn port_reservations() {
         assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
         return;
     }
-    for entry in reservations.unwrap() {
+    let reservations = reservations.unwrap();
+    for entry in &reservations {
         println!("{entry:?}");
     }
+    // Windows itself always listens on this port.
+    let rpc = reservations
+        .iter()
+        .find(|entry| entry.protocol == PortProtocol::Tcp && entry.ports == (135..=135));
+    assert_eq!(
+        rpc.unwrap().owning_partition_id,
+        Guid::from_u128(0xe0e16197_dd56_4a10_9195_5ee7a155a838)
+    );
 }
 
 #[test]
 fn private_network_with_an_endpoint() {
     let (sender, receiver) = mpsc::channel();
-    let _callback = computenetwork::register_service_callback(move |notification| {
+    let callback = computenetwork::register_service_callback(move |notification| {
         let _ = sender.send((notification.kind(), notification.data().map(str::to_owned)));
     })
     .unwrap();
 
     let network_id = Guid::new().unwrap();
     let network = Network::create(
-        &network_id,
+        network_id,
         r#"{"SchemaVersion":{"Major":2,"Minor":0},"Name":"hcs-rs-test","Type":"Private"}"#,
     )
     .unwrap();
@@ -87,7 +100,7 @@ fn private_network_with_an_endpoint() {
     let endpoint_id = Guid::new().unwrap();
     let endpoint = network
         .create_endpoint(
-            &endpoint_id,
+            endpoint_id,
             &format!(
                 r#"{{"SchemaVersion":{{"Major":2,"Minor":0}},"Name":"hcs-rs-test-endpoint","HostComputeNetwork":"{network_id}"}}"#
             ),
@@ -95,28 +108,29 @@ fn private_network_with_an_endpoint() {
         .unwrap();
     println!("{}", endpoint.properties(None).unwrap());
     drop(endpoint);
-    Endpoint::delete(&endpoint_id).unwrap();
+    Endpoint::delete(endpoint_id).unwrap();
 
     drop(network);
-    Network::delete(&network_id).unwrap();
+    Network::delete(network_id).unwrap();
     assert_eq!(
-        Network::open(&network_id).unwrap_err().code(),
+        Network::open(network_id).unwrap_err().code(),
         codes::HCN_E_NETWORK_NOT_FOUND
     );
 
-    // HCN reported the network's creation to the service callback.
+    // HCN reported this to the service callback, among what other tests did.
     let mut kinds = Vec::new();
-    while let Ok((kind, data)) = receiver.recv_timeout(Duration::from_secs(10)) {
+    while kinds.last() != Some(&NotificationKind::NetworkDelete) {
+        let (kind, data) = receiver.recv_timeout(Duration::from_secs(10)).unwrap();
         println!("{kind:?}: {data:?}");
-        kinds.push(kind);
-        if kind == NotificationKind::NetworkDelete {
-            break;
+        if data.is_some_and(|data| data.to_lowercase().contains(&network_id.to_string())) {
+            kinds.push(kind);
         }
     }
     assert!(
         kinds.contains(&NotificationKind::NetworkCreate),
         "{kinds:?}"
     );
+    callback.close().unwrap();
 }
 
 #[test]
@@ -124,7 +138,7 @@ fn private_network_with_an_endpoint() {
 fn typed_documents() {
     use hcs_rs::netschema::{
         AclPolicy, Direction, EndpointPolicy, HostComputeEndpoint, HostComputeNamespace,
-        HostComputeNetwork, HostComputeQuery, NetworkType, RequestType,
+        HostComputeNetwork, HostComputeQuery, NetworkType, QueryFlags, RequestType,
     };
 
     // Whatever is on this host can be read.
@@ -132,6 +146,7 @@ fn typed_documents() {
     println!("{:#?}", Endpoint::list(&HostComputeQuery::all()).unwrap());
     println!("{:#?}", Namespace::list(&HostComputeQuery::all()).unwrap());
     LoadBalancer::list(&HostComputeQuery::all()).unwrap();
+    SdnRoute::list(&HostComputeQuery::all()).unwrap();
 
     let name = format!("hcs-rs-typed-{}", std::process::id());
     assert!(Network::find(&name).unwrap().is_none());
@@ -145,12 +160,19 @@ fn typed_documents() {
     let found = Network::find(&name).unwrap().unwrap();
     assert_eq!(found.id, Some(network_id));
     assert_eq!(found.network_type, NetworkType::Private);
+    let detailed = HostComputeQuery {
+        flags: QueryFlags::DETAILED,
+        ..HostComputeQuery::by_name(&name)
+    };
+    let details = network.document_with(&detailed).unwrap();
+    println!("{details:#?}");
+    assert_eq!(Network::list(&detailed).unwrap(), [details]);
 
     let endpoint = network
         .add_endpoint(&HostComputeEndpoint::new(&format!("{name}-endpoint")))
         .unwrap();
     let endpoint_id = endpoint.id().unwrap();
-    let listed = Endpoint::list(&HostComputeQuery::on_network(&network_id)).unwrap();
+    let listed = Endpoint::list(&HostComputeQuery::on_network(network_id)).unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].id, Some(endpoint_id));
     assert_eq!(listed[0].host_compute_network, Some(network_id));
@@ -169,14 +191,20 @@ fn typed_documents() {
         EndpointPolicy::Acl(acl) if acl.remote_addresses.contains("10.1.2.3")
     )));
 
-    let namespace = Namespace::create_from(&HostComputeNamespace::default()).unwrap();
-    namespace.add_endpoint(&endpoint_id).unwrap();
+    let namespace_id = Guid::new().unwrap();
+    let namespace = Namespace::create_from(&HostComputeNamespace {
+        id: Some(namespace_id),
+        ..HostComputeNamespace::default()
+    })
+    .unwrap();
+    assert_eq!(namespace.id().unwrap(), namespace_id);
+    namespace.add_endpoint(endpoint_id).unwrap();
     println!("{}", namespace.properties(None).unwrap());
     assert_eq!(namespace.document().unwrap().endpoint_ids(), [endpoint_id]);
-    namespace.remove_endpoint(&endpoint_id).unwrap();
+    namespace.remove_endpoint(endpoint_id).unwrap();
     assert!(namespace.document().unwrap().endpoint_ids().is_empty());
 
-    Namespace::delete(&namespace.id().unwrap()).unwrap();
-    Endpoint::delete(&endpoint_id).unwrap();
-    Network::delete(&network_id).unwrap();
+    Namespace::delete(namespace_id).unwrap();
+    Endpoint::delete(endpoint_id).unwrap();
+    Network::delete(network_id).unwrap();
 }

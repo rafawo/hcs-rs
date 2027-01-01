@@ -11,8 +11,13 @@
 //! which the calls in `computenetwork` take and return.
 //!
 //! Field names follow the schema. A field with its default value is left out
-//! of the JSON, and a value HCN returns that has no type here is kept as an
-//! `Other` variant.
+//! of the JSON. A value HCN returns that has no type here, such as a new kind of
+//! policy, is kept as an `Other` variant.
+//!
+//! A field that isn't here is dropped when a document is read. If Windows has
+//! newer settings than this crate, a document that is read, changed and sent
+//! back loses them, and a rule may then allow more than before. To keep them,
+//! change the JSON instead, with `properties` and `modify`.
 //!
 //! ```
 //! use hcs_rs::netschema::{EndpointPolicy, HostComputeEndpoint, HostComputeNetwork, Protocol};
@@ -64,9 +69,11 @@ macro_rules! flags {
 }
 use flags;
 
-/// The schema version of an HCN document, 2.0 by default.
+/// The schema version of an HCN document, 2.0 by default. Networks and
+/// endpoints with IPv6 addresses need 2.2, which Windows Server 2019 doesn't
+/// have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
-#[serde(rename_all = "PascalCase")]
+#[serde(default, rename_all = "PascalCase")]
 pub struct SchemaVersion {
     /// The major version.
     pub major: u32,
@@ -81,6 +88,8 @@ impl Default for SchemaVersion {
 }
 
 /// How a network connects its endpoints.
+///
+/// **Not tested**, apart from `Nat` and `Private`.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Deserialize, Serialize)]
 #[non_exhaustive]
 pub enum NetworkType {
@@ -113,7 +122,8 @@ flags! {
     NetworkFlags {
         /// The network goes away when the host restarts.
         const ENABLE_NON_PERSISTENT = 8;
-        /// The host has no address on the network.
+        /// The host has no address on the network. Windows Server 2025 has
+        /// this, Windows Server 2022 doesn't.
         const DISABLE_HOST_PORT = 1024;
         /// Endpoints can use SR-IOV.
         const ENABLE_IOV = 8192;
@@ -179,7 +189,8 @@ pub struct Subnet {
     /// Its policies.
     #[serde(skip_serializing_if = "is_default")]
     pub policies: Vec<SubnetPolicy>,
-    /// The routes endpoints get.
+    /// The routes endpoints get, one of them for all addresses: `0.0.0.0/0` or
+    /// `::/0`.
     #[serde(skip_serializing_if = "is_default")]
     pub routes: Vec<Route>,
     /// Options.
@@ -376,9 +387,9 @@ pub struct HostComputeNamespace {
     /// The network compartment's number.
     #[serde(skip_serializing_if = "is_default")]
     pub namespace_id: u32,
-    /// Where it is. HCN chooses if it is `None`.
+    /// Where it is.
     #[serde(rename = "Type", skip_serializing_if = "is_default")]
-    pub namespace_type: Option<NamespaceType>,
+    pub namespace_type: NamespaceType,
     /// What is in it.
     #[serde(skip_serializing_if = "is_default")]
     pub resources: Vec<NamespaceResource>,
@@ -410,7 +421,8 @@ flags! {
     }
 }
 
-/// How a load balancer chooses an endpoint.
+/// How a load balancer chooses an endpoint. Windows Server 2019 only has
+/// [`CONNECTION`](Self::CONNECTION).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Deserialize, Serialize)]
 #[serde(transparent)]
 pub struct Distribution(pub u32);
@@ -471,6 +483,23 @@ pub struct HostComputeLoadBalancer {
     pub flags: LoadBalancerFlags,
 }
 
+/// A route of a software-defined network.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct HostComputeRoute {
+    /// The ID. HCN fills it in.
+    #[serde(rename = "ID", skip_serializing_if = "is_default")]
+    pub id: Option<Guid>,
+    /// The endpoints that use it.
+    #[serde(skip_serializing_if = "is_default")]
+    pub host_compute_endpoints: Vec<Guid>,
+    /// Which addresses it is for, and where it leads.
+    #[serde(skip_serializing_if = "is_default")]
+    pub setting: Vec<SdnRoutePolicy>,
+    /// The schema version of the document.
+    pub schema_version: SchemaVersion,
+}
+
 flags! {
     /// What a [`HostComputeQuery`] returns.
     QueryFlags {
@@ -513,7 +542,7 @@ impl HostComputeQuery {
     }
 
     /// The endpoints on a network.
-    pub fn on_network(id: &Guid) -> Self {
+    pub fn on_network(id: Guid) -> Self {
         // The filter uses the name from version 1 of the schema.
         Self::with("VirtualNetwork", &id.to_string())
     }
@@ -551,7 +580,15 @@ impl HostComputeNetwork {
     /// A NAT network: containers with addresses in `subnet`, such as
     /// `172.30.0.0/24`, reach the outside through the host, which has the
     /// address `gateway` in it.
+    ///
+    /// An IPv6 subnet needs schema version 2.2, which this sets. Set it in the
+    /// documents of its endpoints, too.
     pub fn nat(name: &str, subnet: &str, gateway: &str) -> Self {
+        let (everywhere, minor) = if subnet.contains(':') {
+            ("::/0", 2)
+        } else {
+            ("0.0.0.0/0", 0)
+        };
         Self {
             name: name.to_owned(),
             ipams: vec![Ipam {
@@ -559,13 +596,14 @@ impl HostComputeNetwork {
                     ip_address_prefix: subnet.to_owned(),
                     routes: vec![Route {
                         next_hop: gateway.to_owned(),
-                        destination_prefix: "0.0.0.0/0".to_owned(),
+                        destination_prefix: everywhere.to_owned(),
                         ..Route::default()
                     }],
                     ..Subnet::default()
                 }],
                 ..Ipam::default()
             }],
+            schema_version: SchemaVersion { major: 2, minor },
             ..Self::default()
         }
     }
@@ -621,6 +659,14 @@ mod tests {
         );
         let back: HostComputeNetwork = serde_json::from_value(document).unwrap();
         assert_eq!(back, network);
+
+        let network = HostComputeNetwork::nat("web", "fd00::100/120", "fd00::101");
+        let document = serde_json::to_value(&network).unwrap();
+        assert_eq!(
+            document["Ipams"][0]["Subnets"][0]["Routes"],
+            json!([{"NextHop": "fd00::101", "DestinationPrefix": "::/0"}])
+        );
+        assert_eq!(document["SchemaVersion"], json!({"Major": 2, "Minor": 2}));
     }
 
     #[test]
@@ -654,11 +700,37 @@ mod tests {
     }
 
     #[test]
+    fn network_policies() {
+        let known = json!([
+            {"Type": "HostRoute", "Settings": {}},
+            {"Type": "RemoteSubnetRoute", "Settings": {
+                "DestinationPrefix": "10.1.2.0/24",
+                "IsolationId": 70000,
+                "ProviderAddress": "10.0.0.5",
+                "DistributedRouterMacAddress": "00-15-5D-52-C0-00",
+            }},
+        ]);
+        let policies: Vec<NetworkPolicy> = serde_json::from_value(known.clone()).unwrap();
+        assert!(matches!(&policies[0], NetworkPolicy::HostRoute(_)));
+        assert!(matches!(
+            &policies[1],
+            NetworkPolicy::RemoteSubnetRoute(route) if route.isolation_id == 70000
+        ));
+        assert_eq!(serde_json::to_value(&policies).unwrap(), known);
+    }
+
+    #[test]
+    fn any_field_can_be_missing() {
+        let document = json!({"SchemaVersion": {"Major": 2}});
+        let network: HostComputeNetwork = serde_json::from_value(document).unwrap();
+        assert_eq!(network, HostComputeNetwork::default());
+    }
+
+    #[test]
     fn namespace_resources() {
         let namespace: HostComputeNamespace = serde_json::from_value(json!({
             "ID": "910f7d92-ba2d-4c3f-98ae-7c0ac590d2dc",
             "NamespaceId": 2,
-            "Type": "Host",
             "Resources": [
                 {"Type": "Container", "Data": {"ID": "web"}},
                 {"Type": "Endpoint", "Data": {"Id": "6C38FC5E-293F-4E92-8A66-DFB24AE532D3"}},
@@ -667,11 +739,29 @@ mod tests {
             "SchemaVersion": {"Major": 2, "Minor": 0},
         }))
         .unwrap();
-        assert_eq!(namespace.namespace_type, Some(NamespaceType::Host));
+        // HCN leaves this type out.
+        assert_eq!(namespace.namespace_type, NamespaceType::Host);
         assert_eq!(
             namespace.endpoint_ids(),
             [Guid::from_u128(0x6c38fc5e_293f_4e92_8a66_dfb24ae532d3)]
         );
+    }
+
+    #[test]
+    fn routes() {
+        let document = json!({
+            "ID": "910f7d92-ba2d-4c3f-98ae-7c0ac590d2dc",
+            "HostComputeEndpoints": ["6c38fc5e-293f-4e92-8a66-dfb24ae532d3"],
+            "Setting": [{
+                "DestinationPrefix": "10.1.0.0/16",
+                "NextHop": "192.168.100.5",
+                "NeedEncap": true,
+            }],
+            "SchemaVersion": {"Major": 2, "Minor": 0},
+        });
+        let route: HostComputeRoute = serde_json::from_value(document.clone()).unwrap();
+        assert_eq!(route.setting[0].destination_prefix, "10.1.0.0/16");
+        assert_eq!(serde_json::to_value(&route).unwrap(), document);
     }
 
     #[test]
