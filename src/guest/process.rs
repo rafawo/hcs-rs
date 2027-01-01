@@ -8,9 +8,6 @@
 
 //! Processes that a guest's agent runs.
 
-use core::future::{Future, poll_fn};
-use core::pin::{Pin, pin};
-use core::task::Poll;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -19,10 +16,11 @@ use winerror_rs::{Error, Result, codes};
 
 use super::bridge::{Call, VM};
 use super::{GuestConnection, Inner};
+use crate::computecore::pipe::Connecting;
 use crate::computecore::{PipeReader, PipeWriter};
 use crate::error::unexpected;
-use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream, vsock_service_id};
-use crate::sync::Promise;
+use crate::sockets::{HvSocketAddr, HvSocketListener, vsock_service_id};
+use crate::sync::{Promise, Wait, race};
 use crate::utility_vm::Guest;
 
 /// A process in a VM. Dropping it doesn't stop it.
@@ -49,7 +47,7 @@ impl GuestProcess {
         let request = json!({ "ProcessId": id, "TimeoutInMs": u32::MAX });
         let exit = guest
             .bridge
-            .send(Call::WaitForProcess, container, request)?;
+            .send(Call::WAIT_FOR_PROCESS, container, request)?;
         Ok(Self {
             guest: Arc::clone(guest),
             container: container.to_owned(),
@@ -73,7 +71,11 @@ impl GuestProcess {
             if piped[index] {
                 let port = guest.next_port.fetch_add(1, Ordering::Relaxed);
                 let addr = HvSocketAddr::vsock(guest.vm_id, port);
-                listeners[index] = Some(HvSocketListener::bind(addr)?);
+                let mut listener = HvSocketListener::bind_lasting(addr)?;
+                // Linux's agent connects before it answers, and so before
+                // anyone uses the stream.
+                listener.prepare()?;
+                listeners[index] = Some(listener);
                 relay[name] = match guest.os {
                     Guest::Linux => port.into(),
                     Guest::Windows => vsock_service_id(port).to_string().into(),
@@ -87,50 +89,21 @@ impl GuestProcess {
         let mut settings = json!({ "ProcessParameters": document });
         settings[relay_name] = relay;
         let request = json!({ "Settings": settings });
-        let reply = guest.bridge.send(Call::Execute, container, request)?;
-        let mut reply = reply.wait();
-
-        // The guest connects before or after it answers. A process that
-        // doesn't start may leave some unconnected, so a failure ends this.
-        let [stdin, stdout, stderr] = &mut listeners;
-        let mut stdin = pin!(accept(stdin));
-        let mut stdout = pin!(accept(stdout));
-        let mut stderr = pin!(accept(stderr));
-        let mut streams = [None, None, None];
-        let mut response = None;
-        poll_fn(|context| {
-            if response.is_none() {
-                if let Poll::Ready(reply) = Pin::new(&mut reply).poll(context) {
-                    response = Some(reply?);
-                }
-            }
-            for (index, accepting) in [stdin.as_mut(), stdout.as_mut(), stderr.as_mut()]
-                .into_iter()
-                .enumerate()
-            {
-                if streams[index].is_none() {
-                    if let Poll::Ready(stream) = accepting.poll(context) {
-                        streams[index] = Some(stream?);
-                    }
-                }
-            }
-            if response.is_some() && streams.iter().all(Option::is_some) {
-                return Poll::Ready(Ok(()));
-            }
-            Poll::<Result<()>>::Pending
-        })
-        .await?;
-        let id = response
-            .and_then(|response| response["ProcessId"].as_u64())
+        let response = guest.bridge.call(Call::EXECUTE, container, request).await?;
+        let id = response["ProcessId"]
+            .as_u64()
             .ok_or_else(|| unexpected("the process has no ID"))?;
-        let [stdin, stdout, stderr] = streams.map(Option::flatten);
-        let reader = |stream: HvSocketStream| stream.into_split().0;
+        let process = Self::open(guest, container, id as u32)?;
+        // A guest whose policy forbids the streams never connects them, and
+        // doesn't say so. So each waits when it is first used.
+        let [stdin, stdout, stderr] = listeners
+            .map(|listener| listener.map(|listener| connected(listener, process.exit.wait())));
         let pipes = (
-            stdin.map(|stream| stream.into_split().1),
-            stdout.map(reader),
-            stderr.map(reader),
+            stdin.map(PipeWriter::connecting),
+            stdout.map(PipeReader::connecting),
+            stderr.map(PipeReader::connecting),
         );
-        Ok((Self::open(guest, container, id as u32)?, pipes))
+        Ok((process, pipes))
     }
 
     pub(crate) fn id(&self) -> u32 {
@@ -154,13 +127,23 @@ impl GuestProcess {
         }
     }
 
+    /// Sends the signal in `options`: `{"Signal": 15}` for Linux, and for Windows
+    /// `{"Signal": "CtrlC"}` or the like. Without any, it kills the process.
+    pub(crate) async fn signal(&self, options: Option<Value>) -> Result<()> {
+        let mut request = json!({});
+        if let Some(options) = options {
+            request["Options"] = options;
+        }
+        self.call(Call::SIGNAL_PROCESS, request).await
+    }
+
     pub(crate) async fn kill(&self) -> Result<()> {
-        self.call(Call::SignalProcess, json!({})).await
+        self.signal(None).await
     }
 
     pub(crate) async fn resize_console(&self, width: u16, height: u16) -> Result<()> {
         let request = json!({ "Width": width, "Height": height });
-        self.call(Call::ResizeConsole, request).await
+        self.call(Call::RESIZE_CONSOLE, request).await
     }
 
     /// Resolves to the exit code.
@@ -173,10 +156,22 @@ impl GuestProcess {
     }
 }
 
-/// The connection to `listener`, or `None` without one.
-async fn accept(listener: &mut Option<HvSocketListener>) -> Result<Option<HvSocketStream>> {
-    match listener {
-        Some(listener) => Ok(Some(listener.accept_async().await?)),
-        None => Ok(None),
-    }
+/// Resolves when the guest connects to `listener`, for one of a process's
+/// streams. It is `None` if the process ends without that.
+fn connected(mut listener: HvSocketListener, exit: Wait<Result<Value>>) -> Connecting {
+    Box::pin(async move {
+        let accepted = async { Ok(listener.accept_async().await) };
+        let exit = match race(accepted, async { Err(exit.await) }).await {
+            Ok(stream) => return stream.map(|stream| Some(stream.into_pipe())),
+            Err(exit) => exit,
+        };
+        // The news of a connection that is there can still be on its way, and
+        // comes instead of the one that the accept was cancelled.
+        listener.cancel();
+        match (listener.accept_async().await, exit) {
+            (Ok(stream), _) => Ok(Some(stream.into_pipe())),
+            (Err(_), Ok(_)) => Ok(None),
+            (Err(_), Err(error)) => Err(error.into()),
+        }
+    })
 }

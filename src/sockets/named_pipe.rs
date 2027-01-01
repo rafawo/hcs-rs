@@ -13,7 +13,9 @@ use core::future::poll_fn;
 use core::ptr;
 use core::task::{Context, Poll, ready};
 use std::io;
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{
+    AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle, RawHandle,
+};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -33,12 +35,17 @@ use windows_sys::Win32::System::Pipes::{
 };
 use winutils_rs::security::SecurityDescriptor;
 
-use super::{failed, on_pool, stream};
-use crate::computecore::pipe::{Handle, Pipe, Request, duplex, os_error};
-use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
+use super::{accept_within, failed, stream};
+use crate::computecore::pipe::{Ending, Handle, Pipe, Request, duplex, os_error};
+use crate::computecore::{PipeReader, PipeWriter, block_on, on_pool};
+use crate::ffi::timeout_ms;
 
 /// How much Windows keeps for a reader before a writer has to wait.
 const BUFFER_SIZE: u32 = 64 * 1024;
+
+/// The system, administrators and the pipe's owner, who is its creator, have
+/// all access. Windows' own default also lets everyone read.
+const DEFAULT_ACCESS: &str = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)";
 
 fn wide_path(path: &str) -> io::Result<Vec<u16>> {
     if path.contains('\0') {
@@ -66,13 +73,16 @@ impl NamedPipeOptions {
     }
 
     /// Who may connect, as a security descriptor in SDDL. For example,
-    /// `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;AU)` also lets every signed-in
-    /// user connect.
+    /// `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;AU)` also lets
+    /// every signed-in user read and write.
+    ///
+    /// Give others that number, not `GW` or `GA`. Those include the right to
+    /// listen on the pipe too, and so to take the place of this program for
+    /// some clients. The listener itself needs it for its next connections,
+    /// which `OW`, the owner, has here.
     ///
     /// Accounts in a container are not the host's. A pipe that is mapped into
     /// a container needs a descriptor that lets the container's user in.
-    ///
-    /// The listener itself needs `GA` on the pipe for its next connections.
     pub fn security_descriptor(mut self, sddl: &str) -> Self {
         self.security = Some(sddl.to_owned());
         self
@@ -90,18 +100,14 @@ impl NamedPipeOptions {
     /// Fails if a pipe with this name exists. Only programs on this machine
     /// can connect.
     pub fn listen(self, path: &str) -> io::Result<NamedPipeListener> {
-        let error = |error: io::Error| failed(&format!("could not create {path}"), &error);
-        let security = self
-            .security
-            .as_deref()
-            .map(SecurityDescriptor::from_sddl)
-            .transpose()
-            .map_err(|error| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    format!("invalid security descriptor: {error:#}"),
-                )
-            })?;
+        let error = |error| failed(error, format_args!("could not create {path}"));
+        let security = self.security.as_deref().unwrap_or(DEFAULT_ACCESS);
+        let security = SecurityDescriptor::from_sddl(security).map_err(|error| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("invalid security descriptor: {error:#}"),
+            )
+        })?;
         let mut listener = NamedPipeListener {
             path: wide_path(path)?,
             security,
@@ -117,7 +123,7 @@ impl NamedPipeOptions {
 /// leaves the accepted streams open.
 pub struct NamedPipeListener {
     path: Vec<u16>,
-    security: Option<SecurityDescriptor>,
+    security: SecurityDescriptor,
     message_mode: bool,
     /// The pipe instance the next client gets, waiting for it. Always there,
     /// unless creating it failed.
@@ -131,15 +137,11 @@ impl NamedPipeListener {
         NamedPipeOptions::new().listen(path)
     }
 
-    /// Waits for the next client.
-    pub fn accept(&mut self) -> io::Result<NamedPipeStream> {
-        block_on(self.accept_async())
-    }
-
-    /// Waits for the next client, but for `timeout` at most: `None` means
-    /// there was none.
-    pub fn accept_timeout(&mut self, timeout: Duration) -> io::Result<Option<NamedPipeStream>> {
-        block_on_until(self.accept_async(), Instant::now().checked_add(timeout)).transpose()
+    /// Waits for the next client, forever if `timeout` is `None`. It fails
+    /// with [`TimedOut`](io::ErrorKind::TimedOut) if the timeout passes first.
+    /// A client that comes later is for the next call.
+    pub fn accept(&mut self, timeout: Option<Duration>) -> io::Result<NamedPipeStream> {
+        accept_within(timeout, self.accept_async())
     }
 
     /// Waits for the next client. Dropping the future loses no client.
@@ -161,7 +163,7 @@ impl NamedPipeListener {
             // With ERROR_NO_DATA the client has already left, but what it
             // wrote can still be read.
             None | Some((0 | ERROR_PIPE_CONNECTED | ERROR_NO_DATA, _)) => {
-                Poll::Ready(Ok(NamedPipeStream::new(pipe)))
+                Poll::Ready(Ok(NamedPipeStream::new(pipe, self.message_mode)))
             }
             Some((error, _)) => Poll::Ready(Err(os_error(error))),
         }
@@ -169,11 +171,11 @@ impl NamedPipeListener {
 
     /// Creates an instance of the pipe that waits for a client.
     fn wait_for_client(&self, first: bool) -> io::Result<Arc<Request>> {
-        let attributes = self.security.as_ref().map(|security| SECURITY_ATTRIBUTES {
+        let attributes = SECURITY_ATTRIBUTES {
             nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-            lpSecurityDescriptor: security.as_ptr(),
+            lpSecurityDescriptor: self.security.as_ptr(),
             bInheritHandle: 0,
-        });
+        };
         // SAFETY: the path is NUL-terminated, and the security descriptor
         // lives as long as `self`.
         let handle = unsafe {
@@ -197,7 +199,7 @@ impl NamedPipeListener {
                 BUFFER_SIZE,
                 BUFFER_SIZE,
                 0,
-                attributes.as_ref().map_or(ptr::null(), ptr::from_ref),
+                &attributes,
             )
         };
         if handle == INVALID_HANDLE_VALUE {
@@ -205,7 +207,7 @@ impl NamedPipeListener {
         }
         // SAFETY: the handle is new and owned by nobody else.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let request = Request::new(bind(handle, self.message_mode)?);
+        let request = Request::new(bind(handle)?);
         // SAFETY: the call only uses the `OVERLAPPED`.
         request.start_with(|handle, _, overlapped| unsafe {
             ConnectNamedPipe(handle, overlapped) != 0
@@ -231,14 +233,16 @@ impl fmt::Debug for NamedPipeListener {
     }
 }
 
-fn bind(handle: OwnedHandle, message_mode: bool) -> io::Result<Arc<Pipe>> {
-    let mut pipe = Pipe::bind(Handle::File(handle)).map_err(|(error, _)| error)?;
-    pipe.message_mode = message_mode;
-    Ok(Arc::new(pipe))
+fn bind(handle: OwnedHandle) -> io::Result<Arc<Pipe>> {
+    Pipe::bind(Handle::File(handle))
+        .map(Arc::new)
+        .map_err(|(error, _)| error)
 }
 
-/// One end of a connected named pipe. Dropping it closes the connection; the
-/// other end can still read what was written.
+/// One end of a connected named pipe. Dropping it closes the connection, after
+/// an async write or [`close_write`](Self::close_write) in progress is done,
+/// however long the other end takes to read. The other end can still read what
+/// was written.
 #[derive(Debug)]
 pub struct NamedPipeStream {
     pipe: Arc<Pipe>,
@@ -247,8 +251,12 @@ pub struct NamedPipeStream {
 }
 
 impl NamedPipeStream {
-    fn new(pipe: Arc<Pipe>) -> Self {
-        let (reader, writer) = duplex(Arc::clone(&pipe));
+    fn new(pipe: Arc<Pipe>, message_mode: bool) -> Self {
+        let ending = match message_mode {
+            true => Ending::Message,
+            false => Ending::Impossible,
+        };
+        let (reader, writer) = duplex(Arc::clone(&pipe), ending);
         Self {
             pipe,
             reader,
@@ -257,43 +265,50 @@ impl NamedPipeStream {
     }
 
     /// Connects to a pipe, such as `\\.\pipe\service`. If the server is busy
-    /// with other clients, waits for `timeout` at most. Fails at once if
-    /// there is no such pipe.
+    /// with other clients, this waits, forever if `timeout` is `None`. It fails
+    /// with [`TimedOut`](io::ErrorKind::TimedOut) if the timeout passes first,
+    /// and at once if there is no such pipe.
     ///
-    /// The server can't act as this program's user.
-    pub fn connect(path: &str, timeout: Duration) -> io::Result<Self> {
-        let (handle, message_mode) = open(&wide_path(path)?, timeout)
-            .map_err(|error| failed(&format!("could not connect to {path}"), &error))?;
-        Ok(Self::new(bind(handle, message_mode)?))
+    /// The server can't act as this program's user. To connect in other ways,
+    /// open the pipe with Windows' own functions and turn the handle into a
+    /// stream with `try_from`.
+    pub fn connect(path: &str, timeout: Option<Duration>) -> io::Result<Self> {
+        open(&wide_path(path)?, timeout)
+            .and_then(Self::try_from)
+            .map_err(|error| failed(error, format_args!("could not connect to {path}")))
     }
 
-    /// Connects as [`connect`](Self::connect) does.
-    pub async fn connect_async(path: &str, timeout: Duration) -> io::Result<Self> {
+    /// Connects as [`connect`](Self::connect) does. Dropping the future
+    /// doesn't end the attempt, which is what `timeout` is for.
+    pub async fn connect_async(path: &str, timeout: Option<Duration>) -> io::Result<Self> {
         let path = path.to_owned();
         on_pool(move || Self::connect(&path, timeout)).await
     }
 
     /// Stops writing, so the other end reads the end of the data, and can
     /// still read. Only a pipe in
-    /// [message mode](NamedPipeOptions::message_mode) can do this; for others
+    /// [message mode](NamedPipeOptions::message_mode) can do this. For others
     /// it fails with [`Unsupported`](io::ErrorKind::Unsupported), and
     /// dropping the stream ends the data.
     ///
     /// The end is an empty message, which this crate, hcsshim and Docker
-    /// take as such.
+    /// take as such. Programs that read bytes only notice it if there is
+    /// nothing before it, so this waits until the other end has read
+    /// everything. If that has closed the pipe by then, this fails with
+    /// [`BrokenPipe`](io::ErrorKind::BrokenPipe).
+    ///
+    /// With the `async` and `tokio` features, closing or shutting down the
+    /// stream does the same in message mode. In byte mode it succeeds, but the
+    /// other end doesn't read an end.
     pub fn close_write(&mut self) -> io::Result<()> {
         block_on(self.close_write_async())
     }
 
-    /// Stops writing as [`close_write`](Self::close_write) does.
+    /// Stops writing as [`close_write`](Self::close_write) does. If the
+    /// future is dropped while it waits, this end can't write any more, and the
+    /// next call goes on.
     pub async fn close_write_async(&mut self) -> io::Result<()> {
-        if !self.pipe.message_mode {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "only a pipe in message mode can stop writing and still read",
-            ));
-        }
-        poll_fn(|context| self.poll_close_write(context)).await
+        poll_fn(|context| self.writer.poll_finish(context)).await
     }
 }
 
@@ -307,11 +322,61 @@ impl AsRawHandle for NamedPipeStream {
     }
 }
 
-/// Opens the client end of a pipe. Also returns whether it is in message
-/// mode.
-fn open(path: &[u16], timeout: Duration) -> io::Result<(OwnedHandle, bool)> {
+impl AsHandle for NamedPipeStream {
+    fn as_handle(&self) -> BorrowedHandle<'_> {
+        // SAFETY: the stream keeps the handle open.
+        unsafe { BorrowedHandle::borrow_raw(self.as_raw_handle()) }
+    }
+}
+
+impl TryFrom<OwnedHandle> for NamedPipeStream {
+    type Error = io::Error;
+
+    /// Takes one end of a connected pipe, which must have been opened for
+    /// overlapped I/O, and for reading and writing. [`PipeReader`] and
+    /// [`PipeWriter`] take the ends of pipes with one direction.
+    fn try_from(handle: OwnedHandle) -> io::Result<Self> {
+        let mut flags = 0;
+        // SAFETY: the handle is open and `flags` is writable; the rest is
+        // optional.
+        let ok = unsafe {
+            GetNamedPipeInfo(
+                handle.as_raw_handle(),
+                &mut flags,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let message_mode = flags & PIPE_TYPE_MESSAGE != 0;
+        if message_mode {
+            // Clients start out reading bytes, across messages. That would lose
+            // the empty message that ends the data when it is right behind some.
+            // SAFETY: the handle is open and the mode is readable; the rest is
+            // optional.
+            let ok = unsafe {
+                SetNamedPipeHandleState(
+                    handle.as_raw_handle(),
+                    &PIPE_READMODE_MESSAGE,
+                    ptr::null(),
+                    ptr::null(),
+                )
+            };
+            if ok == 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(Self::new(bind(handle)?, message_mode))
+    }
+}
+
+/// Opens the client end of a pipe.
+fn open(path: &[u16], timeout: Option<Duration>) -> io::Result<OwnedHandle> {
     let start = Instant::now();
-    let handle = loop {
+    loop {
         // SAFETY: the path is NUL-terminated.
         let handle = unsafe {
             CreateFileW(
@@ -326,58 +391,26 @@ fn open(path: &[u16], timeout: Duration) -> io::Result<(OwnedHandle, bool)> {
         };
         if handle != INVALID_HANDLE_VALUE {
             // SAFETY: the handle is new and owned by nobody else.
-            break unsafe { OwnedHandle::from_raw_handle(handle) };
+            return Ok(unsafe { OwnedHandle::from_raw_handle(handle) });
         }
         let error = io::Error::last_os_error();
         if error.raw_os_error() != Some(ERROR_PIPE_BUSY as i32) {
             return Err(error);
         }
-        let left = timeout.saturating_sub(start.elapsed());
-        // 0 would mean the server's default.
-        let left_ms = i32::try_from(left.as_millis()).unwrap_or(i32::MAX).max(1) as u32;
-        // SAFETY: the path is NUL-terminated.
-        let free = unsafe { WaitNamedPipeW(path.as_ptr(), left_ms) } != 0;
-        let timed_out = io::Error::last_os_error().raw_os_error() == Some(ERROR_SEM_TIMEOUT as i32);
-        if left.is_zero() || (!free && timed_out) {
+        let left = timeout.map(|timeout| timeout.saturating_sub(start.elapsed()));
+        // SAFETY: the path is NUL-terminated. A timeout of 0 would mean the
+        // server's default.
+        let free = unsafe { WaitNamedPipeW(path.as_ptr(), timeout_ms(left).max(1)) } != 0;
+        let error = io::Error::last_os_error();
+        if !free && error.raw_os_error() != Some(ERROR_SEM_TIMEOUT as i32) {
+            return Err(error);
+        }
+        if !free || left == Some(Duration::ZERO) {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "the server is busy with other clients",
             ));
         }
         // Another client may be faster, so try until there is no time left.
-    };
-    let mut flags = 0;
-    // SAFETY: the handle is open and `flags` is writable; the rest is
-    // optional.
-    let ok = unsafe {
-        GetNamedPipeInfo(
-            handle.as_raw_handle(),
-            &mut flags,
-            ptr::null_mut(),
-            ptr::null_mut(),
-            ptr::null_mut(),
-        )
-    };
-    if ok == 0 {
-        return Err(io::Error::last_os_error());
     }
-    let message_mode = flags & PIPE_TYPE_MESSAGE != 0;
-    if message_mode {
-        // Clients start out reading bytes, across messages. That would lose
-        // the empty message that ends the data when it is right behind some.
-        // SAFETY: the handle is open and the mode is readable; the rest is
-        // optional.
-        let ok = unsafe {
-            SetNamedPipeHandleState(
-                handle.as_raw_handle(),
-                &PIPE_READMODE_MESSAGE,
-                ptr::null(),
-                ptr::null(),
-            )
-        };
-        if ok == 0 {
-            return Err(io::Error::last_os_error());
-        }
-    }
-    Ok((handle, message_mode))
 }

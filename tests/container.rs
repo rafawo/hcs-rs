@@ -558,7 +558,7 @@ fn talks_to_the_host_over_a_pipe() {
     let path = format!(r"\\.\pipe\hcs-rs-mapped-{}", std::process::id());
     let mut listener = NamedPipeOptions::new()
         // The container's users are not the host's.
-        .security_descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;WD)")
+        .security_descriptor("D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;WD)")
         .listen(&path)
         .unwrap();
     let running = start("mapped-pipe", |builder| builder.map_pipe(&path, "host"));
@@ -571,7 +571,7 @@ fn talks_to_the_host_over_a_pipe() {
         .stderr(Stdio::Piped)
         .spawn()
         .unwrap();
-    let stream = listener.accept_timeout(TIMEOUT).unwrap();
+    let stream = listener.accept(Some(TIMEOUT));
     let output = child.wait_with_output().unwrap();
     println!("{output:?}");
     let mut received = String::new();
@@ -585,7 +585,7 @@ fn talks_to_the_host_over_a_pipe() {
         .stderr(Stdio::Piped)
         .spawn()
         .unwrap();
-    let mut stream = listener.accept_timeout(TIMEOUT).unwrap().unwrap();
+    let mut stream = listener.accept(Some(TIMEOUT)).unwrap();
     stream.write_all(b"from the host\r\n").unwrap();
     drop(stream);
     let output = child.wait_with_output().unwrap();

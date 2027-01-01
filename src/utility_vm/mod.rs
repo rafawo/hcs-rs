@@ -59,6 +59,7 @@ mod saved;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -106,6 +107,13 @@ const SCSI_CONTROLLER: &str = SCSI_CONTROLLERS[0];
 /// Finding that there is no serial port takes the kernel a while.
 const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
 const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200";
+
+/// What `/init` runs in a Linux VM: the agent.
+const AGENT: &str = "-- /bin/gcs";
+/// The agent in `vsockexec`, which sends its log to the host, and connects
+/// again if it has to. `/init` also gets random data from the host.
+#[cfg(feature = "guest")]
+const LOGGED_AGENT: &str = "-- -e 1 /bin/vsockexec -r -e 109 /bin/gcs";
 
 /// Looking for PCI devices takes a while too.
 const NO_PCI: &str = " pci=off ";
@@ -228,6 +236,22 @@ impl UtilityVmBuilder {
         self
     }
 
+    /// Has the agent of a Linux VM send its log to this program, for
+    /// [`GuestListener::bind_with_log`](crate::guest::GuestListener::bind_with_log).
+    /// Use it with
+    /// [`external_guest_connection`](Self::external_guest_connection), because
+    /// the agent stops if no listener reads the log.
+    ///
+    /// The guest's files need `/bin/vsockexec` from hcsshim, in a version that
+    /// knows the option `-r`.
+    #[cfg(feature = "guest")]
+    pub fn guest_log(mut self) -> Self {
+        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
+            kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(AGENT, LOGGED_AGENT);
+        }
+        self
+    }
+
     /// Changes the VM's document directly, for what the other methods don't
     /// cover.
     pub fn configure(mut self, change: impl FnOnce(&mut schema::VirtualMachine)) -> Self {
@@ -245,6 +269,11 @@ impl UtilityVmBuilder {
         for file in &self.files {
             grant_vm_access(&self.id, file)?;
         }
+        let sends_log = match &self.machine.chipset.linux_kernel_direct {
+            Some(kernel) => kernel.kernel_cmd_line.contains("vsockexec"),
+            // The files of a confidential VM have a command line of their own.
+            None => self.confidential && self.guest == Guest::Linux,
+        };
         let devices = resources::Devices::new(&self.machine.devices);
         let destination = self.machine.migration_options.is_some();
         let system = schema::ComputeSystem {
@@ -259,10 +288,11 @@ impl UtilityVmBuilder {
         Ok(UtilityVm {
             machine: Arc::new(Machine {
                 id: self.id,
-                system,
+                system: Arc::new(system),
                 _template: self.template,
                 destination,
                 confidential: self.confidential,
+                unread_log: AtomicBool::new(sends_log),
                 guest: self.guest,
                 devices: Mutex::new(devices),
                 sharing: resources::Sharing::default(),
@@ -283,7 +313,8 @@ pub(crate) enum Guest {
 pub(crate) struct Machine {
     pub(crate) id: String,
     pub(crate) guest: Guest,
-    pub(crate) system: ComputeSystem,
+    /// Shared with what waits for its exit without keeping the VM running.
+    pub(crate) system: Arc<ComputeSystem>,
     /// The VM that this one was cloned from, which must outlive it.
     _template: Option<Arc<Machine>>,
     /// Whether it started as the destination of a live migration.
@@ -291,6 +322,9 @@ pub(crate) struct Machine {
     /// Whether its agent expects a security policy.
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) confidential: bool,
+    /// Whether its agent sends its log, and nothing reads it yet.
+    #[cfg_attr(not(feature = "guest"), allow(dead_code))]
+    pub(crate) unread_log: AtomicBool,
     devices: Mutex<resources::Devices>,
     sharing: resources::Sharing,
 }
@@ -444,8 +478,8 @@ impl UtilityVm {
             init_rd_path: host_path(initrd),
             // What comes after `--` is for `/init`: the agent to run.
             kernel_cmd_line: format!(
-                "{NO_SERIAL_PORT} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 -- \
-                 /bin/gcs -v4 -log-format text -loglevel info"
+                "{NO_SERIAL_PORT} panic=-1 quiet{NO_PCI}brd.rd_nr=0 pmtmr=0 {AGENT} \
+                 -v4 -log-format text -loglevel info"
             ),
         };
         let machine = schema::VirtualMachine {

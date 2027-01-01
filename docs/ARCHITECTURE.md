@@ -14,7 +14,7 @@ schema       netschema                     the documents, on any OS
 dll  ffi  handle  error  json  sync        shared by all, private except handle
 ```
 
-- **The bottom** has what every module needs, once. `dll` looks functions up at run time, `ffi` converts strings, GUIDs and results, `error` words errors, `json` reads and writes documents, and `sync` has the promise and the callback registry that asynchronous code is built on. Look here before you write a helper.
+- **The bottom** has what every module needs, once. `dll` looks functions up at run time, `ffi` converts strings, GUIDs and results, `error` words errors, `json` reads and writes documents, and `sync` has the promise, the callback registry and the background futures that asynchronous code is built on. Look here before you write a helper.
 - **The documents** are plain serde types. They know nothing of Windows.
 - **The wrappers** have one Rust function for each C function, take documents as strings, and hold no opinion. The exception is `computenetwork`, which also takes the `netschema` types with the `schema` feature.
 - **Images and disks** and **running things** do what [hcsshim](https://github.com/microsoft/hcsshim) does in Go: the sequences of calls, and the documents, that make a container.
@@ -45,7 +45,13 @@ The code has comments where Windows is surprising. These concern more than one p
 - HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
 - Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process` escapes them.
 - A Linux guest finds new disks in its own time, and doesn't always notice that one is gone. So before HCS detaches a disk, `utility_vm::resources` lets the guest's agent wait for it and then unplug it.
-- The agent of a Linux guest reports a process's exit only after the host has closed its end of the output pipes. `PipeReader` closes when it reads the end.
+- The agent of a Linux guest reports a process's exit only after the host has read its output to the end and closed the pipes. `PipeReader` closes when it reads the end. If the host closes them earlier, the process stops at its next output. `PipeReader::discard` is for output that nobody needs.
+- A Linux guest's agent closes the output that nobody asked for, and the process then ends when it prints, or prints into the next file that it opens. So `Command` asks for these pipes anyway, and throws away what they bring.
+- Linux's agent connects a process's streams before it answers, but never if its policy forbids them, and it doesn't say so. So each stream waits for its connection when it is first used, or for the process to exit.
+- In documents, and from the guests' agents, HCS's own codes start with `0xC037` instead of `0x8037`. `error::from_document` translates them.
+- The agent of a Linux guest stops if it sends its log and nobody reads it, and then the VM crashes. So `guest` reads it on a thread for as long as the VM runs.
+- A pause ends the Hyper-V sockets to a VM, except for those with the option `HVSOCKET_CONNECTED_SUSPEND`.
+- The end of the data in a pipe in message mode is an empty message. Who reads bytes misses one that is right behind data, so `PipeWriter` waits until everything was read before it sends it.
 - The agent of a Windows guest only finds disks on the first SCSI controller.
 - The tar crate ends a PAX record at its first newline, also in the middle of a file capability, and only writes keys that are text. So `layers::archive` reads archives, and writes the PAX headers of Linux layers.
 - An image can have the same layer twice: every build step that changes nothing adds the same empty one. overlayfs refuses that, so only the upper one is used.

@@ -60,7 +60,8 @@ pub mod hypervdevicevirtualization;
 
 #[cfg(all(windows, feature = "schema"))]
 mod json;
-#[cfg(windows)]
+// Only Windows needs it, but its tests run anywhere.
+#[cfg(any(windows, test))]
 mod sync;
 
 #[cfg(feature = "schema")]

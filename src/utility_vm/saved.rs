@@ -75,14 +75,16 @@ impl UtilityVmBuilder {
 
 /// Pausing and saving. A VM that will be saved must be
 /// [`savable`](UtilityVmBuilder::savable).
+///
+/// A program that talks to the agent itself gets a connection to that of a
+/// restored or cloned VM with
+/// [`GuestListener::accept_again`](crate::guest::GuestListener::accept_again).
 impl UtilityVm {
     /// Stops the VM's processors. Its memory stays as it is.
     ///
-    /// Hyper-V sockets to the VM close. Commands through HCS work again after
-    /// [`resume`](Self::resume). A
-    /// [`GuestConnection`](crate::guest::GuestConnection) ends, and the agent
-    /// makes a new one, for
-    /// [`accept_again`](crate::guest::GuestListener::accept_again).
+    /// Commands through HCS work again after [`resume`](Self::resume). A
+    /// [`GuestConnection`](crate::guest::GuestConnection) stays open, and so do
+    /// the streams of its processes. Other Hyper-V sockets to the VM close.
     pub fn pause(&self) -> Result<()> {
         block_on(self.pause_async())
     }

@@ -39,7 +39,9 @@ impl ExitStatus {
         self.code == 0
     }
 
-    /// The exit code.
+    /// The exit code. For a Linux process that a signal ended, it is 128 plus
+    /// the signal's number in a container, such as 137 after a
+    /// [`kill`](Child::kill), and 0xffffffff in the VM itself.
     pub fn code(self) -> u32 {
         self.code
     }
@@ -211,9 +213,12 @@ impl Child {
     ///
     /// If its VM stops first, this fails, with `HCS_E_TERMINATED` for example.
     ///
-    /// A process that a Linux VM's agent runs without HCS, from a
-    /// `GuestConnection`, only counts as exited once its piped output was
-    /// read to its end or dropped.
+    /// A process that a VM's agent runs without HCS, from a `GuestConnection`,
+    /// may only count as exited once its piped output was read to its end. Read
+    /// it, or call [`discard`](PipeReader::discard). Dropping
+    /// [`stdout`](Self::stdout) and [`stderr`](Self::stderr) is enough for a
+    /// Windows guest. In a Linux container the process then stops when it writes
+    /// more, and its exit may never be reported.
     pub fn wait(&mut self) -> Result<ExitStatus> {
         block_on(self.wait_async())
     }
@@ -227,10 +232,25 @@ impl Child {
 
     /// Waits for the process to exit as [`wait`](Self::wait) does.
     pub async fn wait_async(&mut self) -> Result<ExitStatus> {
+        self.end_stdin().await?;
+        self.exited().await
+    }
+
+    /// Ends the standard input before a wait, if it is still piped.
+    async fn end_stdin(&mut self) -> Result<()> {
+        #[cfg(feature = "guest")]
+        if let Running::Guest(_) = self.process {
+            // The process may exit without reading it, or only read it when its
+            // output is read. So its end isn't waited for, and how the process
+            // exited says more than an error here.
+            if let Some(stdin) = self.stdin.take() {
+                stdin.finish_detached();
+            }
+        }
         if self.stdin.is_some() {
             self.close_stdin_async().await?;
         }
-        self.exited().await
+        Ok(())
     }
 
     async fn exited(&self) -> Result<ExitStatus> {
@@ -255,9 +275,7 @@ impl Child {
     /// Collects the output as [`wait_with_output`](Self::wait_with_output)
     /// does.
     pub async fn wait_with_output_async(mut self) -> Result<Output> {
-        if self.stdin.is_some() {
-            self.close_stdin_async().await?;
-        }
+        self.end_stdin().await?;
         let mut output = Collect::new(self.stdout.take(), self.stderr.take());
         poll_fn(|context| output.poll(context)).await?;
         let status = self.exited().await?;
