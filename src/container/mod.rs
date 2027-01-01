@@ -99,7 +99,7 @@ pub use command::{Command, Stdio};
 pub use host_process::{HostChild, HostCommand, HostProcessContainer, HostProcessContainerBuilder};
 pub use linux::{LinuxContainer, LinuxContainerBuilder};
 
-/// How long [`Container::close`] waits for the container to stop.
+/// How long `close` waits for a container to stop.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How to create a [`Container`]. Start with [`Container::builder`].
@@ -211,6 +211,10 @@ impl ContainerBuilder {
     /// [credential specification], a JSON document that says which account
     /// that is. The host gets the account's password, so it must be allowed
     /// to.
+    ///
+    /// A process on the host logs on for the container, until that is closed or
+    /// dropped. If this program crashes before, it stays until the HCS service
+    /// stops.
     ///
     /// **Not fully tested:** the machines that run this crate's tests are in
     /// no domain, so they only check that such a container runs, and not that

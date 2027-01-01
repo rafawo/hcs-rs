@@ -40,10 +40,11 @@ The code has comments where Windows is surprising. These concern more than one p
 - Closing the last handle of a compute system stops it in the background, with its files still in use. Everything here terminates, waits, and then closes.
 - HCS replays a system's exit to a callback that is registered after it. The exit futures rely on that.
 - HCS completes a shutdown only when the system has stopped, however long that takes. `container::system::shutdown` doesn't wait for it, so that a caller's limit on the wait for the exit works.
+- Setting a job object's limits replaces all of them, and fails if the job has an affinity for a processor group. `container::job` takes that off first, and puts it back.
 - HCS hands out the pipes of a new process once per call. `HcsGetProcessInfo` has others, for the same streams.
 - HCS never calls back about an operation whose handle is closed, although the call goes on. So a change to a VM happens even if its future is dropped, and `utility_vm::resources` notes how to take one back before it asks for it.
 - HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
-- Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process` escapes them.
+- Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process::shell` escapes them.
 - A Linux guest finds new disks in its own time, and doesn't always notice that one is gone. So before HCS detaches a disk, `utility_vm::resources` lets the guest's agent wait for it and then unplug it.
 - The agent of a Linux guest reports a process's exit only after the host has read its output to the end and closed the pipes. `PipeReader` closes when it reads the end. If the host closes them earlier, the process stops at its next output. `PipeReader::discard` is for output that nobody needs.
 - A Linux guest's agent closes the output that nobody asked for, and the process then ends when it prints, or prints into the next file that it opens. So `Command` asks for these pipes anyway, and throws away what they bring.

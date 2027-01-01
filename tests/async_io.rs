@@ -147,6 +147,7 @@ async fn larger_futures_are_send(
     vm: hcs_rs::utility_vm::UtilityVm,
     container: hcs_rs::container::Container,
     linux: hcs_rs::container::LinuxContainer,
+    host_process: hcs_rs::container::HostProcessContainer,
     sandbox: hcs_rs::storage::Sandbox,
     mut listener: hcs_rs::guest::GuestListener,
 ) {
@@ -162,9 +163,12 @@ async fn larger_futures_are_send(
     let builder = LinuxContainer::builder("");
     drop(send(builder.create_in_async(&vm, path, &[path])));
     drop(send(linux.command("").status_async()));
+    drop(send(host_process.command("").status_async()));
+    drop(send(host_process.command("").output_async()));
     drop(send(listener.accept_async()));
     drop(send(container.close_async()));
     drop(send(linux.close_async()));
+    drop(send(host_process.close_async()));
     drop(send(vm.close_async()));
 }
 

@@ -18,6 +18,7 @@ use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, NTSTATUS, UNICODE_STRING};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
+use windows_sys::Win32::System::Threading::GetActiveProcessorGroupCount;
 use winerror_rs::{Error, Result};
 
 use crate::dll::{Dll, dll_functions};
@@ -111,9 +112,11 @@ impl Job {
 
     /// Creates a silo without a name: a job with its own view of the file
     /// system. Its processes stop when it is closed.
-    pub(super) fn new_silo(memory_mb: Option<u64>) -> Result<Self> {
+    pub(super) fn new_silo() -> Result<Self> {
         let job = Self::new()?;
-        job.set_memory(memory_mb)?;
+        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        job.set(JobObjectExtendedLimitInformation, &limits)?;
         let track = IoAttribution {
             control_flags: IO_ATTRIBUTION_ENABLE,
             ..IoAttribution::default()
@@ -124,24 +127,69 @@ impl Job {
         Ok(job)
     }
 
+    pub(super) fn handle(&self) -> &OwnedHandle {
+        &self.0
+    }
+
     pub(super) fn raw(&self) -> HANDLE {
         self.0.as_raw_handle()
     }
 
-    /// Limits the memory of all of the processes together.
-    pub(super) fn set_memory(&self, megabytes: Option<u64>) -> Result<()> {
-        let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-        if let Some(megabytes) = megabytes {
-            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            limits.JobMemoryLimit = megabytes.saturating_mul(1 << 20) as usize;
+    /// Limits the memory of all of the processes together. 0 is no limit.
+    pub(super) fn set_memory(&self, megabytes: u64) -> Result<()> {
+        // The call replaces other limits too.
+        let mut limits = self.query(
+            JobObjectExtendedLimitInformation,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default(),
+        )?;
+        let flags = &mut limits.BasicLimitInformation.LimitFlags;
+        // Windows refuses to set this one again if it is for a group. Without
+        // it, the processes may run on all processors until it is set below.
+        let groups = match *flags & JOB_OBJECT_LIMIT_AFFINITY {
+            0 => Vec::new(),
+            _ => self.groups()?,
+        };
+        *flags &= !(JOB_OBJECT_LIMIT_AFFINITY | JOB_OBJECT_LIMIT_JOB_MEMORY);
+        if megabytes != 0 {
+            *flags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
         }
-        self.set(JobObjectExtendedLimitInformation, &limits)
+        limits.JobMemoryLimit = megabytes.saturating_mul(1 << 20) as usize;
+        self.set(JobObjectExtendedLimitInformation, &limits)?;
+        match groups.as_slice() {
+            [] => Ok(()),
+            groups => self.set(JobObjectGroupInformationEx, groups),
+        }
+    }
+
+    /// The processors that the job's processes run on.
+    fn groups(&self) -> Result<Vec<GROUP_AFFINITY>> {
+        // SAFETY: the call has no conditions.
+        let count = unsafe { GetActiveProcessorGroupCount() };
+        let mut groups = vec![GROUP_AFFINITY::default(); usize::from(count)];
+        let mut size = 0;
+        // SAFETY: the handle is open, the buffer is writable for the size that
+        // is passed with it, and `size` is a valid output.
+        check_bool(unsafe {
+            QueryInformationJobObject(
+                self.raw(),
+                JobObjectGroupInformationEx,
+                groups.as_mut_ptr().cast(),
+                size_of_val(groups.as_slice()) as u32,
+                &mut size,
+            )
+        })?;
+        groups.truncate(size as usize / size_of::<GROUP_AFFINITY>());
+        Ok(groups)
     }
 
     /// Limits the processor time to a share of the host's, in hundredths of a
-    /// percent.
-    pub(super) fn set_processor_maximum(&self, maximum: u32) -> Result<()> {
+    /// percent. 0 is no limit.
+    pub(super) fn set_processor_maximum(&self, maximum: u64) -> Result<()> {
+        let maximum = match maximum {
+            0 => 10_000,
+            // Windows refuses more than all of it.
+            maximum => u32::try_from(maximum).unwrap_or(u32::MAX),
+        };
         let limits = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION {
             ControlFlags: JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP,
             Anonymous: JOBOBJECT_CPU_RATE_CONTROL_INFORMATION_0 { CpuRate: maximum },
@@ -293,5 +341,36 @@ mod tests {
     #[test]
     fn versions_are_as_documented() {
         NTDLL.check_versions(&[UNDECLARED], &[]);
+    }
+
+    #[test]
+    fn a_new_memory_limit_keeps_the_other_limits() {
+        let job = Job::new_silo().unwrap();
+        job.set_affinity(&[(0, 1)]).unwrap();
+        job.set_processor_maximum(2500).unwrap();
+        for megabytes in [64, 0] {
+            job.set_memory(megabytes).unwrap();
+
+            let limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+            let limits = job.query(JobObjectExtendedLimitInformation, limits);
+            let limits = limits.unwrap();
+            let flags = limits.BasicLimitInformation.LimitFlags;
+            assert_ne!(flags & JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, 0);
+            match megabytes {
+                0 => assert_eq!(flags & JOB_OBJECT_LIMIT_JOB_MEMORY, 0),
+                _ => assert_eq!(limits.JobMemoryLimit, 64 << 20),
+            }
+
+            let groups = job.groups().unwrap();
+            let groups: Vec<_> = groups
+                .iter()
+                .map(|group| (group.Group, group.Mask))
+                .collect();
+            assert_eq!(groups, [(0, 1)]);
+            let processor = JOBOBJECT_CPU_RATE_CONTROL_INFORMATION::default();
+            let processor = job.query(JobObjectCpuRateControlInformation, processor);
+            // SAFETY: the union's fields are numbers, for which any bytes do.
+            assert_eq!(unsafe { processor.unwrap().Anonymous.CpuRate }, 2500);
+        }
     }
 }

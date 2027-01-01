@@ -14,6 +14,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::future::{Future, poll_fn};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::Path;
+use std::pin::pin;
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
@@ -22,18 +24,19 @@ use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
-use winerror_rs::{Error, Result};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide::to_wide;
 
 use super::super::child::{Collect, ExitStatus, Output};
-use super::super::command::{Stdio, push_quoted};
+use super::super::command::Stdio;
 use super::super::job::Job;
-use super::HostProcessContainer;
+use super::shell::{NO_FOLDER, program_path, push_shell_arg, shell_line};
 use super::streams::{PseudoConsole, Streams};
+use super::{HostProcessContainer, usual_form};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
 use crate::error::{invalid, unexpected};
-use crate::ffi::check_bool;
-use crate::sync::{Promise, Registration, Registry};
+use crate::ffi::{check_bool, timeout_ms};
+use crate::sync::{Promise, Registry};
 
 /// The variable that holds the image's folder, as Kubernetes names it.
 const ROOT_VARIABLE: &str = "CONTAINER_SANDBOX_MOUNT_POINT";
@@ -47,14 +50,25 @@ const ROOT_VARIABLE: &str = "CONTAINER_SANDBOX_MOUNT_POINT";
 /// [`output`](Self::output).
 ///
 /// `cmd.exe` starts the program, since only a process in the container can
-/// see the image. A program that doesn't exist makes it exit with code 1. It
-/// replaces `%NAME%` in the program's name, and in a
-/// [`raw_arg`](Self::raw_arg), with a variable's value, and it takes 8,191
-/// characters for the whole command. Other arguments reach the program as
-/// they are.
+/// see the image. It exits with code 1 if there is no such program. It takes
+/// 8,191 characters for the whole command, in which the special characters of
+/// an argument count more than once.
 ///
-/// A batch file is different, because its arguments become a part of its
-/// lines. Don't give one an argument from someone you don't trust.
+/// These variables are different from the user's. [`env`](Self::env) and
+/// [`env_remove`](Self::env_remove) change them, too.
+///
+/// - `PATH` starts with the image's root folder, so that its programs come
+///   before the host's.
+/// - `NoDefaultCurrentDirectoryInExePath` is set, so that `cmd.exe` doesn't
+///   look for programs in the current folder. A batch file that runs others
+///   from there by their names alone needs it removed.
+/// - `CONTAINER_SANDBOX_MOUNT_POINT` is the image's root folder, as in
+///   Kubernetes.
+///
+/// Programs get their arguments as they are. But some run what is in an
+/// argument, so don't give them one from someone you don't trust: programs that
+/// take commands, such as `cmd` and `powershell`, and batch files that take
+/// their arguments out of the quotes.
 #[derive(Clone)]
 #[must_use = "a command does nothing until it is started"]
 pub struct HostCommand<'a> {
@@ -63,7 +77,8 @@ pub struct HostCommand<'a> {
     /// Each argument, as `cmd.exe` reads it, with a space before it.
     arguments: String,
     directory: String,
-    environment: Environment,
+    /// What to change in the user's environment. `None` removes a variable.
+    environment: Vec<(String, Option<String>)>,
     console: Option<(u16, u16)>,
     stdin: Stdio,
     /// `None` is the default of the method that starts it.
@@ -90,48 +105,14 @@ fn set(environment: &mut Environment, name: &str, value: &str) {
     environment.insert(name.to_uppercase(), (name.to_owned(), value.to_owned()));
 }
 
-/// Whether `text` means itself to `cmd.exe` and to the C runtime.
-fn is_plain(text: &str) -> bool {
-    let plain = |char: char| char.is_alphanumeric() || r"-_./\:$#*?".contains(char);
-    !text.is_empty() && text.chars().all(plain)
-}
-
-/// Adds `text` to a command line so that `cmd.exe` passes it on as it is.
-fn push_literal(line: &mut String, text: &str) {
-    let mut after_percent = false;
-    for char in text.chars() {
-        // A caret takes away what the next character means to cmd, a quote
-        // too. Before that, cmd looks for the names of variables between
-        // percent signs, and no name starts with a caret.
-        if after_percent || "()%!^\"<>&|".contains(char) {
-            line.push('^');
-        }
-        line.push(char);
-        after_percent = char == '%';
-    }
-}
-
-/// Adds an argument to a command line that `cmd.exe` runs.
-fn push_shell_arg(line: &mut String, arg: &str) {
-    line.push(' ');
-    if is_plain(arg) {
-        line.push_str(arg);
-    } else {
-        // Most programs don't need all of these quotes, but a batch file does.
-        let mut quoted = String::new();
-        push_quoted(&mut quoted, arg);
-        push_literal(line, &quoted);
-    }
-}
-
 impl<'a> HostCommand<'a> {
     pub(super) fn new(container: &'a HostProcessContainer, program: &str) -> Self {
         Self {
             container,
-            program: program.to_owned(),
+            program: program_path(program),
             arguments: String::new(),
             directory: format!("{}\\", container.root),
-            environment: Environment::new(),
+            environment: Vec::new(),
             console: None,
             stdin: Stdio::Null,
             stdout: None,
@@ -139,9 +120,9 @@ impl<'a> HostCommand<'a> {
         }
     }
 
-    /// Adds an argument. It can't have line breaks.
+    /// Adds an argument. It can't have line breaks or Ctrl+Z (`\u{1a}`).
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
-        push_shell_arg(&mut self.arguments, arg.as_ref());
+        push_shell_arg(&mut self.arguments, &self.program, arg.as_ref());
         self
     }
 
@@ -151,22 +132,36 @@ impl<'a> HostCommand<'a> {
     }
 
     /// Adds text to the command line as it is, after a space. `cmd.exe` reads
-    /// it: `&` starts another command, for example, and `>` writes to a file.
+    /// it: `&` starts another command, for example, `>` writes to a file, and
+    /// `%NAME%` is the value of a variable. Leave no quote open in it.
     pub fn raw_arg(mut self, text: &str) -> Self {
         self.arguments.push(' ');
         self.arguments.push_str(text);
         self
     }
 
-    /// Sets an environment variable.
+    /// Sets an environment variable. It can't be `CD`, which is the current
+    /// folder for `cmd.exe`.
     pub fn env(mut self, name: &str, value: &str) -> Self {
-        set(&mut self.environment, name, value);
+        let value = Some(value.to_owned());
+        self.environment.push((name.to_owned(), value));
         self
     }
 
-    /// The folder to start in, as the container sees it.
+    /// Removes an environment variable that the process would have.
+    pub fn env_remove(mut self, name: &str) -> Self {
+        self.environment.push((name.to_owned(), None));
+        self
+    }
+
+    /// The folder to start in, as the container sees it. A relative path
+    /// starts at the image's root. `cmd.exe` can't go to a network folder.
+    ///
+    /// If the folder doesn't exist, waiting for the process gives
+    /// `ERROR_DIRECTORY`.
     pub fn current_dir(mut self, path: &str) -> Self {
-        path.clone_into(&mut self.directory);
+        let path = Path::new(&self.container.root).join(usual_form(path));
+        self.directory = path.display().to_string();
         self
     }
 
@@ -192,28 +187,49 @@ impl<'a> HostCommand<'a> {
     /// interactive programs. Its standard input and output are then always
     /// piped, and are a terminal's, with VT sequences. Standard error is part
     /// of the output.
+    ///
+    /// Read the output as long as the process runs, which stops while the pipe
+    /// is full. The output doesn't end with the process, but once
+    /// [`HostChild::wait`] has returned or the child is dropped.
     pub fn console(mut self, width: u16, height: u16) -> Self {
         self.console = Some((width, height));
         self
     }
 
-    /// Runs the process and waits for it to exit.
+    /// Runs the process and waits for it to exit. What it writes to a pipe or
+    /// a console is dropped.
     pub fn status(self) -> Result<ExitStatus> {
-        self.spawn()?.wait()
+        block_on(self.status_async())
     }
 
-    /// Runs the process as [`status`](Self::status) does.
+    /// Runs the process as [`status`](Self::status) does. Dropping the future
+    /// doesn't stop it: use [`spawn`](Self::spawn) if that may be needed.
     pub async fn status_async(self) -> Result<ExitStatus> {
-        self.spawn()?.wait_async().await
+        let mut child = self.spawn()?;
+        let mut output = [child.stdout.take(), child.stderr.take()];
+        let mut exit = pin!(child.wait_async());
+        let mut buffer = [0; 4096];
+        poll_fn(|context| {
+            // A process that fills a pipe stops until it is read.
+            for reader in output.iter_mut().flatten() {
+                while let Poll::Ready(Ok(1..)) = reader.poll_read_into(context, &mut buffer) {}
+            }
+            exit.as_mut().poll(context)
+        })
+        .await
     }
 
     /// Runs the process, waits for it to exit, and returns what it wrote to
     /// its standard output and error.
+    ///
+    /// As in the standard library, this also waits for other programs that
+    /// have its output, such as one that it started and that still runs.
     pub fn output(self) -> Result<Output> {
         block_on(self.output_async())
     }
 
-    /// Runs the process as [`output`](Self::output) does.
+    /// Runs the process as [`output`](Self::output) does. Dropping the future
+    /// doesn't stop it: use [`spawn`](Self::spawn) if that may be needed.
     pub async fn output_async(mut self) -> Result<Output> {
         self.stdout.get_or_insert(Stdio::Piped);
         self.stderr.get_or_insert(Stdio::Piped);
@@ -224,72 +240,50 @@ impl<'a> HostCommand<'a> {
     fn environment_block(&self) -> Result<Vec<u16>> {
         let mut variables = self.container.account.with_token(user_environment)?;
         let root = &self.container.root;
-        set(&mut variables, ROOT_VARIABLE, root);
-        variables.extend(self.environment.clone());
-        // Programs in the image's root are found too.
         let path = match variables.get("PATH") {
-            Some((_, path)) => format!("{};{root}\\", path.trim_end_matches(';')),
-            None => format!("{root}\\"),
+            Some((_, path)) => format!(r"{root}\;{path}"),
+            None => format!(r"{root}\"),
         };
         set(&mut variables, "PATH", &path);
-        let mut block = Vec::new();
-        for (name, value) in variables.values() {
-            block.extend(to_wide(&format!("{name}={value}")));
-        }
-        block.push(0);
-        Ok(block)
-    }
-
-    /// Refuses what `cmd.exe` or Windows would take for something else.
-    fn check(&self) -> Result<()> {
-        let paths = [&self.program, &self.directory];
-        let texts = [paths[0], paths[1], &self.arguments];
-        if texts.iter().any(|text| text.contains(['\0', '\r', '\n']))
-            || paths.iter().any(|path| path.contains('"'))
-        {
-            return Err(invalid(
-                "a command can't have line breaks or null characters, \
-                 nor its program or folder a quote",
-            ));
-        }
-        for (name, value) in self.environment.values() {
-            if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
+        set(&mut variables, ROOT_VARIABLE, root);
+        set(&mut variables, "NoDefaultCurrentDirectoryInExePath", "1");
+        for (name, value) in &self.environment {
+            let Some(value) = value else {
+                variables.remove(&name.to_uppercase());
+                continue;
+            };
+            // `shell_line` needs the `CD` that cmd has itself.
+            let reserved = name.is_empty() || name.eq_ignore_ascii_case("cd");
+            if reserved || name.contains(['\0', '=']) || value.contains('\0') {
                 return Err(invalid(format!(
                     "{name:?} can't be the name of a variable, or its value has a null character"
                 )));
             }
+            set(&mut variables, name, value);
         }
-        Ok(())
-    }
-
-    /// What `cmd.exe` runs: it goes to the folder, and starts the program.
-    fn shell_line(&self) -> String {
-        let mut line = "cd /d ".to_owned();
-        push_literal(&mut line, &format!("\"{}\"", self.directory));
-        line.push_str(" && ");
-        if is_plain(&self.program) {
-            line.push_str(&self.program);
-        } else {
-            // A caret doesn't keep the parts of a program's name together.
-            line.push_str(&format!("\"{}\"", self.program));
+        let mut block = Vec::new();
+        for (name, value) in variables.values() {
+            block.extend(to_wide(&format!("{name}={value}")));
         }
-        line.push_str(&self.arguments);
-        line
+        // One is enough, except after no variables.
+        block.extend([0, 0]);
+        Ok(block)
     }
 
     /// Starts the process, without waiting for it to exit.
     pub fn spawn(self) -> Result<HostChild> {
-        self.check()?;
+        let line = shell_line(&self.directory, &self.program, &self.arguments)?;
         let environment = self.environment_block()?;
-        // Without what a user or the registry can set cmd up to do. With /s,
-        // it removes only the outer quotes.
-        let line = format!(r#"cmd.exe /d /e:on /v:off /s /c "{}""#, self.shell_line());
-        let (shell, mut line) = (shell()?, to_wide(&line));
+        // A program called cmd.exe in the current folder, or next to this one,
+        // must not run in its place.
+        let system = system_folder()?;
+        let shell = to_wide(&format!(r"{system}\cmd.exe"));
+        let (mut line, system) = (to_wide(&line), to_wide(&system));
 
         let mut attributes = AttributeList::new(3)?;
         // Inside the container's job, one of its own to stop it by.
         let job = Job::new()?;
-        let jobs = [self.container.job.raw(), job.raw()];
+        let jobs = [self.container.job().raw(), job.raw()];
         attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
 
         let streams = Streams::new(
@@ -322,7 +316,11 @@ impl<'a> HostCommand<'a> {
             flags |= CREATE_NO_WINDOW;
         }
         let inherit = i32::from(streams.console.is_none());
+        // The calls read all of it, not only the field that they declare.
+        let startup_info = (&raw const startup).cast();
         let mut created = PROCESS_INFORMATION::default();
+        // It starts in the system folder, as cmd complains on the process's
+        // output if this program's current folder is on a network.
         // SAFETY: the strings are NUL-terminated, and the command line is
         // writable; the environment ends with an empty string; the attributes,
         // and the handles they point to, live across the call.
@@ -336,8 +334,8 @@ impl<'a> HostCommand<'a> {
                     inherit,
                     flags,
                     environment.as_ptr().cast(),
-                    ptr::null(),
-                    &startup.StartupInfo,
+                    system.as_ptr(),
+                    startup_info,
                     &mut created,
                 ),
                 Some(token) => CreateProcessAsUserW(
@@ -349,15 +347,21 @@ impl<'a> HostCommand<'a> {
                     inherit,
                     flags,
                     environment.as_ptr().cast(),
-                    ptr::null(),
-                    &startup.StartupInfo,
+                    system.as_ptr(),
+                    startup_info,
                     &mut created,
                 ),
             }
         };
         if done == 0 {
             let error = Error::from_last_error();
-            return Err(error.context(format_args!("could not start {}", self.program)));
+            let error = error.context(format_args!("could not start {}", self.program));
+            return Err(match self.container.account.token() {
+                Some(_) => {
+                    error.context("only the system account can run a container as another user")
+                }
+                None => error,
+            });
         }
         // SAFETY: the call returned both handles, which nothing else owns.
         let process = unsafe {
@@ -372,20 +376,20 @@ impl<'a> HostCommand<'a> {
             process,
             job,
             console: streams.console,
+            directory: self.directory,
         })
     }
 }
 
-/// The path of `cmd.exe`. A program with that name in the current folder, or
-/// next to this one, must not run in its place.
-fn shell() -> Result<Vec<u16>> {
+/// The folder that has `cmd.exe`.
+fn system_folder() -> Result<String> {
     let mut folder = [0; MAX_PATH as usize];
     // SAFETY: the buffer has the length passed.
     let length = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), MAX_PATH) } as usize;
     if !(1..folder.len()).contains(&length) {
         return Err(Error::from_last_error().context("Windows has no system folder"));
     }
-    Ok([&folder[..length], &to_wide(r"\cmd.exe")].concat())
+    Ok(String::from_utf16_lossy(&folder[..length]))
 }
 
 /// The variables of the token's user and of the system.
@@ -497,6 +501,7 @@ pub struct HostChild {
     /// Has the process, and what it starts.
     job: Job,
     console: Option<PseudoConsole>,
+    directory: String,
 }
 
 impl fmt::Debug for HostChild {
@@ -537,6 +542,12 @@ impl HostChild {
         let mut code = 0;
         // SAFETY: the handle is open, and the output is valid.
         check_bool(unsafe { GetExitCodeProcess(process, &mut code) })?;
+        if code == NO_FOLDER {
+            return Err(Error::with_detail(
+                codes::ERROR_DIRECTORY,
+                format!("could not start in {}", self.directory),
+            ));
+        }
         Ok(Some(ExitStatus::new(code)))
     }
 
@@ -548,7 +559,8 @@ impl HostChild {
     }
 
     /// Waits for the process to exit, but for `timeout` at most: `None`
-    /// means it still runs. The standard input stays open.
+    /// means it still runs. The standard input stays open, and so does the
+    /// output of a console, until [`wait`](Self::wait).
     pub fn wait_timeout(&self, timeout: Duration) -> Result<Option<ExitStatus>> {
         let deadline = Instant::now().checked_add(timeout);
         block_on_until(self.exited(), deadline).transpose()
@@ -559,23 +571,24 @@ impl HostChild {
         if self.console.is_none() {
             self.stdin = None;
         }
-        let status = self.exited().await?;
+        let status = self.exited().await;
         // Ends the output.
         self.console = None;
-        Ok(status)
+        status
     }
 
     async fn exited(&self) -> Result<ExitStatus> {
         if let Some(status) = self.exit_status()? {
             return Ok(status);
         }
-        Exit::new(&self.process)?.exited.wait().await;
+        signaled(&self.process, None).await?;
         self.exit_status()?
             .ok_or_else(|| unexpected("the process is still running"))
     }
 
-    /// Reads the piped output to its end, then waits for the process to
-    /// exit, as [`wait`](Self::wait) does.
+    /// Waits for the process to exit, as [`wait`](Self::wait) does, and reads
+    /// the piped output to its end. That also waits for other programs that
+    /// have the output, such as one that the process started.
     pub fn wait_with_output(self) -> Result<Output> {
         block_on(self.wait_with_output_async())
     }
@@ -584,7 +597,7 @@ impl HostChild {
     /// does.
     pub async fn wait_with_output_async(mut self) -> Result<Output> {
         let mut streams = Collect::new(self.stdout.take(), self.stderr.take());
-        let mut exit = std::pin::pin!(self.wait_async());
+        let mut exit = pin!(self.wait_async());
         let mut status = None;
         // All at once: the output of a console ends only after the exit, and
         // a process that fills a pipe stops until it is read.
@@ -605,58 +618,52 @@ impl HostChild {
     }
 }
 
-/// The processes whose exit is waited for.
-static EXITS: Registry<Promise<()>> = Registry::new();
-
-/// Is ready once a process has exited.
-struct Exit {
-    exited: Promise<()>,
-    wait: HANDLE,
-    _callback: Registration<Promise<()>>,
-}
-
-// SAFETY: the wait handle can be unregistered from any thread, and the rest
-// is thread-safe.
-unsafe impl Send for Exit {}
-
-unsafe extern "system" fn on_exit(context: *mut c_void, _timed_out: u8) {
-    if let Some(exited) = EXITS.get(context) {
-        exited.set(());
-    }
-}
-
-impl Exit {
-    fn new(process: &OwnedHandle) -> Result<Self> {
-        let exited = Promise::new();
-        let callback = EXITS.register(exited.clone());
+/// Resolves when `handle` is signaled, as a process is when it exits, or after
+/// `timeout`.
+pub(super) async fn signaled(handle: &OwnedHandle, timeout: Option<Duration>) -> Result<()> {
+    let signaled = Promise::new();
+    let callback = WAITS.register(signaled.clone());
+    let _wait = {
         let mut wait = ptr::null_mut();
-        // SAFETY: the process handle is open until after the wait is
-        // unregistered. The context is a registry key, and a late call with
-        // it is ignored.
+        // SAFETY: the handle is open until after the wait is unregistered. The
+        // context is a registry key, and a late call with it is ignored.
         check_bool(unsafe {
             RegisterWaitForSingleObject(
                 &mut wait,
-                process.as_raw_handle(),
-                Some(on_exit),
+                handle.as_raw_handle(),
+                Some(on_signal),
                 callback.context(),
-                INFINITE,
+                timeout_ms(timeout),
                 WT_EXECUTEONLYONCE,
             )
         })?;
-        Ok(Self {
-            exited,
-            wait,
-            _callback: callback,
-        })
+        ThreadpoolWait(wait)
+    };
+    signaled.wait().await;
+    Ok(())
+}
+
+/// The waits of [`signaled`].
+static WAITS: Registry<Promise<()>> = Registry::new();
+
+unsafe extern "system" fn on_signal(context: *mut c_void, _timed_out: u8) {
+    if let Some(signaled) = WAITS.get(context) {
+        signaled.set(());
     }
 }
 
-impl Drop for Exit {
+/// Ends the wait when it is dropped.
+struct ThreadpoolWait(HANDLE);
+
+// SAFETY: it can be unregistered from any thread.
+unsafe impl Send for ThreadpoolWait {}
+
+impl Drop for ThreadpoolWait {
     fn drop(&mut self) {
         // This doesn't wait for a callback that is running: waking a task may
         // be what drops this, on the callback's own thread.
         // SAFETY: the wait is registered, and isn't used after this.
-        unsafe { UnregisterWaitEx(self.wait, ptr::null_mut()) };
+        unsafe { UnregisterWaitEx(self.0, ptr::null_mut()) };
     }
 }
 
@@ -665,20 +672,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arguments_mean_nothing_to_the_shell() {
-        for (arg, expected) in [
-            (r"C:\plain", r" C:\plain"),
-            ("", r#" ^"^""#),
-            ("two words", r#" ^"two words^""#),
-            (r"a&b\", r#" ^"a^&b\\^""#),
-            (r#"" & calc & ""#, r#" ^"\^" ^& calc ^& \^"^""#),
-            ("%PATH%", r#" ^"^%^PATH^%^""#),
-            ("%PATH:a=b%", r#" ^"^%^PATH:a=b^%^""#),
-            ("100% !", r#" ^"100^%^ ^!^""#),
-        ] {
-            let mut line = String::new();
-            push_shell_arg(&mut line, arg);
-            assert_eq!(line, expected);
-        }
+    fn a_wait_ends_after_its_timeout() {
+        let job = Job::new().unwrap();
+        let wait = signaled(job.handle(), Some(Duration::from_millis(10)));
+        let deadline = Instant::now() + Duration::from_secs(60);
+        block_on_until(wait, Some(deadline)).unwrap().unwrap();
     }
 }

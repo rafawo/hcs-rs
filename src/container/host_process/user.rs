@@ -10,14 +10,17 @@
 
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
-use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Foundation::{ERROR_NO_SUCH_ALIAS, HANDLE};
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_MEMBERS_INFO_3, NetApiBufferFree, NetLocalGroupAddMembers, NetLocalGroupGetInfo,
-    NetUserAdd, NetUserDel, UF_DONT_EXPIRE_PASSWD, UF_NORMAL_ACCOUNT, USER_INFO_1, USER_PRIV_USER,
+    LOCALGROUP_MEMBERS_INFO_3, NERR_GroupNotFound, NetApiBufferFree, NetLocalGroupAddMembers,
+    NetLocalGroupGetInfo, NetUserAdd, NetUserDel, UF_DONT_EXPIRE_PASSWD, UF_NORMAL_ACCOUNT,
+    USER_INFO_1, USER_PRIV_USER,
 };
 use windows_sys::Win32::Security::{
-    LOGON32_LOGON_INTERACTIVE, LOGON32_LOGON_SERVICE, LOGON32_PROVIDER_DEFAULT, LogonUserW,
-    TOKEN_QUERY,
+    GetTokenInformation, LOGON32_LOGON_INTERACTIVE, LOGON32_LOGON_SERVICE,
+    LOGON32_PROVIDER_DEFAULT, LogonUserW, TOKEN_DUPLICATE, TOKEN_ELEVATION_TYPE,
+    TOKEN_INFORMATION_CLASS, TOKEN_LINKED_TOKEN, TOKEN_QUERY, TokenElevationType,
+    TokenElevationTypeLimited, TokenLinkedToken,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winerror_rs::{Error, Result};
@@ -36,19 +39,23 @@ pub(super) struct Account {
     temporary: Option<String>,
 }
 
-fn is_local_group(name: &str) -> bool {
-    let Ok(name) = WideArg::new(name) else {
-        return false;
-    };
+fn is_local_group(name: &str) -> Result<bool> {
+    // An account in a domain.
+    if name.contains('\\') {
+        return Ok(false);
+    }
+    let name_arg = WideArg::new(name)?;
     let mut information = core::ptr::null_mut();
     // SAFETY: the name lives across the call, and the output is valid.
     let code =
-        unsafe { NetLocalGroupGetInfo(core::ptr::null(), name.as_ptr(), 1, &mut information) };
-    if code == 0 {
-        // SAFETY: the call allocated the buffer, which isn't used.
-        unsafe { NetApiBufferFree(information.cast()) };
+        unsafe { NetLocalGroupGetInfo(core::ptr::null(), name_arg.as_ptr(), 1, &mut information) };
+    if [NERR_GroupNotFound, ERROR_NO_SUCH_ALIAS].contains(&code) {
+        return Ok(false);
     }
-    code == 0
+    check_win32(code, || format!("could not look for the group {name}"))?;
+    // SAFETY: the call allocated the buffer, which isn't used.
+    unsafe { NetApiBufferFree(information.cast()) };
+    Ok(true)
 }
 
 fn log_on(name: &str, domain: &str, password: Option<&str>, kind: u32) -> Result<OwnedHandle> {
@@ -74,6 +81,35 @@ fn log_on(name: &str, domain: &str, password: Option<&str>, kind: u32) -> Result
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
+/// Reads the information `class` of a token, which `T` must be for.
+fn query<T: Default>(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> Result<T> {
+    let (mut information, mut size) = (T::default(), 0);
+    // SAFETY: the token is open, and the buffer is writable for the size that
+    // is passed with it.
+    check_bool(unsafe {
+        GetTokenInformation(
+            token.as_raw_handle(),
+            class,
+            (&raw mut information).cast(),
+            size_of::<T>() as u32,
+            &mut size,
+        )
+    })?;
+    Ok(information)
+}
+
+/// The token with all of the user's rights. With User Account Control, an
+/// administrator logs on with one that lacks them, and is linked to the other.
+fn full_token(token: OwnedHandle) -> Result<OwnedHandle> {
+    let kind: TOKEN_ELEVATION_TYPE = query(&token, TokenElevationType)?;
+    if kind != TokenElevationTypeLimited {
+        return Ok(token);
+    }
+    let linked: TOKEN_LINKED_TOKEN = query(&token, TokenLinkedToken)?;
+    // SAFETY: the call returned a new handle, which nothing else owns.
+    Ok(unsafe { OwnedHandle::from_raw_handle(linked.LinkedToken) })
+}
+
 impl Account {
     pub(super) fn open(user: Option<&str>) -> Result<Self> {
         let Some(user) = user else {
@@ -82,7 +118,7 @@ impl Account {
                 temporary: None,
             });
         };
-        if is_local_group(user) {
+        if is_local_group(user)? {
             return Self::temporary_member(user);
         }
         let (domain, name) = user.split_once('\\').unwrap_or((".", user));
@@ -91,8 +127,14 @@ impl Account {
         } else {
             LOGON32_LOGON_INTERACTIVE
         };
+        let token = log_on(name, domain, None, kind).map_err(|error| {
+            error.context(
+                "only the system account can run a container as another user, which must be \
+                 a local group or an account of NT AUTHORITY",
+            )
+        })?;
         Ok(Self {
-            token: Some(log_on(name, domain, None, kind)?),
+            token: Some(token),
             temporary: None,
         })
     }
@@ -105,9 +147,13 @@ impl Account {
         // Meets the usual rules for passwords, and nobody else gets it.
         let password = format!("Aa1!{}", Guid::new()?);
         let (mut name_wide, mut password_wide) = (to_wide(&name), to_wide(&password));
+        // For whoever finds the user after a crash.
+        let mut comment =
+            to_wide("Made by hcs-rs for a host-process container. Can be deleted if none runs.");
         let information = USER_INFO_1 {
             usri1_name: name_wide.as_mut_ptr(),
             usri1_password: password_wide.as_mut_ptr(),
+            usri1_comment: comment.as_mut_ptr(),
             usri1_priv: USER_PRIV_USER,
             usri1_flags: UF_NORMAL_ACCOUNT | UF_DONT_EXPIRE_PASSWD,
             ..USER_INFO_1::default()
@@ -144,8 +190,8 @@ impl Account {
             )
         };
         check_win32(code, || format!("could not add {name} to {group}"))?;
-        let kind = LOGON32_LOGON_INTERACTIVE;
-        account.token = Some(log_on(&name, ".", Some(&password), kind)?);
+        let token = log_on(&name, ".", Some(&password), LOGON32_LOGON_INTERACTIVE)?;
+        account.token = Some(full_token(token)?);
         Ok(account)
     }
 
@@ -160,8 +206,9 @@ impl Account {
             return work(token);
         }
         let mut token = core::ptr::null_mut();
+        let access = TOKEN_QUERY | TOKEN_DUPLICATE;
         // SAFETY: the pseudo handle needs no closing, and the output is valid.
-        check_bool(unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) })?;
+        check_bool(unsafe { OpenProcessToken(GetCurrentProcess(), access, &mut token) })?;
         // SAFETY: the call returned a new handle, which nothing else owns.
         let token = unsafe { OwnedHandle::from_raw_handle(token) };
         work(token.as_raw_handle())
