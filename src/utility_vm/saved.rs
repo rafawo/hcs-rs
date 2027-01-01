@@ -13,10 +13,13 @@ use std::sync::Arc;
 
 use winerror_rs::Result;
 
-use super::{UtilityVm, UtilityVmBuilder};
-use crate::computecore::{block_on, create_empty_runtime_state_file, grant_vm_access};
+use super::resources::make_savable;
+use super::{Access, UtilityVm, UtilityVmBuilder};
+use crate::computecore::{block_on, create_empty_runtime_state_file};
+use crate::container::system;
 use crate::json::{host_path, to_json};
 use crate::schema::options::{PauseNotification, PauseOptions, PauseReason, SaveOptions, SaveType};
+use crate::schema::responses::system::State;
 use crate::schema::virtual_machines::RestoreState;
 
 fn pause_options(reason: PauseReason) -> String {
@@ -26,27 +29,48 @@ fn pause_options(reason: PauseReason) -> String {
     })
 }
 
+/// Saved VMs and clones, which go on where another VM was paused, with the same
+/// programs, instead of booting.
+///
+/// Describe such a VM as the other one was at that moment. Only its ID and the
+/// paths on the host can differ:
+///
+/// - Add the disks and shares that were attached later with
+///   [`configure`](Self::configure), at the same controllers and LUNs and with
+///   the same names. It doesn't start without them. Call
+///   [`savable`](Self::savable) after that, which gives the shares the options
+///   that they had.
+/// - Give it its own copies of the disks that the guest can write to, made after
+///   the other VM was paused.
+/// - Detach networks before a VM is saved, and attach others to the new one when
+///   it runs.
+///
+/// Inside, all VMs that come from one are the same at first:
+///
+/// - **Random numbers:** Their kernels and programs can make the same keys,
+///   UUIDs and session IDs. So give each kernel random data from the host first,
+///   and only then start programs that make keys. Linux takes the data with the
+///   ioctls `RNDADDENTROPY` and `RNDRESEEDCRNG` of `/dev/random`.
+/// - **Names:** Linux guests have the same host name and `/etc/machine-id`.
 impl UtilityVmBuilder {
-    /// Leaves out what a VM can't be [saved](UtilityVm::save) with: the
-    /// device that shares the host's folders with Linux containers. A Windows
-    /// VM's own files are shared without the shortcuts that would tie it to
-    /// this host's memory.
+    /// Leaves out what a VM can't be [saved](UtilityVm::save) with.
+    ///
+    /// A Linux VM has no device for the host's folders then, so sharing one
+    /// fails. The shares of a Windows VM, also those that are attached later,
+    /// have no locks on files and no notifications about changes, and the
+    /// host's files aren't mapped into its memory.
+    /// [`smb_options`](super::ShareBuilder::smb_options) chooses otherwise.
     pub fn savable(mut self) -> Self {
         self.machine.devices.plan9 = None;
-        if let Some(smb) = &mut self.machine.devices.virtual_smb {
-            for share in &mut smb.shares {
-                share.options.no_locks = true;
-                share.options.pseudo_dirnotify = true;
-                share.options.no_directmap = true;
-            }
+        for share in self.own_shares() {
+            make_savable(&mut share.options);
         }
         self
     }
 
     /// Starts the VM from the state that [`UtilityVm::save`] wrote to `state`,
-    /// instead of booting it. Describe the VM as the saved one was; only its
-    /// ID and the paths can differ. Its disks must be as they were when it was
-    /// saved, so give each VM that starts from the same state copies of them.
+    /// instead of booting it. Several VMs can start from one file, and none
+    /// needs it once it runs.
     pub fn restored_from(mut self, state: &Path) -> Self {
         self.machine.restore_state = Some(RestoreState {
             save_state_file_path: host_path(state),
@@ -59,10 +83,8 @@ impl UtilityVmBuilder {
     /// Starts the VM as a clone of `template`, after
     /// [`UtilityVm::save_as_template`]. Clones share the template's memory
     /// until they change it. The template stays until its clones are gone,
-    /// even if it is dropped.
-    ///
-    /// Describe the VM as the template was, as for
-    /// [`restored_from`](Self::restored_from).
+    /// even if it is dropped. Only [`close`](UtilityVm::close) stops it at once.
+    /// Its clones go on then.
     pub fn cloned_from(mut self, template: &UtilityVm) -> Self {
         self.machine.restore_state = Some(RestoreState {
             template_system_id: template.id().to_owned(),
@@ -74,7 +96,7 @@ impl UtilityVmBuilder {
 }
 
 /// Pausing and saving. A VM that will be saved must be
-/// [`savable`](UtilityVmBuilder::savable).
+/// [`savable`](UtilityVmBuilder::savable). **Not tested** with containers in it.
 ///
 /// A program that talks to the agent itself gets a connection to that of a
 /// restored or cloned VM with
@@ -82,9 +104,29 @@ impl UtilityVmBuilder {
 impl UtilityVm {
     /// Stops the VM's processors. Its memory stays as it is.
     ///
+    /// Until it continues, the guest's agent can't answer. So attaching,
+    /// detaching and new commands fail with `HCS_E_INVALID_STATE`, and nobody
+    /// reaches the processes, as [`Child`](crate::container::Child) describes.
+    /// What is dropped meanwhile can stay in the VM until it stops.
+    ///
+    /// A Linux guest loses nothing of what its programs read and write. What is
+    /// written to a program in a Windows guest meanwhile is lost, and on Windows
+    /// Server 2022, so can be a part of what it writes at that moment. If a
+    /// program in a Windows guest ends at that moment, HCS may never report it.
+    /// [`Child::kill`](crate::container::Child::kill) finds out after the
+    /// resume, and ends the waiting.
+    ///
+    /// While a Linux VM with a container in it is paused, HCS can't list the
+    /// compute systems of this computer either. So
+    /// [`enumerate`](crate::computecore::ComputeSystem::enumerate) waits, in
+    /// every program.
+    ///
     /// Commands through HCS work again after [`resume`](Self::resume). A
     /// [`GuestConnection`](crate::guest::GuestConnection) stays open, and so do
     /// the streams of its processes. Other Hyper-V sockets to the VM close.
+    ///
+    /// Hyper-V corrects the guest's clock then. That of a Linux guest without
+    /// `chronyd` can stay a part of a second behind.
     pub fn pause(&self) -> Result<()> {
         block_on(self.pause_async())
     }
@@ -94,7 +136,7 @@ impl UtilityVm {
         self.system().pause_async(None).await
     }
 
-    /// Continues after [`pause`](Self::pause).
+    /// Continues after [`pause`](Self::pause), or after saving failed.
     pub fn resume(&self) -> Result<()> {
         block_on(self.resume_async())
     }
@@ -104,31 +146,42 @@ impl UtilityVm {
         self.system().resume_async(None).await
     }
 
-    /// Pauses the VM, and writes its memory and the state of its devices to
-    /// the new file `state`. [`close`](Self::close) it afterwards. A VM with
+    /// Pauses the VM, if it isn't yet, and writes its memory and the state of
+    /// its devices to the new file `state`. [`close`](Self::close) it
+    /// afterwards. A VM with
     /// [`restored_from`](UtilityVmBuilder::restored_from) continues from
     /// there.
+    ///
+    /// If this fails, there is no file, but the VM may be paused:
+    /// [`resume`](Self::resume) it, or try again.
     pub fn save(&self, state: &Path) -> Result<()> {
         block_on(self.save_async(state))
     }
 
-    /// Saves the VM as [`save`](Self::save) does.
+    /// Saves the VM as [`save`](Self::save) does. If the future is dropped, the
+    /// VM may be paused too, and the file may stay, and be incomplete.
     pub async fn save_async(&self, state: &Path) -> Result<()> {
         // The VM's own account writes it.
         create_empty_runtime_state_file(state)?;
-        grant_vm_access(self.id(), state)?;
-        self.save_with(
-            PauseReason::Save,
-            SaveOptions {
+        let saving = async {
+            let _access = Access::grant(self.id(), state)?;
+            let options = SaveOptions {
                 save_type: Some(SaveType::ToFile),
                 save_state_file_path: host_path(state),
-            },
-        )
-        .await
+            };
+            self.save_with(PauseReason::Save, options).await
+        };
+        saving.await.inspect_err(|_| {
+            let _ = std::fs::remove_file(state);
+        })
     }
 
     /// Pauses the VM for good, and makes it one that others can be
-    /// [cloned from](UtilityVmBuilder::cloned_from).
+    /// [cloned from](UtilityVmBuilder::cloned_from). Its memory can't be
+    /// [reserved](UtilityVmBuilder::reserve_memory).
+    ///
+    /// If this fails, the VM may be paused all the same:
+    /// [`resume`](Self::resume) it, or try again.
     pub fn save_as_template(&self) -> Result<()> {
         block_on(self.save_as_template_async())
     }
@@ -147,8 +200,12 @@ impl UtilityVm {
     }
 
     async fn save_with(&self, reason: PauseReason, options: SaveOptions) -> Result<()> {
-        let system = self.system();
-        system.pause_async(Some(&pause_options(reason))).await?;
-        system.save_async(Some(&to_json(&options))).await
+        let state = system::properties(self.system(), None).await?.state;
+        // HCS refuses to pause a VM twice.
+        if state != Some(State::Paused) {
+            let options = pause_options(reason);
+            self.system().pause_async(Some(&options)).await?;
+        }
+        self.system().save_async(Some(&to_json(&options))).await
     }
 }

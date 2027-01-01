@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 use winerror_rs::{Error, Result, codes};
 
-use super::{Key, Resources, Undo, guest_request, image_share, in_guest, on_host};
+use super::{Key, Resources, Undo, image_share, in_guest, on_host};
 use crate::error::{invalid, io_error};
 use crate::json::{host_path, to_value};
 use crate::schema::common::resources::{Layer, PathType};
@@ -31,12 +31,6 @@ use crate::utility_vm::{Guest, SCSI_CONTROLLERS};
 /// How many disks a SCSI controller takes.
 const DISKS_PER_CONTROLLER: u32 = 64;
 
-/// Where guests mount disks. The disk's place follows.
-const WINDOWS_DISKS: &str = r"C:\mounts\scsi\m";
-const LINUX_LAYERS: &str = "/run/hcs-rs/layer";
-const LINUX_SCRATCH: &str = "/run/hcs-rs/scratch";
-const LINUX_DRIVERS: &str = "/run/hcs-rs/drivers";
-const LINUX_DISKS: &str = "/run/hcs-rs/disk";
 /// Where a Linux guest mounts persistent memory. The device follows.
 const LINUX_PMEM: &str = "/run/hcs-rs/pmem";
 
@@ -56,11 +50,15 @@ impl DiskSlot {
         format!("VirtualMachine/Devices/Scsi/{controller}/Attachments/{lun}")
     }
 
-    /// A path in the guest that no other disk gets.
-    fn folder(self, prefix: &str) -> String {
-        match self.controller {
-            0 => format!("{prefix}{}", self.lun),
-            controller => format!("{prefix}{controller}-{}", self.lun),
+    /// A folder in the guest that no other disk gets. The agent of a
+    /// confidential Linux VM allows no others: a disk that it can write to has
+    /// to be where a container with an ID of 64 digits has its own.
+    fn folder(self, guest: Guest, read_only: bool) -> String {
+        let number = u32::from(self.controller) * DISKS_PER_CONTROLLER + self.lun;
+        match (guest, read_only) {
+            (Guest::Windows, _) => format!(r"C:\mounts\scsi\m{number}"),
+            (Guest::Linux, true) => format!("/run/mounts/scsi/m{number}"),
+            (Guest::Linux, false) => format!("/run/gcs/c/{number:064x}"),
         }
     }
 }
@@ -163,14 +161,39 @@ impl Pmem {
 /// How to attach a disk. What is `None` is picked.
 #[derive(Debug, Clone, Default)]
 pub(in crate::utility_vm) struct DiskOptions {
+    /// The disk, for HCS.
+    pub(in crate::utility_vm) attachment: Attachment,
     pub(in crate::utility_vm) controller: Option<u8>,
     pub(in crate::utility_vm) lun: Option<u32>,
-    pub(in crate::utility_vm) read_only: bool,
     pub(in crate::utility_vm) guest_path: Option<String>,
     /// Leaves the disk for programs in the guest to mount.
     pub(in crate::utility_vm) unmounted: bool,
     /// Has a Linux guest make an ext4 file system on a disk without one.
     pub(in crate::utility_vm) format: bool,
+    /// Has a Linux guest encrypt the disk, and format it in any case.
+    pub(in crate::utility_vm) encrypted: bool,
+}
+
+impl DiskOptions {
+    pub(in crate::utility_vm) fn new(disk: &Path) -> Self {
+        Self {
+            attachment: Attachment {
+                path: host_path(disk),
+                ..Attachment::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    fn read_only(disk: &Path) -> Self {
+        let mut options = Self::new(disk);
+        options.attachment.read_only = true;
+        options
+    }
+
+    fn path(&self) -> &Path {
+        Path::new(&self.attachment.path)
+    }
 }
 
 /// How to attach a layer as persistent memory. What is `None` is picked.
@@ -185,23 +208,27 @@ impl Resources {
     /// guest if it is mounted.
     pub(in crate::utility_vm) async fn attach_disk(
         &mut self,
-        path: &Path,
         options: &DiskOptions,
     ) -> Result<(DiskSlot, Option<String>)> {
-        let key = Key::host(path);
+        if options.unmounted && (options.guest_path.is_some() || options.format) {
+            return Err(invalid(
+                "a disk that the guest doesn't mount has no path there, and isn't formatted",
+            ));
+        }
+        if options.format && self.machine.guest == Guest::Windows {
+            return Err(invalid("only a Linux guest makes a file system on a disk"));
+        }
+        let key = Key::host(options.path());
         self.start_attaching(&key).await?;
-        let first = self.undo.len();
         let attached = if options.unmounted {
-            (self.add_disk(path, options).await?, None)
+            let slot = self.take_slot(options)?;
+            self.add_disk(slot, options).await?;
+            (slot, None)
         } else {
-            let prefix = match self.machine.guest {
-                Guest::Windows => WINDOWS_DISKS,
-                Guest::Linux => LINUX_DISKS,
-            };
-            let (slot, mount) = self.mount_disk(path, options, prefix).await?;
+            let (slot, mount) = self.mount_disk(options).await?;
             (slot, Some(mount))
         };
-        self.finish_sharing(&key, first, attached.1.clone());
+        self.finish_sharing(&key, attached.1.clone());
         Ok(attached)
     }
 
@@ -214,7 +241,6 @@ impl Resources {
     ) -> Result<(u8, String)> {
         let key = Key::host(path);
         self.start_attaching(&key).await?;
-        let first = self.undo.len();
         let attached = self.mount_pmem(path, options).await?.ok_or_else(|| {
             let what = match options.device {
                 Some(device) => format!("the device {device}"),
@@ -226,29 +252,33 @@ impl Resources {
             );
             Error::with_detail(codes::ERROR_NO_MORE_ITEMS, detail)
         })?;
-        self.finish_sharing(&key, first, Some(attached.1.clone()));
+        self.finish_sharing(&key, Some(attached.1.clone()));
         Ok(attached)
     }
 
-    async fn add_disk(&mut self, path: &Path, options: &DiskOptions) -> Result<DiskSlot> {
-        let (slot, used_before) = {
-            let disks = &mut self.machine.devices().disks;
-            let slot = disks.take(options.controller, options.lun)?;
-            (slot, disks.used_before.contains(&slot))
+    fn take_slot(&mut self, options: &DiskOptions) -> Result<DiskSlot> {
+        let slot = self
+            .machine
+            .devices()
+            .disks
+            .take(options.controller, options.lun)?;
+        self.current().undo.push(Undo::Disk(slot));
+        Ok(slot)
+    }
+
+    async fn add_disk(&mut self, slot: DiskSlot, options: &DiskOptions) -> Result<()> {
+        let agent = match self.machine.require_agent() {
+            // Without one, the caller looks after the guest.
+            Err(_) if options.unmounted => false,
+            result => result.map(|()| true)?,
         };
-        self.undo.push(Undo::Disk(slot));
-        self.grant_access(path)?;
-        let attachment = Attachment {
-            path: host_path(path),
-            read_only: options.read_only,
-            ..Attachment::default()
-        };
+        self.grant_access(options.path())?;
         let resource = slot.resource_path();
-        let add = on_host(ModifyRequestType::Add, &resource, to_value(&attachment));
+        let attachment = to_value(&options.attachment);
+        let add = on_host(ModifyRequestType::Add, &resource, attachment);
         let remove = on_host(ModifyRequestType::Remove, &resource, Value::Null);
-        if self.machine.guest == Guest::Windows {
-            self.change(&add, [remove]).await?;
-            return Ok(slot);
+        if self.machine.guest == Guest::Windows || !agent {
+            return self.change(&add, [remove]).await;
         }
 
         // Linux looks for disks in its own time, and doesn't always notice that
@@ -266,23 +296,17 @@ impl Resources {
             ModifyResourceType::SCSIDevice,
             place,
         );
-        if used_before {
+        if self.machine.devices().disks.used_before.contains(&slot) {
             // It can have found the last one again, between that and its removal.
             // If this fails, what needs the guest next says why.
-            let _ = self.modify(&unplug).await;
+            let _ = self.change(&unplug, []).await;
         }
-        self.change(&add, [remove, unplug, find]).await?;
-        Ok(slot)
+        self.change(&add, [remove, unplug, find]).await
     }
 
-    /// Attaches a disk and has the guest mount it, in a folder that starts
-    /// with `prefix` unless the options have one.
-    async fn mount_disk(
-        &mut self,
-        path: &Path,
-        options: &DiskOptions,
-        prefix: &str,
-    ) -> Result<(DiskSlot, String)> {
+    /// Attaches a disk and has the guest mount it. Returns where, and its
+    /// path in the guest.
+    async fn mount_disk(&mut self, options: &DiskOptions) -> Result<(DiskSlot, String)> {
         let mut options = options.clone();
         if self.machine.guest == Guest::Windows {
             // Its agent finds disks by LUN only.
@@ -291,8 +315,12 @@ impl Resources {
             }
             options.controller = Some(0);
         }
-        let slot = self.add_disk(path, &options).await?;
-        let mount = options.guest_path.unwrap_or_else(|| slot.folder(prefix));
+        let slot = self.take_slot(&options)?;
+        let read_only = options.attachment.read_only;
+        let mount = options.guest_path.clone();
+        let mount = mount.unwrap_or_else(|| slot.folder(self.machine.guest, read_only));
+        self.take_folder(&mount)?;
+        self.add_disk(slot, &options).await?;
         let (settings, removal) = match self.machine.guest {
             Guest::Windows => {
                 let settings = json!({ "ContainerPath": mount, "Lun": slot.lun });
@@ -303,12 +331,19 @@ impl Resources {
                     "MountPath": mount,
                     "Controller": slot.controller,
                     "Lun": slot.lun,
-                    "ReadOnly": options.read_only,
+                    "ReadOnly": read_only,
+                    "Encrypted": options.encrypted,
                 });
                 let mut settings = removal.clone();
+                if read_only {
+                    // The agent of a confidential VM refuses the disk without.
+                    settings["Options"] = json!(["ro"]);
+                }
                 if options.format {
                     settings["EnsureFilesystem"] = true.into();
-                    settings["Filesystem"] = "ext4".into();
+                    // hcsshim never puts ext4 on an encrypted disk.
+                    let filesystem = if options.encrypted { "xfs" } else { "ext4" };
+                    settings["Filesystem"] = filesystem.into();
                 }
                 (settings, removal)
             }
@@ -325,6 +360,7 @@ impl Resources {
         path: &Path,
         options: &PmemOptions,
     ) -> Result<Option<(u8, String)>> {
+        self.machine.require_agent()?;
         let size = std::fs::metadata(path)
             .map_err(|error| io_error(error, format!("could not open {}", path.display())))?
             .len();
@@ -332,19 +368,16 @@ impl Resources {
         let Some(device) = device else {
             return Ok(None);
         };
-        self.undo.push(Undo::Pmem(device));
-        self.grant_access(path)?;
-        let vhdx = path
-            .extension()
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"));
+        self.current().undo.push(Undo::Pmem(device));
         let mount = match &options.guest_path {
             Some(path) => path.clone(),
             None => format!("{LINUX_PMEM}{device}"),
         };
-        let in_guest = |request_type| {
-            let settings = json!({ "DeviceNumber": device, "MountPath": mount });
-            guest_request(request_type, ModifyResourceType::VPMemDevice, settings)
-        };
+        self.take_folder(&mount)?;
+        self.grant_access(path)?;
+        let vhdx = path
+            .extension()
+            .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"));
         let resource = format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}");
         let settings = VirtualPMemDevice {
             host_path: host_path(path),
@@ -355,11 +388,11 @@ impl Resources {
             },
             ..VirtualPMemDevice::default()
         };
-        let mut add = on_host(ModifyRequestType::Add, &resource, to_value(&settings));
-        add.guest_request = in_guest(ModifyRequestType::Add);
-        let mut remove = on_host(ModifyRequestType::Remove, &resource, Value::Null);
-        remove.guest_request = in_guest(ModifyRequestType::Remove);
-        self.change(&add, [remove]).await?;
+        self.add(&resource, to_value(&settings), Value::Null)
+            .await?;
+        let settings = json!({ "DeviceNumber": device, "MountPath": mount });
+        self.add_in_guest(ModifyResourceType::VPMemDevice, settings.clone(), settings)
+            .await?;
         Ok(Some((device, mount)))
     }
 
@@ -369,11 +402,7 @@ impl Resources {
         if let Some(path) = self.use_attached(disk).await? {
             return Ok(path);
         }
-        let options = DiskOptions {
-            read_only: true,
-            ..DiskOptions::default()
-        };
-        let (_, path) = self.mount_disk(disk, &options, LINUX_DRIVERS).await?;
+        let (_, path) = self.mount_disk(&DiskOptions::read_only(disk)).await?;
         Ok(path)
     }
 
@@ -384,6 +413,9 @@ impl Resources {
         sandbox: &Sandbox,
         layers: &LayerData,
     ) -> Result<(Vec<Layer>, String)> {
+        self.machine.require_hcs()?;
+        let first = self.added.len();
+        self.claim_scratch(sandbox.vhd()).await?;
         let mut guest_layers = Vec::new();
         for layer in &layers.layers {
             let path = self
@@ -398,13 +430,9 @@ impl Resources {
         }
         let root = match self.use_attached(sandbox.vhd()).await? {
             Some(path) => path,
-            None => {
-                let options = DiskOptions::default();
-                self.mount_disk(sandbox.vhd(), &options, WINDOWS_DISKS)
-                    .await?
-                    .1
-            }
+            None => self.mount_disk(&DiskOptions::new(sandbox.vhd())).await?.1,
         };
+        self.begin_root(first, &root);
         self.add_in_guest(
             ModifyResourceType::CombinedLayers,
             json!({ "ContainerRootPath": root, "Layers": to_value(&guest_layers) }),
@@ -418,19 +446,12 @@ impl Resources {
     /// Returns its path there.
     async fn linux_layer(&mut self, layer: &Path) -> Result<String> {
         let key = Key::host(layer);
-        if self.start_sharing(&key).await {
-            let first = self.undo.len();
+        if self.start_sharing(&key).await? {
             let path = match self.mount_pmem(layer, &PmemOptions::default()).await? {
                 Some((_, path)) => path,
-                None => {
-                    let options = DiskOptions {
-                        read_only: true,
-                        ..DiskOptions::default()
-                    };
-                    self.mount_disk(layer, &options, LINUX_LAYERS).await?.1
-                }
+                None => self.mount_disk(&DiskOptions::read_only(layer)).await?.1,
             };
-            self.finish_sharing(&key, first, Some(path));
+            self.finish_sharing(&key, Some(path));
         }
         self.shared_path(&key)
     }
@@ -445,6 +466,9 @@ impl Resources {
         layers: &[PathBuf],
         root: Option<String>,
     ) -> Result<String> {
+        self.machine.require_hcs()?;
+        let first = self.added.len();
+        self.claim_scratch(scratch).await?;
         let mut mounted = Vec::new();
         // The guest wants the top layer first.
         for layer in layers.iter().rev() {
@@ -460,15 +484,28 @@ impl Resources {
             None => {
                 let options = DiskOptions {
                     format: true,
-                    ..DiskOptions::default()
+                    ..DiskOptions::new(scratch)
                 };
-                self.mount_disk(scratch, &options, LINUX_SCRATCH).await?.1
+                self.mount_disk(&options).await?.1
             }
         };
         // The agent deletes a container's bundle, with what is in it, so the
         // root and the disk with the changes are not there.
-        let root = root.unwrap_or_else(|| format!("{scratch}/rootfs"));
-        self.add_in_guest(
+        let root = match &root {
+            Some(root) => root.trim_end_matches('/').to_owned(),
+            None => format!("{scratch}/rootfs"),
+        };
+        // The agent also mounts a folder of the disk over the one that the root
+        // is in, unless the disk is in there, and never unmounts that.
+        let folder = root.rsplit_once('/').map_or("", |(folder, _)| folder);
+        let folder = (!Path::new(&scratch).starts_with(folder)).then_some(folder);
+        let mounts: Vec<_> = folder.into_iter().chain([root.as_str()]).collect();
+        self.begin_root(first, &root);
+        for mount in &mounts {
+            self.take_folder(mount)?;
+        }
+        let add = in_guest(
+            ModifyRequestType::Add,
             ModifyResourceType::CombinedLayers,
             json!({
                 "ContainerID": id,
@@ -476,10 +513,34 @@ impl Resources {
                 "Layers": mounted,
                 "ScratchPath": scratch,
             }),
-            json!({ "ContainerRootPath": root }),
-        )
-        .await?;
+        );
+        let remove = mounts.iter().map(|mount| {
+            in_guest(
+                ModifyRequestType::Remove,
+                ModifyResourceType::CombinedLayers,
+                json!({ "ContainerRootPath": mount }),
+            )
+        });
+        self.change(&add, remove).await?;
         Ok(root)
+    }
+
+    /// Makes sure that no other container has its changes on `disk`.
+    async fn claim_scratch(&mut self, disk: &Path) -> Result<()> {
+        let key = Key::scratch(disk);
+        self.start_attaching(&key).await?;
+        self.finish_sharing(&key, None);
+        Ok(())
+    }
+
+    /// Starts to make the file system of a container at `root`. It needs
+    /// everything that was added since `first`: its layers and its disk.
+    fn begin_root(&mut self, first: usize, root: &str) {
+        let needs = self.added.len() - first;
+        self.begin(format!(
+            "the container's file system {root}, with its layers and disk,"
+        ));
+        self.current().needs = needs;
     }
 }
 
@@ -511,6 +572,17 @@ mod tests {
         assert!(disks.take(None, Some(DISKS_PER_CONTROLLER)).is_err());
         disks.free(slot(0, 2));
         assert_eq!(disks.take(Some(0), Some(2)).unwrap(), slot(0, 2));
+    }
+
+    #[test]
+    fn folders_are_those_that_policies_allow() {
+        let last = slot(3, 63);
+        assert_eq!(last.folder(Guest::Windows, true), r"C:\mounts\scsi\m255");
+        assert_eq!(last.folder(Guest::Linux, true), "/run/mounts/scsi/m255");
+        let writable = last.folder(Guest::Linux, false);
+        let id = writable.strip_prefix("/run/gcs/c/").unwrap();
+        assert_eq!(id.len(), 64);
+        assert_eq!(id.trim_start_matches('0'), "ff");
     }
 
     #[test]

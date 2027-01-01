@@ -47,7 +47,7 @@ use core::future::pending;
 use core::pin::Pin;
 use std::io::{self, Read};
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -77,7 +77,7 @@ use crate::schema::virtual_machines::resources::{
     HvSocketAddress, SystemTime, TimeZoneInformation,
 };
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream};
-use crate::sync::race;
+use crate::sync::{lock, race};
 #[cfg(feature = "confidential")]
 use crate::utility_vm::confidential::{SecurityPolicy, fragment_request};
 use crate::utility_vm::{Guest, UtilityVm};
@@ -122,6 +122,8 @@ pub struct GuestListener {
     entropy: Option<HvSocketListener>,
     /// Only what waits for the VM's exit keeps its handle open.
     system: Weak<ComputeSystem>,
+    /// Gets what this accepts.
+    last: Arc<LastConnection>,
     time_zone: Option<TimeZoneInformation>,
 }
 
@@ -352,6 +354,7 @@ impl GuestListener {
             agent: Incoming::new(addr, os)?,
             entropy: None,
             system: Arc::downgrade(&vm.machine.system),
+            last: Arc::clone(&vm.machine.agent),
             time_zone: None,
         })
     }
@@ -420,7 +423,9 @@ impl GuestListener {
             }
             pending().await
         };
-        race(stopped, race(entropy, self.agent.connected(config))).await
+        let guest = race(stopped, race(entropy, self.agent.connected(config))).await?;
+        self.last.set(&guest);
+        Ok(guest)
     }
 }
 
@@ -465,6 +470,9 @@ struct Inner {
 /// of one connects only once, and Windows crashes when that connection ends, so
 /// keep a clone for as long as the VM runs.
 ///
+/// [`UtilityVm::disk`] and the methods like it use the last connection that was
+/// accepted, and don't keep it open.
+///
 /// Requests have no timeout. In async code, a runtime's timeout can drop the
 /// future of one. The guest still does what it was asked to. In blocking code,
 /// [`close`](Self::close) ends them from another thread.
@@ -480,6 +488,37 @@ impl fmt::Debug for GuestConnection {
             .field("vm_id", &self.inner.vm_id)
             .field("capabilities", &self.capabilities)
             .finish_non_exhaustive()
+    }
+}
+
+/// The connection that a VM's agent made last, for what the crate itself asks
+/// the agent. This doesn't keep it open.
+#[derive(Debug, Default)]
+pub(crate) struct LastConnection(Mutex<Option<(Weak<Inner>, Arc<GuestCapabilities>)>>);
+
+impl LastConnection {
+    fn set(&self, guest: &GuestConnection) {
+        let inner = Arc::downgrade(&guest.inner);
+        *lock(&self.0) = Some((inner, Arc::clone(&guest.capabilities)));
+    }
+
+    /// Fails if there is none, or if it has closed.
+    pub(crate) fn get(&self) -> Result<GuestConnection> {
+        let last = lock(&self.0).clone();
+        let guest = last.and_then(|(inner, capabilities)| {
+            let inner = inner.upgrade()?;
+            Some(GuestConnection {
+                inner,
+                capabilities,
+            })
+        });
+        let guest = guest.ok_or_else(|| {
+            let detail = "the guest's agent is needed for this, and the VM has no open \
+                          `GuestConnection`: accept one with a `GuestListener`, and keep it";
+            Error::with_detail(codes::HCS_E_CONNECTION_CLOSED, detail)
+        })?;
+        guest.inner.bridge.check()?;
+        Ok(guest)
     }
 }
 
@@ -550,7 +589,13 @@ impl GuestConnection {
 
     /// Asks for a change as [`modify`](Self::modify) does.
     pub async fn modify_async(&self, request: &Value) -> Result<()> {
-        self.inner.modify(VM, request).await
+        self.start_modify(request).await
+    }
+
+    /// Asks for a change now. Only the answer comes later, and waiting for it
+    /// doesn't keep the connection open.
+    pub(crate) fn start_modify(&self, request: &Value) -> impl Future<Output = Result<()>> + use<> {
+        self.inner.modify(VM, request)
     }
 
     /// Sends a request that this crate has no method for, and returns the
@@ -711,9 +756,11 @@ impl GuestConnection {
 }
 
 impl Inner {
-    async fn modify(&self, id: &str, request: &Value) -> Result<()> {
+    /// Asks for a change now, and returns the answer, which comes later.
+    fn modify(&self, id: &str, request: &Value) -> impl Future<Output = Result<()>> + use<> {
         let request = json!({ "Request": request });
-        self.bridge.call(Call::MODIFY, id, request).await.map(drop)
+        let asked = self.bridge.send(Call::MODIFY, id, request);
+        async { asked?.wait().await.map(drop) }
     }
 }
 

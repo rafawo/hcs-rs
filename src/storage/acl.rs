@@ -63,7 +63,7 @@ impl VmAccess {
 /// unlike `HcsGrantVmGroupAccess` (see
 /// [`computecore::grant_vm_group_access`](crate::computecore::grant_vm_group_access)).
 pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
-    update(path, GRANT_ACCESS, access.mask())
+    update(path, VM_GROUP_SID, GRANT_ACCESS, access.mask())
 }
 
 /// Takes back what [`grant_vm_group_access`] gave to VMs on `path`: removes the
@@ -71,12 +71,12 @@ pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
 /// inherits from its folder, without an error, so revoke access where it was
 /// granted.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
-    update(path, REVOKE_ACCESS, 0)
+    update(path, VM_GROUP_SID, REVOKE_ACCESS, 0)
 }
 
 /// The DACL of `path`, which points into the descriptor that comes with it.
 /// It is null if `path` has none.
-fn dacl(path: &Path) -> Result<(*mut ACL, LocalMem<c_void>)> {
+pub(crate) fn dacl(path: &Path) -> Result<(*mut ACL, LocalMem<c_void>)> {
     let name = WideArg::path(path)?;
     let mut dacl = ptr::null_mut();
     let mut descriptor = LocalMem::<c_void>::null();
@@ -119,8 +119,9 @@ fn set_dacl(path: &Path, dacl: *const ACL) -> Result<()> {
     })
 }
 
-fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
-    let sid_text = wide::to_wide(VM_GROUP_SID);
+/// Changes the entries for `sid` in the DACL of `path`.
+pub(crate) fn update(path: &Path, sid: &str, mode: ACCESS_MODE, mask: u32) -> Result<()> {
+    let sid_text = wide::to_wide(sid);
     let mut sid = LocalMem::<c_void>::null();
     // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
     check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), sid.as_out_ptr()) })?;

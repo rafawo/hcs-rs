@@ -9,24 +9,24 @@
 //! Attaching disks, layers, folders and networks to a VM where the caller
 //! wants them.
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use winerror_rs::Result;
 
-use super::resources::{DiskOptions, DiskSlot, PmemOptions, ShareOptions};
+use super::resources::{Addition, DiskOptions, DiskSlot, PmemOptions, ShareOptions, image_share};
 use super::{Resources, UtilityVm};
 use crate::Guid;
 use crate::computecore::block_on;
-use crate::schema::virtual_machines::resources::storage::VirtualSmbShareOptions;
+use crate::schema::virtual_machines::resources::storage::{Attachment, VirtualSmbShareOptions};
 
 /// Creating a container in a VM attaches what it needs, and picks where.
 /// These choose that instead: attach the container's disks, layers, folders
 /// or network first, and it uses them where they are.
 impl UtilityVm {
     /// Attaches the VHD or VHDX at `path` to the running VM: a container's
-    /// disk, a Linux layer, or any other.
+    /// disk, a Linux layer, or any other. Containers can share a layer, but
+    /// each needs a disk of its own for its changes.
     ///
     /// ```no_run
     /// # fn main() -> hcs_rs::Result<()> {
@@ -47,8 +47,7 @@ impl UtilityVm {
     pub fn disk(&self, path: &Path) -> DiskBuilder<'_> {
         DiskBuilder {
             vm: self,
-            path: path.to_owned(),
-            options: DiskOptions::default(),
+            options: DiskOptions::new(path),
         }
     }
 
@@ -81,7 +80,7 @@ impl UtilityVm {
             vm: self,
             namespace,
             guest_namespace: None,
-            adapters: HashMap::new(),
+            adapters: Vec::new(),
         }
     }
 
@@ -94,10 +93,11 @@ impl UtilityVm {
 /// call [`detach`](Self::detach) to see them. If containers use it, it stays
 /// until the last of them is closed.
 ///
-/// It keeps the VM running, as a container in it does.
+/// Until it is detached, it keeps the VM running, as a container in it does.
 #[derive(Debug)]
+#[must_use = "dropping it detaches it from the VM"]
 pub struct AttachedDevice {
-    resources: Resources,
+    resources: Addition,
     slot: Option<DiskSlot>,
     pmem_device: Option<u8>,
     guest_path: Option<String>,
@@ -106,7 +106,7 @@ pub struct AttachedDevice {
 impl AttachedDevice {
     fn new(resources: Resources) -> Self {
         Self {
-            resources,
+            resources: resources.into(),
             slot: None,
             pmem_device: None,
             guest_path: None,
@@ -130,13 +130,18 @@ impl AttachedDevice {
     }
 
     /// Detaches it, or leaves that to the containers that use it.
-    pub fn detach(self) -> Result<()> {
+    ///
+    /// This fails if the guest can't let go of it, such as of a disk with a
+    /// file that a program has open. It stays attached then, and can be
+    /// detached later.
+    pub fn detach(&mut self) -> Result<()> {
         block_on(self.detach_async())
     }
 
-    /// Detaches it as [`detach`](Self::detach) does.
-    pub async fn detach_async(mut self) -> Result<()> {
-        self.resources.release().await
+    /// Detaches it as [`detach`](Self::detach) does. If the future is dropped,
+    /// call it again.
+    pub async fn detach_async(&mut self) -> Result<()> {
+        self.resources.remove().await
     }
 }
 
@@ -145,7 +150,6 @@ impl AttachedDevice {
 #[must_use = "a builder does nothing until `attach` is called"]
 pub struct DiskBuilder<'a> {
     vm: &'a UtilityVm,
-    path: PathBuf,
     options: DiskOptions,
 }
 
@@ -165,13 +169,18 @@ impl DiskBuilder<'_> {
     }
 
     /// The folder where the guest mounts the disk. What is picked otherwise
-    /// is in `C:\mounts\scsi` or `/run/hcs-rs`.
+    /// is in `C:\mounts\scsi`, in `/run/mounts/scsi`, or in `/run/gcs/c` for a
+    /// disk that a Linux guest can write to.
+    ///
+    /// Choose one that doesn't exist. A Linux guest makes it, and deletes it
+    /// with everything in it when the disk is detached.
     pub fn guest_path(mut self, path: &str) -> Self {
         self.options.guest_path = Some(path.to_owned());
         self
     }
 
-    /// Doesn't have the guest mount the disk. A container can't use it then.
+    /// Doesn't have the guest mount the disk, so it has no path there and
+    /// can't be [formatted](Self::format). A container can't use it then.
     pub fn unmounted(mut self) -> Self {
         self.options.unmounted = true;
         self
@@ -180,7 +189,7 @@ impl DiskBuilder<'_> {
     /// Lets the VM read the disk only, as for a layer that other VMs or
     /// containers use.
     pub fn read_only(mut self) -> Self {
-        self.options.read_only = true;
+        self.options.attachment.read_only = true;
         self
     }
 
@@ -192,6 +201,31 @@ impl DiskBuilder<'_> {
         self
     }
 
+    /// Has a Linux guest encrypt the disk with a new key each time, and make an
+    /// XFS file system on it. This **erases** the disk, and nobody can read it
+    /// any more once it is detached.
+    ///
+    /// It is for what a container in a [confidential] VM writes, which the host
+    /// must not see. The guest needs `cryptsetup` and `mkfs.xfs`. **Not
+    /// tested.**
+    ///
+    /// [confidential]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/utility_vm/confidential/index.html
+    pub fn encrypted(mut self) -> Self {
+        self.options.encrypted = true;
+        self.format()
+    }
+
+    /// Changes what HCS gets for the disk, for what the other methods don't
+    /// cover, such as how the host caches it.
+    ///
+    /// A physical disk of the host has the type
+    /// [`PassThru`](crate::schema::virtual_machines::resources::storage::AttachmentType::PassThru)
+    /// and a path such as `\\.\PHYSICALDRIVE2`. **Not tested.**
+    pub fn configure(mut self, change: impl FnOnce(&mut Attachment)) -> Self {
+        change(&mut self.options.attachment);
+        self
+    }
+
     /// Attaches the disk.
     pub fn attach(self) -> Result<AttachedDevice> {
         block_on(self.attach_async())
@@ -200,7 +234,7 @@ impl DiskBuilder<'_> {
     /// Attaches the disk as [`attach`](Self::attach) does.
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
-        let (slot, guest_path) = resources.attach_disk(&self.path, &self.options).await?;
+        let (slot, guest_path) = resources.attach_disk(&self.options).await?;
         Ok(AttachedDevice {
             slot: Some(slot),
             guest_path,
@@ -226,7 +260,8 @@ impl PmemBuilder<'_> {
         self
     }
 
-    /// The folder where the guest mounts the layer.
+    /// The folder where the guest mounts the layer. Choose one that doesn't
+    /// exist, as for [a disk](DiskBuilder::guest_path).
     pub fn guest_path(mut self, path: &str) -> Self {
         self.options.guest_path = Some(path.to_owned());
         self
@@ -267,8 +302,11 @@ impl ShareBuilder<'_> {
         self
     }
 
-    /// The folder where a Linux guest mounts the share. If a file is shared,
-    /// it is in there.
+    /// The folder where the guest has the share. If a file is shared, it is in
+    /// there.
+    ///
+    /// Choose one that doesn't exist, as for [a disk](DiskBuilder::guest_path).
+    /// A Windows guest leaves it behind, empty.
     pub fn guest_path(mut self, path: &str) -> Self {
         self.options.guest_path = Some(path.to_owned());
         self
@@ -280,14 +318,18 @@ impl ShareBuilder<'_> {
         self
     }
 
-    /// Shares a Windows image's layer: read-only, and whatever the access
-    /// lists of its files say.
+    /// Shares a Windows image's layer with a Windows guest: read-only, and
+    /// whatever the access lists of its files say.
     pub fn image_layer(self) -> Self {
-        self.smb_options(super::resources::image_share())
+        let options = self.vm.machine.devices().share_options(image_share());
+        self.smb_options(options)
     }
 
     /// Every option of a share for a Windows guest, instead of those that
-    /// [`read_only`](Self::read_only) sets.
+    /// [`read_only`](Self::read_only) or the VM's builder chose.
+    ///
+    /// Windows builds 18362 to 19042 need `no_directmap` for folders on file
+    /// systems without file IDs, such as Azure Files.
     pub fn smb_options(mut self, options: VirtualSmbShareOptions) -> Self {
         self.options.smb = Some(options);
         self
@@ -317,14 +359,22 @@ pub struct NetworkBuilder<'a> {
     vm: &'a UtilityVm,
     namespace: Guid,
     guest_namespace: Option<Guid>,
-    adapters: HashMap<Guid, Guid>,
+    /// Endpoints, and the adapters that were chosen for them.
+    adapters: Vec<(Guid, Guid)>,
 }
 
 impl NetworkBuilder<'_> {
     /// The ID of the VM's network adapter for `endpoint`, one of those in the
     /// namespace.
+    ///
+    /// These endpoints get their adapters first, in the order of the calls.
+    /// Then come those whose names end in `eth0`, and then the others. A Linux
+    /// guest numbers the adapters in that order, so the first one is `eth0`.
+    /// Where the routes of several go to the same addresses, as with two default
+    /// gateways, it prefers the first one.
     pub fn adapter(mut self, endpoint: Guid, id: Guid) -> Self {
-        self.adapters.insert(endpoint, id);
+        self.adapters.retain(|(known, _)| *known != endpoint);
+        self.adapters.push((endpoint, id));
         self
     }
 

@@ -245,6 +245,9 @@ impl ComputeSystem {
     /// `query` is a
     /// [`SystemQuery`](crate::schema::requests::system::SystemQuery) document;
     /// `None` lists them all.
+    ///
+    /// While a Linux VM with a container in it is paused, by any program, this
+    /// waits until the VM is resumed or stopped.
     pub fn enumerate(query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
         Self::enumerate_with(&operation, query)?;
@@ -391,6 +394,13 @@ impl ComputeSystem {
         ffi::COMPUTECORE.require("HcsInitializeLiveMigrationOnSource")
     }
 
+    /// Whether this version of Windows can cancel a live migration.
+    #[cfg(feature = "containers")]
+    pub(crate) fn can_cancel_live_migration() -> bool {
+        let function = ffi::COMPUTECORE.require("HcsCancelLiveMigration");
+        function.is_ok()
+    }
+
     options_call!(
         /// Prepares a running VM to migrate to another host. `options` is a
         /// [`MigrationInitializeOptions`](crate::schema::migration::MigrationInitializeOptions)
@@ -473,6 +483,10 @@ impl ComputeSystem {
         /// [`MigrationFinalizedOptions`](crate::schema::migration::MigrationFinalizedOptions)
         /// document. Not in Microsoft's reference. Windows Server 2025 has it,
         /// Windows Server 2022 doesn't.
+        ///
+        /// Call this only after a transfer that worked. After one that failed,
+        /// the Host Compute Service of Windows Server 2025 crashes, and nobody
+        /// can manage its compute systems any more without opening them again.
         finalize_live_migration,
         finalize_live_migration_with,
         finalize_live_migration_async,

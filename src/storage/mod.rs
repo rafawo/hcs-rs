@@ -48,7 +48,7 @@
 //! # }
 //! ```
 
-mod acl;
+pub(crate) mod acl;
 mod id;
 
 use std::fmt::Display;

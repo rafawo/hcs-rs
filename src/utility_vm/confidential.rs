@@ -24,10 +24,6 @@
 //! digest as part of the VM's attestation report. The agent in the VM refuses
 //! any other policy, and whatever the policy doesn't allow.
 //!
-//! A policy names the layers of Linux containers by their dm-verity root
-//! hashes, and the agent mounts no others. [`LinuxLayerImport::dm_verity`]
-//! makes disks that have such a hash.
-//!
 //! HCS doesn't talk to the agent of a confidential VM. This program does,
 //! with a [`GuestListener`](crate::guest::GuestListener):
 //!
@@ -57,15 +53,102 @@
 //! # }
 //! ```
 //!
-//! What needs HCS's own connection to the agent fails for these VMs:
-//! [`UtilityVm::command`], and creating a
-//! [`Container`](crate::container::Container) or
-//! [`LinuxContainer`](crate::container::LinuxContainer) in them. Use
+//! What is attached to the VM, such as with [`UtilityVm::disk`], goes through
+//! that connection too. What needs HCS's own one fails: [`UtilityVm::command`],
+//! and creating a [`Container`](crate::container::Container) or
+//! [`LinuxContainer`](crate::container::LinuxContainer) in the VM. Use
 //! [`GuestConnection`](crate::guest::GuestConnection)'s functions.
 //!
 //! A policy can forbid the standard streams of a process, but the agent doesn't
 //! say so. Reading or writing them then waits until the process has exited:
 //! reading finds the end of the data, and writing fails.
+//!
+//! # Containers in a Linux VM
+//!
+//! Once it has a policy, Microsoft's agent for Linux only takes disks, folders
+//! and containers the way that hcsshim sets them up. This runs a container:
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use hcs_rs::container::ExitStatus;
+//! use hcs_rs::guest::GuestConnection;
+//! use hcs_rs::utility_vm::UtilityVm;
+//! use serde_json::{Value, json};
+//!
+//! /// `id` has 64 hexadecimal digits. `spec` is an OCI runtime specification
+//! /// that the policy allows, without hooks.
+//! fn run(
+//!     vm: &UtilityVm,
+//!     guest: &GuestConnection,
+//!     id: &str,
+//!     mut spec: Value,
+//! ) -> hcs_rs::Result<ExitStatus> {
+//!     let folder = format!("/run/gcs/c/{id}");
+//!     let root = format!("{folder}/rootfs");
+//!     let changes = format!("{folder}/scratch/{id}");
+//!
+//!     // The agent accepts the folder that is picked for a layer.
+//!     let mut layer = vm.disk(Path::new(r"C:\layer.vhd")).read_only().attach()?;
+//!     let scratch = vm.disk(Path::new(r"C:\scratch.vhdx")).encrypted();
+//!     let mut scratch = scratch.guest_path(&folder).attach()?;
+//!     let change_root = |request: &str| {
+//!         guest.modify(&json!({
+//!             "ResourceType": "CombinedLayers",
+//!             "RequestType": request,
+//!             "Settings": {
+//!                 "ContainerID": id,
+//!                 // The topmost comes first.
+//!                 "Layers": [{ "Path": layer.guest_path() }],
+//!                 "ScratchPath": changes,
+//!                 "ContainerRootPath": root,
+//!             },
+//!         }))
+//!     };
+//!     change_root("Add")?;
+//!
+//!     spec["root"]["path"] = json!(root);
+//!     spec["annotations"] = json!({
+//!         "io.kubernetes.cri.container-type": "sandbox",
+//!         "io.microsoft.cri.skip-pod-networking": "true",
+//!     });
+//!     let document = json!({
+//!         "SchemaVersion": { "Major": 2, "Minor": 1 },
+//!         "OciBundlePath": folder,
+//!         "OciSpecification": spec,
+//!         "ScratchDirPath": changes,
+//!     });
+//!     let container = guest.create_container(id, &document)?;
+//!     container.start()?;
+//!     let status = container.init().status()?;
+//!     container.wait(None)?;
+//!
+//!     change_root("Remove")?;
+//!     // This lets go of the disk, and then fails: it can't delete the folder
+//!     // where the disk is mounted.
+//!     let _ = guest.delete_container_state(id);
+//!     scratch.detach()?;
+//!     layer.detach()?;
+//!     Ok(status)
+//! }
+//! ```
+//!
+//! - Every layer needs dm-verity hashes, which [`LinuxLayerImport::dm_verity`]
+//!   adds. The policy has the root hashes of the layers.
+//! - The disk for the changes can have [`format`](super::DiskBuilder::format)
+//!   instead of [`encrypted`](super::DiskBuilder::encrypted) if the policy has
+//!   `allow_unencrypted_scratch`.
+//! - A container with a network has no second annotation. Its specification has
+//!   the ID that [`guest_namespace`](super::NetworkBuilder::guest_namespace) chose
+//!   for the namespace, as `windows.network.networkNamespace`.
+//! - A folder of the host ([`UtilityVm::share`]) needs a number as its name, and
+//!   the path `/run/gcs/c/<ID>/mounts/m<number>`. Share it after the container
+//!   got its root.
+//! - Other containers can join this one. They have `container` instead of
+//!   `sandbox`, and its ID as `io.kubernetes.cri.sandbox-id`. Only they get the
+//!   device for attestation reports.
+//! - The order at the end matters. Once the agent fails to unmount something, it
+//!   refuses every change to disks and containers.
 //!
 //! [`LinuxLayerImport::dm_verity`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/struct.LinuxLayerImport.html#method.dm_verity
 
@@ -294,11 +377,7 @@ fn builder(
     mut machine: VirtualMachine,
 ) -> UtilityVmBuilder {
     machine.stop_on_reset = true;
-    // The guest's memory is encrypted, so the host can't take any back.
-    let memory = &mut machine.compute_topology.memory;
-    memory.allow_overcommit = false;
-    memory.enable_hot_hint = false;
-    UtilityVmBuilder {
+    let builder = UtilityVmBuilder {
         id: id.to_owned(),
         owner: "hcs-rs".to_owned(),
         guest,
@@ -307,7 +386,9 @@ fn builder(
         version: schema::Version { major: 2, minor: 5 },
         confidential: true,
         machine,
-    }
+    };
+    // The guest's memory is encrypted, so the host can't take any back.
+    builder.reserve_memory()
 }
 
 impl UtilityVm {

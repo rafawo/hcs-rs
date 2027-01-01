@@ -292,6 +292,11 @@ impl Bridge {
         self.stop.set(());
     }
 
+    /// Fails if the connection has closed.
+    pub(super) fn check(&self) -> Result<()> {
+        lock(&self.state).closed.clone().map_or(Ok(()), Err)
+    }
+
     /// Sends a request about the container `id`, and returns its response,
     /// which comes later. This never blocks.
     pub(super) fn send(&self, call: Call, id: &str, mut request: Value) -> Result<Reply> {

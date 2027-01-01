@@ -470,7 +470,12 @@ impl Container {
         };
         let creating = Start::new(async move {
             let system = ComputeSystem::create_async(&container.id, &document).await;
-            let created = system.map(|system| container.system = Some(Arc::new(system)));
+            let created = system.map(|system| {
+                container.system = Some(Arc::new(system));
+                if let Some(Root::Vm(resources)) = &mut container.root {
+                    resources.container_created(&container.id);
+                }
+            });
             (container, created)
         });
         let (container, created) = creating.await;
@@ -713,9 +718,12 @@ impl Container {
     ///
     /// It is stopped at once, as [`terminate`](Self::terminate) does. To keep
     /// everything that its programs and services have to write, call
-    /// [`shutdown`](Self::shutdown) and [`wait`](Self::wait) first. If it takes
-    /// longer than a minute to stop, this fails with
-    /// `HCS_E_OPERATION_TIMEOUT`.
+    /// [`shutdown`](Self::shutdown) and [`wait`](Self::wait) first.
+    ///
+    /// If it takes longer than a minute to stop, this fails with
+    /// `HCS_E_OPERATION_TIMEOUT`. In a VM, that happens if a program has written
+    /// more than its pipe holds and nobody reads it: read its output or drop the
+    /// [`Child`] before. What the container uses in the VM then stays there.
     pub fn close(mut self) -> Result<()> {
         self.close_inner()
     }
@@ -723,27 +731,44 @@ impl Container {
     /// Closes the container as [`close`](Self::close) does, but waits for it
     /// to stop as long as it takes.
     pub async fn close_async(mut self) -> Result<()> {
-        self.finish().await
+        let stopped = self.stop().await;
+        stopped.and(self.free().await)
     }
 
     fn close_inner(&mut self) -> Result<()> {
-        let finished = system::within(Some(CLOSE_TIMEOUT), self.finish());
-        // It may have taken too long to stop, and the rest is left.
-        self.system = None;
-        finished.and(block_on(self.finish()))
+        let stopped = system::within(Some(CLOSE_TIMEOUT), self.stop());
+        if self.system.take().is_some() {
+            // It didn't stop in time, so it still uses what it has in a VM.
+            self.leave();
+        }
+        let freed = system::within(Some(CLOSE_TIMEOUT), self.free());
+        // Nobody waits any longer for an agent that doesn't answer.
+        self.leave();
+        stopped.and(freed)
     }
 
-    /// Stops the container, and then lets go of what it uses, unless that is
-    /// done already.
-    async fn finish(&mut self) -> Result<()> {
+    /// Stops the container, unless that is done already.
+    async fn stop(&mut self) -> Result<()> {
         let stopped = match &self.system {
             Some(system) => system::stop(system).await,
             None => Ok(()),
         };
         self.system = None;
-        let freed = match self.root.take() {
+        stopped
+    }
+
+    /// Lets go of what the container used, unless that is done already.
+    async fn free(&mut self) -> Result<()> {
+        let released = match &mut self.root {
+            Some(Root::Vm(resources)) => resources.release().await,
+            _ => Ok(()),
+        };
+        let unmounted = match self.root.take() {
             Some(Root::Host(sandbox)) => sandbox.unmount(),
-            Some(Root::Vm(mut resources)) => resources.release().await,
+            Some(Root::Vm(resources)) => {
+                resources.let_go().await;
+                Ok(())
+            }
             None => Ok(()),
         };
         let deleted = match self.namespace.take() {
@@ -754,7 +779,14 @@ impl Container {
             .credentials
             .take()
             .map_or(Ok(()), CredentialGuard::close);
-        stopped.and(freed).and(deleted).and(removed)
+        released.and(unmounted).and(deleted).and(removed)
+    }
+
+    /// Leaves in the VM what the container still has there.
+    fn leave(&mut self) {
+        if let Some(Root::Vm(resources)) = &mut self.root {
+            resources.leave();
+        }
     }
 }
 
