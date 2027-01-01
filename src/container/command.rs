@@ -112,10 +112,15 @@ pub(super) fn push_arg(line: &mut String, arg: &str) {
     if !line.is_empty() {
         line.push(' ');
     }
-    if !arg.is_empty() && !arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+    if arg.is_empty() || arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
+        push_quoted(line, arg);
+    } else {
         line.push_str(arg);
-        return;
     }
+}
+
+/// Adds `arg` in quotes, as [`push_arg`] does if it has to.
+pub(super) fn push_quoted(line: &mut String, arg: &str) {
     line.push('"');
     let mut backslashes = 0;
     for char in arg.chars() {

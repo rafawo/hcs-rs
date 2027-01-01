@@ -134,8 +134,9 @@ impl Drop for PseudoConsole {
     fn drop(&mut self) {
         let console = self.0;
         // Closing waits until all of the output is read, on versions before
-        // Windows 11 24H2, and the reader may be on this thread.
-        std::thread::spawn(move || {
+        // Windows 11 24H2, and the reader may be on this thread. If no other
+        // can start, the console stays open.
+        let _ = std::thread::Builder::new().spawn(move || {
             // SAFETY: the console is open, and nothing uses it after this.
             unsafe { ClosePseudoConsole(console) };
         });

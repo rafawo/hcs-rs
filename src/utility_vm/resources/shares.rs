@@ -125,8 +125,8 @@ impl Resources {
         host: &Path,
         options: ShareOptions,
     ) -> Result<String> {
-        let key = Key::Host(host.to_owned());
-        self.start_attaching(&key)?;
+        let key = Key::host(host);
+        self.start_attaching(&key).await?;
         let first = self.undo.len();
         let path = match self.machine.guest {
             Guest::Linux => self.plan9_share(host, &options).await?,
@@ -155,7 +155,7 @@ impl Resources {
         host: &Path,
         options: VirtualSmbShareOptions,
     ) -> Result<String> {
-        match self.use_attached(host)? {
+        match self.use_attached(host).await? {
             Some(path) => Ok(path),
             None => self.smb_share(host, None, options).await,
         }
@@ -168,7 +168,7 @@ impl Resources {
             read_only,
             ..ShareOptions::default()
         };
-        match self.use_attached(host)? {
+        match self.use_attached(host).await? {
             Some(path) => Ok(path),
             None => self.plan9_share(host, &options).await,
         }
@@ -202,8 +202,7 @@ impl Resources {
             share.options.single_file_mapping = true;
         }
         let removal = json!({ "Name": share.name });
-        self.add(SMB_SHARES.to_owned(), to_value(&share), removal)
-            .await?;
+        self.add(SMB_SHARES, to_value(&share), removal).await?;
         Ok(guest)
     }
 
@@ -233,8 +232,7 @@ impl Resources {
         }
         share.flags = Some(flags);
         let removal = json!({ "Name": name, "AccessName": name, "Port": PLAN9_PORT });
-        self.add(PLAN9_SHARES.to_owned(), to_value(&share), removal)
-            .await?;
+        self.add(PLAN9_SHARES, to_value(&share), removal).await?;
         let mount = json!({
             "MountPath": mount,
             "ShareName": name,
@@ -269,7 +267,7 @@ impl Resources {
                 )));
             };
             let path = format!("VirtualMachine/Devices/MappedPipes/{host_path}");
-            self.add(path, Value::Null, Value::Null).await?;
+            self.add(&path, Value::Null, Value::Null).await?;
             *host_path = format!(r"{SMB_FOLDER}IPC$\{name}");
         }
         Ok(())

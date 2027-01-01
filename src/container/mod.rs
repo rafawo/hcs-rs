@@ -237,8 +237,7 @@ impl ContainerBuilder {
     /// [`network`](UtilityVm::network) already did, with the same path or ID.
     ///
     /// Containers in the same VM can share a
-    /// [`network_namespace`](Self::network_namespace). Create the first of
-    /// them before the others, not at the same time.
+    /// [`network_namespace`](Self::network_namespace).
     ///
     /// It isn't running yet: call [`Container::start`]. It keeps the VM
     /// running, even if `vm` is dropped, until it is closed.

@@ -17,13 +17,13 @@
 mod disks;
 mod network;
 mod shares;
+mod sharing;
 
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, MutexGuard};
 
 use serde_json::Value;
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::{Result, codes};
 
 use super::Machine;
 use crate::computecore::{block_on, grant_vm_access, revoke_vm_access};
@@ -33,22 +33,22 @@ use crate::schema;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::requests::system::ModifySettingRequest;
-use crate::schema::utils::Guid;
 use crate::sync::lock;
 use disks::{Disks, Pmem};
 use shares::ShareNames;
+use sharing::Key;
 
 pub use disks::DiskSlot;
 pub(super) use disks::{DiskOptions, PmemOptions};
 pub(super) use shares::{ShareOptions, image_share, read_only_share};
+pub(super) use sharing::Sharing;
 
-/// What is in use in a VM.
+/// The places and names that are in use in a VM.
 #[derive(Debug)]
 pub(super) struct Devices {
     disks: Disks,
     pmem: Pmem,
     share_names: ShareNames,
-    shared: HashMap<Key, Shared>,
 }
 
 impl Devices {
@@ -62,7 +62,6 @@ impl Devices {
                 .map(Pmem::new)
                 .unwrap_or_default(),
             share_names: ShareNames::new(devices),
-            shared: HashMap::new(),
         }
     }
 }
@@ -91,17 +90,28 @@ fn in_guest(
     }
 }
 
-fn not_mounted(host: &Path) -> Error {
-    let host = host.display();
-    invalid(format!("{host} was attached without a path in the guest"))
+/// A request to add `settings`, or to remove what they identify.
+fn on_host(
+    request_type: ModifyRequestType,
+    resource_path: &str,
+    settings: Value,
+) -> ModifySettingRequest {
+    ModifySettingRequest {
+        resource_path: resource_path.to_owned(),
+        request_type,
+        settings,
+        ..ModifySettingRequest::default()
+    }
 }
 
 /// One thing that was added to the VM, and how to take it back.
 #[derive(Debug)]
-pub(super) enum Undo {
+enum Undo {
     Request(ModifySettingRequest),
     /// Stops using what containers share, which the last one removes.
     Shared(Key),
+    /// Lets others add it again, now that it is removed.
+    Removed(Key),
     /// Frees the disk's place on the SCSI controller.
     Disk(DiskSlot),
     /// Frees the device of persistent memory.
@@ -111,33 +121,12 @@ pub(super) enum Undo {
     Access(PathBuf),
 }
 
-/// What several containers in a VM can use at once.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum Key {
-    /// A network namespace and its adapters.
-    Namespace(Guid),
-    /// A disk, layer or folder, by its path on the host.
-    Host(PathBuf),
-}
-
-#[derive(Debug, Default)]
-struct Shared {
-    /// How many containers use it, and the caller if they attached it.
-    users: u32,
-    /// Whether the caller attached it.
-    by_caller: bool,
-    /// Removes it, last first.
-    undo: Vec<Undo>,
-    /// Where a disk or folder is in the guest.
-    path: Option<String>,
-}
-
 /// Everything a container added to its VM. Dropping it removes it all,
 /// ignoring errors.
 #[derive(Debug)]
 pub(crate) struct Resources {
     pub(super) machine: Arc<Machine>,
-    pub(super) undo: Vec<Undo>,
+    undo: Vec<Undo>,
 }
 
 impl Resources {
@@ -152,23 +141,33 @@ impl Resources {
         &self.machine
     }
 
-    pub(super) async fn modify(&self, request: &ModifySettingRequest) -> Result<()> {
+    async fn modify(&self, request: &ModifySettingRequest) -> Result<()> {
         let request = to_json(request);
         self.machine.system.modify_async(&request).await
     }
 
+    /// Changes the VM with `add`, which `remove` takes back, last first.
+    pub(super) async fn change(
+        &mut self,
+        add: &ModifySettingRequest,
+        remove: impl IntoIterator<Item = ModifySettingRequest>,
+    ) -> Result<()> {
+        let before = self.undo.len();
+        // Now, and not after the answer: if the caller stops waiting for it,
+        // the VM changes all the same.
+        self.undo.extend(remove.into_iter().map(Undo::Request));
+        let added = self.modify(add).await;
+        if added.is_err() {
+            self.undo.truncate(before);
+        }
+        added
+    }
+
     /// Adds `settings` to the VM. `removal` is what identifies them later.
-    async fn add(&mut self, path: String, settings: Value, removal: Value) -> Result<()> {
-        let mut request = ModifySettingRequest {
-            resource_path: path,
-            settings,
-            ..ModifySettingRequest::default()
-        };
-        self.modify(&request).await?;
-        request.request_type = ModifyRequestType::Remove;
-        request.settings = removal;
-        self.undo.push(Undo::Request(request));
-        Ok(())
+    async fn add(&mut self, path: &str, settings: Value, removal: Value) -> Result<()> {
+        let add = on_host(ModifyRequestType::Add, path, settings);
+        let remove = on_host(ModifyRequestType::Remove, path, removal);
+        self.change(&add, [remove]).await
     }
 
     /// Has the guest add `settings`. `removal` is what identifies them
@@ -179,15 +178,9 @@ impl Resources {
         settings: Value,
         removal: Value,
     ) -> Result<()> {
-        self.modify(&in_guest(
-            ModifyRequestType::Add,
-            resource.clone(),
-            settings,
-        ))
-        .await?;
-        let removal = in_guest(ModifyRequestType::Remove, resource, removal);
-        self.undo.push(Undo::Request(removal));
-        Ok(())
+        let add = in_guest(ModifyRequestType::Add, resource.clone(), settings);
+        let remove = in_guest(ModifyRequestType::Remove, resource, removal);
+        self.change(&add, [remove]).await
     }
 
     /// Lets the VM open a file, until this is undone.
@@ -198,13 +191,9 @@ impl Resources {
     }
 
     /// Starts using something shared. The first user, who gets `true`, has to
-    /// add it and pass what removes it to [`finish_sharing`](Self::finish_sharing).
-    fn start_sharing(&mut self, key: &Key) -> bool {
-        let mut devices = self.machine.devices();
-        let users = &mut devices.shared.entry(key.clone()).or_default().users;
-        *users += 1;
-        let first = *users == 1;
-        drop(devices);
+    /// add it and call [`finish_sharing`](Self::finish_sharing).
+    async fn start_sharing(&mut self, key: &Key) -> bool {
+        let first = self.machine.sharing.start_using(key, false).await;
         self.undo.push(Undo::Shared(key.clone()));
         first
     }
@@ -212,41 +201,38 @@ impl Resources {
     /// Everything since `first` in what this has to undo belongs to `key`
     /// from now on.
     fn finish_sharing(&mut self, key: &Key, first: usize, path: Option<String>) {
-        if let Some(shared) = self.machine.devices().shared.get_mut(key) {
-            shared.undo = self.undo.split_off(first);
-            shared.path = path;
-        }
+        let undo = self.undo.split_off(first);
+        self.machine.sharing.added(key, path, undo);
     }
 
     /// Starts attaching something for the caller, which nothing may use yet.
     /// Finish it with [`finish_sharing`](Self::finish_sharing).
-    fn start_attaching(&mut self, key: &Key) -> Result<()> {
-        if !self.start_sharing(key) {
-            let what = match key {
-                Key::Namespace(id) => format!("the namespace {id}"),
-                Key::Host(path) => path.display().to_string(),
-            };
-            return Err(invalid(format!("{what} is already attached to the VM")));
+    async fn start_attaching(&mut self, key: &Key) -> Result<()> {
+        let first = self.machine.sharing.start_using(key, true).await;
+        self.undo.push(Undo::Shared(key.clone()));
+        match first {
+            true => Ok(()),
+            false => Err(invalid(format!("{key} is already attached to the VM"))),
         }
-        if let Some(shared) = self.machine.devices().shared.get_mut(key) {
-            shared.by_caller = true;
-        }
-        Ok(())
     }
 
     /// Uses the disk or folder `host` if the caller attached it. Returns its
     /// path in the guest.
-    fn use_attached(&mut self, host: &Path) -> Result<Option<String>> {
-        let key = Key::Host(host.to_owned());
-        let path = match self.machine.devices().shared.get_mut(&key) {
-            Some(shared) if shared.by_caller => {
-                shared.users += 1;
-                shared.path.clone()
-            }
-            _ => return Ok(None),
-        };
-        self.undo.push(Undo::Shared(key));
-        path.map(Some).ok_or_else(|| not_mounted(host))
+    async fn use_attached(&mut self, host: &Path) -> Result<Option<String>> {
+        let key = Key::host(host);
+        if !self.machine.sharing.start_using_attached(&key).await {
+            return Ok(None);
+        }
+        self.undo.push(Undo::Shared(key.clone()));
+        self.shared_path(&key).map(Some)
+    }
+
+    /// The path in the guest of something shared that this uses.
+    fn shared_path(&self, key: &Key) -> Result<String> {
+        self.machine
+            .sharing
+            .path(key)
+            .ok_or_else(|| invalid(format!("{key} was attached without a path in the guest")))
     }
 
     /// Removes everything, last first, even if something fails. Returns the
@@ -256,8 +242,14 @@ impl Resources {
         while let Some(undo) = self.undo.pop() {
             let undone = match undo {
                 Undo::Shared(key) => {
-                    let unused = self.machine.stop_using(&key);
-                    self.undo.extend(unused);
+                    if let Some(undo) = self.machine.sharing.stop_using(&key) {
+                        self.undo.push(Undo::Removed(key));
+                        self.undo.extend(undo);
+                    }
+                    Ok(())
+                }
+                Undo::Removed(key) => {
+                    self.machine.sharing.removed(&key);
                     Ok(())
                 }
                 Undo::Request(request) => self.modify(&request).await,
@@ -293,20 +285,5 @@ impl Drop for Resources {
 impl Machine {
     fn devices(&self) -> MutexGuard<'_, Devices> {
         lock(&self.devices)
-    }
-
-    /// Returns what removes `key`, if this was its last user.
-    fn stop_using(&self, key: &Key) -> Vec<Undo> {
-        let all = &mut self.devices().shared;
-        let Some(shared) = all.get_mut(key) else {
-            return Vec::new();
-        };
-        shared.users -= 1;
-        if shared.users > 0 {
-            return Vec::new();
-        }
-        all.remove(key)
-            .map(|shared| shared.undo)
-            .unwrap_or_default()
     }
 }

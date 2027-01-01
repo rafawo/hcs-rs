@@ -9,6 +9,7 @@
 //! [`LinuxContainer`].
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,12 +48,11 @@ const CAPABILITIES: [&str; 14] = [
 
 /// How to create a [`LinuxContainer`]. Start with
 /// [`LinuxContainer::builder`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[must_use = "a builder does nothing until `create_in` is called"]
 pub struct LinuxContainerBuilder {
     id: String,
     owner: String,
-    env: BTreeMap<String, String>,
     stdin: Stdio,
     stdout: Stdio,
     stderr: Stdio,
@@ -61,6 +61,16 @@ pub struct LinuxContainerBuilder {
     bundle_path: Option<String>,
     /// The OCI runtime specification of the container.
     spec: Value,
+}
+
+impl fmt::Debug for LinuxContainerBuilder {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the environment, which often has secrets.
+        f.debug_struct("LinuxContainerBuilder")
+            .field("id", &self.id)
+            .field("command", &self.spec["process"]["args"])
+            .finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -75,7 +85,7 @@ pub(super) fn process(args: &[String], env: &BTreeMap<String, String>, cwd: &str
     json!({
         "args": args,
         "cwd": cwd,
-        "env": environment(env),
+        "env": variables(env),
         "user": { "uid": 0, "gid": 0 },
         "capabilities": {
             "bounding": CAPABILITIES,
@@ -85,10 +95,24 @@ pub(super) fn process(args: &[String], env: &BTreeMap<String, String>, cwd: &str
     })
 }
 
-fn environment(env: &BTreeMap<String, String>) -> Vec<String> {
+fn variables(env: &BTreeMap<String, String>) -> Vec<String> {
     env.iter()
         .map(|(name, value)| format!("{name}={value}"))
         .collect()
+}
+
+/// The environment of the process that `spec` describes.
+fn environment(spec: &Value) -> BTreeMap<String, String> {
+    let variables = spec["process"]["env"].as_array().into_iter().flatten();
+    variables
+        .filter_map(|variable| variable.as_str()?.split_once('='))
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// `count` MiB in bytes.
+fn mib(count: u64) -> u64 {
+    count.saturating_mul(1 << 20)
 }
 
 /// `size` is the height and the width.
@@ -109,7 +133,8 @@ fn default_spec() -> Value {
         })
     };
     let safe = ["nosuid", "noexec", "nodev"];
-    let mut process = process(&["/bin/sh".to_owned()], &BTreeMap::new(), "/");
+    let env = BTreeMap::from([("PATH".to_owned(), PATH.to_owned())]);
+    let mut process = process(&["/bin/sh".to_owned()], &env, "/");
     process["noNewPrivileges"] = true.into();
     json!({
         "ociVersion": "1.0.2",
@@ -187,7 +212,9 @@ impl LinuxContainerBuilder {
 
     /// Sets an environment variable, for every process in the container.
     pub fn env(mut self, name: &str, value: &str) -> Self {
-        self.env.insert(name.to_owned(), value.to_owned());
+        let mut env = environment(&self.spec);
+        env.insert(name.to_owned(), value.to_owned());
+        self.spec["process"]["env"] = variables(&env).into();
         self
     }
 
@@ -230,7 +257,7 @@ impl LinuxContainerBuilder {
 
     /// The most memory the container can use, in MiB.
     pub fn memory_mb(mut self, size: u64) -> Self {
-        self.spec["linux"]["resources"]["memory"]["limit"] = (size << 20).into();
+        self.spec["linux"]["resources"]["memory"]["limit"] = mib(size).into();
         self
     }
 
@@ -313,9 +340,7 @@ impl LinuxContainerBuilder {
     /// the container changes.
     ///
     /// It isn't running yet: call [`LinuxContainer::start`]. It keeps the VM
-    /// running, even if `vm` is dropped, until it is closed. Create
-    /// containers that share layers one after the other, not at the same
-    /// time.
+    /// running, even if `vm` is dropped, until it is closed.
     ///
     /// [`import_layer`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/fn.import_layer.html
     /// [`create_linux_scratch`]: crate::storage::create_linux_scratch
@@ -370,7 +395,7 @@ impl LinuxContainerBuilder {
             let id = Guid::new()?.to_string();
             self.spec["windows"]["network"]["networkNamespace"] = id.into();
         }
-        self.spec["process"]["env"] = environment(&self.env).into();
+        let env = environment(&self.spec);
         let console = self.spec["process"]["terminal"] == true;
 
         let bundle_path = self
@@ -395,7 +420,7 @@ impl LinuxContainerBuilder {
                 system: Some(system),
                 root: Some(Root::Vm(resources)),
             },
-            env: self.env,
+            env,
             stdin: self.stdin,
             stdout: self.stdout,
             stderr: if console { Stdio::Null } else { self.stderr },
@@ -442,7 +467,6 @@ impl LinuxContainerBuilder {
 /// ```
 ///
 /// [`export_scratch`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/fn.export_scratch.html
-#[derive(Debug)]
 pub struct LinuxContainer {
     container: Container,
     env: BTreeMap<String, String>,
@@ -452,6 +476,14 @@ pub struct LinuxContainer {
     console: bool,
 }
 
+impl fmt::Debug for LinuxContainer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("LinuxContainer")
+            .field("container", &self.container)
+            .finish_non_exhaustive()
+    }
+}
+
 impl LinuxContainer {
     /// Describes a new container. No other compute system can have the same
     /// `id` at the same time.
@@ -459,7 +491,6 @@ impl LinuxContainer {
         LinuxContainerBuilder {
             id: id.to_owned(),
             owner: "hcs-rs".to_owned(),
-            env: BTreeMap::from([("PATH".to_owned(), PATH.to_owned())]),
             stdin: Stdio::Null,
             stdout: Stdio::Null,
             stderr: Stdio::Null,
@@ -508,7 +539,7 @@ impl LinuxContainer {
 
     /// The most memory the container can use from now on, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
-        self.set_limits(json!({ "memory": { "limit": size << 20 } }))
+        self.set_limits(json!({ "memory": { "limit": mib(size) } }))
     }
 
     /// Changes the running container's limits: the `resources` of the
@@ -577,7 +608,10 @@ mod tests {
             .hostname("one")
             .memory_mb(64)
             .processor_count(2)
-            .console(80, 25);
+            .console(80, 25)
+            .env("SECRET", "one=1")
+            .env("SECRET", "two=2");
+        assert!(!format!("{builder:?}").contains("two"));
         let spec = &builder.spec;
         assert_eq!(spec["process"]["args"], json!(["sleep", "1"]));
         assert_eq!(spec["process"]["user"], json!({ "uid": 7, "gid": 8 }));
@@ -592,5 +626,17 @@ mod tests {
                 "cpu": { "period": 100_000, "quota": 200_000 },
             })
         );
+        let env = [format!("PATH={PATH}"), "SECRET=two=2".to_owned()];
+        assert_eq!(spec["process"]["env"], json!(env));
+    }
+
+    #[test]
+    fn the_environment_can_be_configured() {
+        let builder = LinuxContainer::builder("one")
+            .configure(|spec| spec["process"]["env"] = json!(["PATH=/bin", "A=1"]))
+            .env("B", "2");
+        let env = environment(&builder.spec);
+        let pairs = env.iter().map(|(name, value)| (&**name, &**value));
+        assert!(pairs.eq([("A", "1"), ("B", "2"), ("PATH", "/bin")]));
     }
 }

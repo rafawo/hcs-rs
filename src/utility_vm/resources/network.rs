@@ -13,7 +13,7 @@ use std::collections::HashMap;
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
-use super::{Key, Resources, Undo, guest_request};
+use super::{Key, Resources, guest_request, on_host};
 use crate::computenetwork;
 use crate::error::invalid;
 use crate::json::to_value;
@@ -31,7 +31,7 @@ impl Resources {
         let id: Guid = namespace
             .parse()
             .map_err(|_| invalid(format!("{namespace:?} is not a namespace ID")))?;
-        if !self.start_sharing(&Key::Namespace(id)) {
+        if !self.start_sharing(&Key::Namespace(id)).await {
             return Ok(());
         }
         self.add_network(&id, &HashMap::new()).await
@@ -44,7 +44,7 @@ impl Resources {
         namespace: &Guid,
         adapters: &HashMap<Guid, Guid>,
     ) -> Result<()> {
-        self.start_attaching(&Key::Namespace(*namespace))?;
+        self.start_attaching(&Key::Namespace(*namespace)).await?;
         self.add_network(namespace, adapters).await
     }
 
@@ -122,20 +122,16 @@ impl Resources {
         add_in_guest: Value,
         remove_in_guest: Value,
     ) -> Result<()> {
-        let mut request = ModifySettingRequest {
-            resource_path: format!("VirtualMachine/Devices/NetworkAdapters/{adapter}"),
-            settings: json!({
-                "EndpointId": endpoint.id,
-                "MacAddress": endpoint.mac_address,
-            }),
-            guest_request: add_in_guest,
-            ..ModifySettingRequest::default()
-        };
-        self.modify(&request).await?;
-        request.request_type = ModifyRequestType::Remove;
-        request.guest_request = remove_in_guest;
-        self.undo.push(Undo::Request(request));
-        Ok(())
+        let resource = format!("VirtualMachine/Devices/NetworkAdapters/{adapter}");
+        let settings = json!({
+            "EndpointId": endpoint.id,
+            "MacAddress": endpoint.mac_address,
+        });
+        let mut add = on_host(ModifyRequestType::Add, &resource, settings.clone());
+        add.guest_request = add_in_guest;
+        let mut remove = on_host(ModifyRequestType::Remove, &resource, settings);
+        remove.guest_request = remove_in_guest;
+        self.change(&add, [remove]).await
     }
 }
 

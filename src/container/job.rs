@@ -100,16 +100,22 @@ impl Job {
         })
     }
 
-    /// Creates a silo without a name: a job with its own view of the file
-    /// system. Its processes stop when it is closed.
-    pub(super) fn new_silo(memory_mb: Option<u64>) -> Result<Self> {
+    /// Creates a job without a name or limits. Closing it leaves its
+    /// processes alone.
+    pub(super) fn new() -> Result<Self> {
         // SAFETY: both parameters are optional.
         let handle = unsafe { CreateJobObjectW(core::ptr::null(), core::ptr::null()) };
         if handle.is_null() {
             return Err(Error::from_last_error());
         }
         // SAFETY: the handle is new, and nothing else owns it.
-        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle) });
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
+    }
+
+    /// Creates a silo without a name: a job with its own view of the file
+    /// system. Its processes stop when it is closed.
+    pub(super) fn new_silo(memory_mb: Option<u64>) -> Result<Self> {
+        let job = Self::new()?;
         job.set_memory(memory_mb)?;
         let track = IoAttribution {
             control_flags: IO_ATTRIBUTION_ENABLE,
@@ -131,7 +137,7 @@ impl Job {
         limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
         if let Some(megabytes) = megabytes {
             limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
-            limits.JobMemoryLimit = (megabytes << 20) as usize;
+            limits.JobMemoryLimit = megabytes.saturating_mul(1 << 20) as usize;
         }
         self.set(JobObjectExtendedLimitInformation, &limits)
     }
@@ -148,9 +154,10 @@ impl Job {
 
     /// Limits storage operations and bytes per second. 0 is no limit.
     pub(super) fn set_storage(&self, operations: u64, bytes: u64) -> Result<()> {
+        let rate = |limit| i64::try_from(limit).unwrap_or(i64::MAX);
         let limits = JOBOBJECT_IO_RATE_CONTROL_INFORMATION {
-            MaxIops: operations as i64,
-            MaxBandwidth: bytes as i64,
+            MaxIops: rate(operations),
+            MaxBandwidth: rate(bytes),
             ControlFlags: JOB_OBJECT_IO_RATE_CONTROL_ENABLE as u32,
             ..JOBOBJECT_IO_RATE_CONTROL_INFORMATION::default()
         };

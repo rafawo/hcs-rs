@@ -267,6 +267,7 @@ impl UtilityVmBuilder {
                 confidential: self.confidential,
                 guest: self.guest,
                 devices: Mutex::new(devices),
+                sharing: resources::Sharing::default(),
             }),
         })
     }
@@ -293,6 +294,7 @@ pub(crate) struct Machine {
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) confidential: bool,
     devices: Mutex<resources::Devices>,
+    sharing: resources::Sharing,
 }
 
 fn default_topology() -> Topology {

@@ -17,15 +17,17 @@ use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::Foundation::{HANDLE, MAX_PATH, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Console::HPCON;
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::System::Threading::*;
 use winerror_rs::{Error, Result};
 use winutils_rs::wide::to_wide;
 
 use super::super::child::{Collect, ExitStatus, Output};
-use super::super::command::{Stdio, push_arg};
+use super::super::command::{Stdio, push_quoted};
+use super::super::job::Job;
 use super::HostProcessContainer;
 use super::streams::{PseudoConsole, Streams};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
@@ -45,15 +47,23 @@ const ROOT_VARIABLE: &str = "CONTAINER_SANDBOX_MOUNT_POINT";
 /// [`output`](Self::output).
 ///
 /// `cmd.exe` starts the program, since only a process in the container can
-/// see the image. So `%NAME%` in an argument is replaced with the variable's
-/// value, and a program that doesn't exist makes `cmd.exe` exit with code 1.
-#[derive(Debug, Clone)]
+/// see the image. A program that doesn't exist makes it exit with code 1. It
+/// replaces `%NAME%` in the program's name, and in a
+/// [`raw_arg`](Self::raw_arg), with a variable's value, and it takes 8,191
+/// characters for the whole command. Other arguments reach the program as
+/// they are.
+///
+/// A batch file is different, because its arguments become a part of its
+/// lines. Don't give one an argument from someone you don't trust.
+#[derive(Clone)]
 #[must_use = "a command does nothing until it is started"]
 pub struct HostCommand<'a> {
     container: &'a HostProcessContainer,
-    line: String,
+    program: String,
+    /// Each argument, as `cmd.exe` reads it, with a space before it.
+    arguments: String,
     directory: String,
-    environment: BTreeMap<String, String>,
+    environment: Environment,
     console: Option<(u16, u16)>,
     stdin: Stdio,
     /// `None` is the default of the method that starts it.
@@ -61,33 +71,67 @@ pub struct HostCommand<'a> {
     stderr: Option<Stdio>,
 }
 
-/// Adds `arg` to a command line that `cmd.exe` runs.
-fn push_shell_arg(line: &mut String, arg: &str) {
-    let special = |char| "&|<>()^,;=!'`+[]{}~@".contains(char);
-    if arg.contains(special) && !arg.contains([' ', '\t', '"']) {
-        // Quotes make these ordinary characters.
-        let slashes = arg.len() - arg.trim_end_matches('\\').len();
-        if !line.is_empty() {
-            line.push(' ');
+impl fmt::Debug for HostCommand<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the environment, which often has secrets.
+        f.debug_struct("HostCommand")
+            .field("program", &self.program)
+            .field("arguments", &self.arguments)
+            .field("directory", &self.directory)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Environment variables by their upper-case names: Windows ignores the case,
+/// and wants them in this order.
+type Environment = BTreeMap<String, (String, String)>;
+
+fn set(environment: &mut Environment, name: &str, value: &str) {
+    environment.insert(name.to_uppercase(), (name.to_owned(), value.to_owned()));
+}
+
+/// Whether `text` means itself to `cmd.exe` and to the C runtime.
+fn is_plain(text: &str) -> bool {
+    let plain = |char: char| char.is_alphanumeric() || r"-_./\:$#*?".contains(char);
+    !text.is_empty() && text.chars().all(plain)
+}
+
+/// Adds `text` to a command line so that `cmd.exe` passes it on as it is.
+fn push_literal(line: &mut String, text: &str) {
+    let mut after_percent = false;
+    for char in text.chars() {
+        // A caret takes away what the next character means to cmd, a quote
+        // too. Before that, cmd looks for the names of variables between
+        // percent signs, and no name starts with a caret.
+        if after_percent || "()%!^\"<>&|".contains(char) {
+            line.push('^');
         }
-        line.push('"');
+        line.push(char);
+        after_percent = char == '%';
+    }
+}
+
+/// Adds an argument to a command line that `cmd.exe` runs.
+fn push_shell_arg(line: &mut String, arg: &str) {
+    line.push(' ');
+    if is_plain(arg) {
         line.push_str(arg);
-        line.extend(std::iter::repeat_n('\\', slashes));
-        line.push('"');
     } else {
-        push_arg(line, arg);
+        // Most programs don't need all of these quotes, but a batch file does.
+        let mut quoted = String::new();
+        push_quoted(&mut quoted, arg);
+        push_literal(line, &quoted);
     }
 }
 
 impl<'a> HostCommand<'a> {
     pub(super) fn new(container: &'a HostProcessContainer, program: &str) -> Self {
-        let mut line = String::new();
-        push_shell_arg(&mut line, program);
         Self {
             container,
-            line,
+            program: program.to_owned(),
+            arguments: String::new(),
             directory: format!("{}\\", container.root),
-            environment: BTreeMap::new(),
+            environment: Environment::new(),
             console: None,
             stdin: Stdio::Null,
             stdout: None,
@@ -95,27 +139,28 @@ impl<'a> HostCommand<'a> {
         }
     }
 
-    /// Adds an argument, quoted if needed.
+    /// Adds an argument. It can't have line breaks.
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
-        push_shell_arg(&mut self.line, arg.as_ref());
+        push_shell_arg(&mut self.arguments, arg.as_ref());
         self
     }
 
-    /// Adds arguments, each quoted if needed.
+    /// Adds arguments.
     pub fn args<S: AsRef<str>>(self, args: impl IntoIterator<Item = S>) -> Self {
         args.into_iter().fold(self, Self::arg)
     }
 
-    /// Adds text to the command line as it is, after a space.
+    /// Adds text to the command line as it is, after a space. `cmd.exe` reads
+    /// it: `&` starts another command, for example, and `>` writes to a file.
     pub fn raw_arg(mut self, text: &str) -> Self {
-        self.line.push(' ');
-        self.line.push_str(text);
+        self.arguments.push(' ');
+        self.arguments.push_str(text);
         self
     }
 
     /// Sets an environment variable.
     pub fn env(mut self, name: &str, value: &str) -> Self {
-        self.environment.insert(name.to_owned(), value.to_owned());
+        set(&mut self.environment, name, value);
         self
     }
 
@@ -178,51 +223,74 @@ impl<'a> HostCommand<'a> {
     /// The environment for the new process.
     fn environment_block(&self) -> Result<Vec<u16>> {
         let mut variables = self.container.account.with_token(user_environment)?;
-        let mut set = |name: &str, value: &str| {
-            variables.retain(|(existing, _)| !existing.eq_ignore_ascii_case(name));
-            variables.push((name.to_owned(), value.to_owned()));
-        };
-        set(ROOT_VARIABLE, &self.container.root);
-        for (name, value) in &self.environment {
-            set(name, value);
-        }
+        let root = &self.container.root;
+        set(&mut variables, ROOT_VARIABLE, root);
+        variables.extend(self.environment.clone());
         // Programs in the image's root are found too.
-        match variables
-            .iter_mut()
-            .find(|(name, _)| name.eq_ignore_ascii_case("PATH"))
-        {
-            Some((_, path)) => {
-                *path = format!("{};{}\\", path.trim_end_matches(';'), self.container.root);
-            }
-            None => variables.push(("PATH".to_owned(), format!("{}\\", self.container.root))),
-        }
-        variables.sort_by_key(|(name, _)| name.to_uppercase());
+        let path = match variables.get("PATH") {
+            Some((_, path)) => format!("{};{root}\\", path.trim_end_matches(';')),
+            None => format!("{root}\\"),
+        };
+        set(&mut variables, "PATH", &path);
         let mut block = Vec::new();
-        for (name, value) in variables {
+        for (name, value) in variables.values() {
             block.extend(to_wide(&format!("{name}={value}")));
         }
         block.push(0);
         Ok(block)
     }
 
-    /// Starts the process, without waiting for it to exit.
-    pub fn spawn(self) -> Result<HostChild> {
-        if self.line.contains('\0') || self.directory.contains(['\0', '"']) {
+    /// Refuses what `cmd.exe` or Windows would take for something else.
+    fn check(&self) -> Result<()> {
+        let paths = [&self.program, &self.directory];
+        let texts = [paths[0], paths[1], &self.arguments];
+        if texts.iter().any(|text| text.contains(['\0', '\r', '\n']))
+            || paths.iter().any(|path| path.contains('"'))
+        {
             return Err(invalid(
-                "the command or its folder has a character that can't be used",
+                "a command can't have line breaks or null characters, \
+                 nor its program or folder a quote",
             ));
         }
+        for (name, value) in self.environment.values() {
+            if name.is_empty() || name.contains(['\0', '=']) || value.contains('\0') {
+                return Err(invalid(format!(
+                    "{name:?} can't be the name of a variable, or its value has a null character"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// What `cmd.exe` runs: it goes to the folder, and starts the program.
+    fn shell_line(&self) -> String {
+        let mut line = "cd /d ".to_owned();
+        push_literal(&mut line, &format!("\"{}\"", self.directory));
+        line.push_str(" && ");
+        if is_plain(&self.program) {
+            line.push_str(&self.program);
+        } else {
+            // A caret doesn't keep the parts of a program's name together.
+            line.push_str(&format!("\"{}\"", self.program));
+        }
+        line.push_str(&self.arguments);
+        line
+    }
+
+    /// Starts the process, without waiting for it to exit.
+    pub fn spawn(self) -> Result<HostChild> {
+        self.check()?;
         let environment = self.environment_block()?;
-        // With /s, cmd removes only the outer quotes.
-        let line = format!(
-            r#"cmd.exe /d /s /c "cd /d "{}" && {}""#,
-            self.directory, self.line
-        );
-        let mut line = to_wide(&line);
+        // Without what a user or the registry can set cmd up to do. With /s,
+        // it removes only the outer quotes.
+        let line = format!(r#"cmd.exe /d /e:on /v:off /s /c "{}""#, self.shell_line());
+        let (shell, mut line) = (shell()?, to_wide(&line));
 
         let mut attributes = AttributeList::new(3)?;
-        let job = [self.container.job.raw()];
-        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &job)?;
+        // Inside the container's job, one of its own to stop it by.
+        let job = Job::new()?;
+        let jobs = [self.container.job.raw(), job.raw()];
+        attributes.set(PROC_THREAD_ATTRIBUTE_JOB_LIST, &jobs)?;
 
         let streams = Streams::new(
             [
@@ -255,13 +323,13 @@ impl<'a> HostCommand<'a> {
         }
         let inherit = i32::from(streams.console.is_none());
         let mut created = PROCESS_INFORMATION::default();
-        // SAFETY: the command line is writable and NUL-terminated; the
-        // environment ends with an empty string; the attributes, and the
-        // handles they point to, live across the call.
+        // SAFETY: the strings are NUL-terminated, and the command line is
+        // writable; the environment ends with an empty string; the attributes,
+        // and the handles they point to, live across the call.
         let done = unsafe {
             match self.container.account.token() {
                 None => CreateProcessW(
-                    ptr::null(),
+                    shell.as_ptr(),
                     line.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
@@ -274,7 +342,7 @@ impl<'a> HostCommand<'a> {
                 ),
                 Some(token) => CreateProcessAsUserW(
                     token,
-                    ptr::null(),
+                    shell.as_ptr(),
                     line.as_mut_ptr(),
                     ptr::null(),
                     ptr::null(),
@@ -289,7 +357,7 @@ impl<'a> HostCommand<'a> {
         };
         if done == 0 {
             let error = Error::from_last_error();
-            return Err(error.set_detail(format!("could not start {}", self.line)));
+            return Err(error.set_detail(format!("could not start {}", self.program)));
         }
         // SAFETY: the call returned both handles, which nothing else owns.
         let process = unsafe {
@@ -302,17 +370,30 @@ impl<'a> HostCommand<'a> {
             stdout: streams.stdout,
             stderr: streams.stderr,
             process,
+            job,
             console: streams.console,
         })
     }
 }
 
+/// The path of `cmd.exe`. A program with that name in the current folder, or
+/// next to this one, must not run in its place.
+fn shell() -> Result<Vec<u16>> {
+    let mut folder = [0; MAX_PATH as usize];
+    // SAFETY: the buffer has the length passed.
+    let length = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), MAX_PATH) } as usize;
+    if !(1..folder.len()).contains(&length) {
+        return Err(Error::from_last_error().set_detail("Windows has no system folder"));
+    }
+    Ok([&folder[..length], &to_wide(r"\cmd.exe")].concat())
+}
+
 /// The variables of the token's user and of the system.
-fn user_environment(token: HANDLE) -> Result<Vec<(String, String)>> {
+fn user_environment(token: HANDLE) -> Result<Environment> {
     let mut block = ptr::null_mut();
     // SAFETY: the token is open, and the output is valid.
     check_bool(unsafe { CreateEnvironmentBlock(&mut block, token, 0) })?;
-    let mut variables = Vec::new();
+    let mut variables = Environment::new();
     let mut start = block.cast::<u16>().cast_const();
     loop {
         // SAFETY: the block is a list of NUL-terminated strings that ends
@@ -328,8 +409,8 @@ fn user_environment(token: HANDLE) -> Result<Vec<(String, String)>> {
         }
         let entry = String::from_utf16_lossy(entry);
         // Names of hidden variables start with `=`.
-        if let Some(at) = entry.get(1..).and_then(|rest| rest.find('=')) {
-            variables.push((entry[..=at].to_owned(), entry[at + 2..].to_owned()));
+        if let Some((at, _)) = entry.char_indices().skip(1).find(|(_, char)| *char == '=') {
+            set(&mut variables, &entry[..at], &entry[at + 1..]);
         }
     }
     // SAFETY: the block was allocated above and isn't used after this.
@@ -400,8 +481,10 @@ impl Drop for AttributeList {
     }
 }
 
-/// A process running in a [`HostProcessContainer`]. Dropping it closes the
-/// pipes but doesn't stop the process.
+/// A process running in a [`HostProcessContainer`].
+///
+/// Dropping it closes the pipes but doesn't stop the process. One with a
+/// [console](HostCommand::console) loses that, which ends most programs.
 pub struct HostChild {
     id: u32,
     /// The process's standard input, if piped. Drop it to end the input.
@@ -411,6 +494,8 @@ pub struct HostChild {
     /// The process's standard error, if piped.
     pub stderr: Option<PipeReader>,
     process: OwnedHandle,
+    /// Has the process, and what it starts.
+    job: Job,
     console: Option<PseudoConsole>,
 }
 
@@ -436,23 +521,10 @@ impl HostChild {
         console.resize(width, height)
     }
 
-    /// Stops `cmd.exe` at once, but not what it started: for that, use
-    /// [`HostProcessContainer::terminate`]. Does nothing if it already
-    /// exited.
+    /// Stops the process at once, and what it started. Does nothing if they
+    /// already exited.
     pub fn kill(&self) -> Result<()> {
-        if self.exit_status()?.is_some() {
-            return Ok(());
-        }
-        // SAFETY: the handle is open.
-        if unsafe { TerminateProcess(self.process.as_raw_handle(), 1) } == 0 {
-            let error = Error::from_last_error();
-            // It may have exited in between.
-            return match self.exit_status()? {
-                Some(_) => Ok(()),
-                None => Err(error),
-            };
-        }
-        Ok(())
+        self.job.terminate()
     }
 
     /// How the process exited, or `None` if it still runs.
@@ -593,13 +665,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arguments_survive_the_shell() {
+    fn arguments_mean_nothing_to_the_shell() {
         for (arg, expected) in [
-            ("plain", "plain"),
-            ("a&b", r#""a&b""#),
-            (r"a&b\", r#""a&b\\""#),
-            ("two words", r#""two words""#),
-            ("", r#""""#),
+            (r"C:\plain", r" C:\plain"),
+            ("", r#" ^"^""#),
+            ("two words", r#" ^"two words^""#),
+            (r"a&b\", r#" ^"a^&b\\^""#),
+            (r#"" & calc & ""#, r#" ^"\^" ^& calc ^& \^"^""#),
+            ("%PATH%", r#" ^"^%^PATH^%^""#),
+            ("%PATH:a=b%", r#" ^"^%^PATH:a=b^%^""#),
+            ("100% !", r#" ^"100^%^ ^!^""#),
         ] {
             let mut line = String::new();
             push_shell_arg(&mut line, arg);
