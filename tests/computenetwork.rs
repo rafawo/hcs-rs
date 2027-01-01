@@ -11,6 +11,8 @@
 
 #![cfg(windows)]
 
+mod common;
+
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -40,7 +42,13 @@ fn open_missing_network() {
 
 #[test]
 fn port_reservations() {
-    for entry in computenetwork::guest_network_port_reservations().unwrap() {
+    let reservations = computenetwork::guest_network_port_reservations();
+    if common::windows_build() < 26100 {
+        let error = reservations.unwrap_err();
+        assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
+        return;
+    }
+    for entry in reservations.unwrap() {
         println!("{entry:?}");
     }
 }

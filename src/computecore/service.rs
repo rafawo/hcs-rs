@@ -38,7 +38,7 @@ pub fn modify_service_settings(settings: &str) -> Result<String> {
 }
 
 /// Submits a Windows Error Reporting report for a guest crash, from a
-/// `CrashReport` document.
+/// `CrashReport` document. **Not tested.**
 pub fn submit_wer_report(settings: &str) -> Result<()> {
     let settings = WideArg::new(settings)?;
     // SAFETY: `settings` is NUL-terminated.
@@ -78,7 +78,7 @@ pub fn revoke_vm_access(vm_id: &str, path: &Path) -> Result<()> {
     check(unsafe { ffi::HcsRevokeVmAccess(vm_id.as_ptr(), path.as_ptr()) }?)
 }
 
-/// Lets every VM open `path`, by adding the VM group's SID to the file's
+/// Lets every VM read `path`, by adding the VM group's SID to the file's
 /// access list. Added in Windows Server 2022.
 pub fn grant_vm_group_access(path: &Path) -> Result<()> {
     let path = WideArg::path(path)?;

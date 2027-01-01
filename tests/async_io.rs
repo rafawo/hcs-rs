@@ -18,7 +18,7 @@ use std::pin::pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use hcs_rs::computecore::{ComputeSystem, OperationFuture, PipeReader, PipeWriter, Process};
 use windows_sys::Win32::Foundation::{GENERIC_WRITE, INVALID_HANDLE_VALUE};
@@ -27,6 +27,9 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
 use winerror_rs::codes;
+
+/// Longer than anything here ever takes.
+const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// The smallest possible runtime: one future, on this thread.
 fn block_on<F: Future>(future: F) -> F::Output {
@@ -42,7 +45,9 @@ fn block_on<F: Future>(future: F) -> F::Output {
         if let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
             return output;
         }
-        std::thread::park_timeout(Duration::from_secs(60));
+        let parked = Instant::now();
+        std::thread::park_timeout(TIMEOUT);
+        assert!(parked.elapsed() < TIMEOUT, "nothing woke the task");
     }
 }
 

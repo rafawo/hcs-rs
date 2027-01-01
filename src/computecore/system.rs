@@ -10,13 +10,14 @@
 
 use core::ffi::c_void;
 use core::fmt;
-use std::os::windows::io::{AsRawHandle, BorrowedHandle};
+use std::os::windows::io::{AsRawHandle, BorrowedHandle, BorrowedSocket};
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::Result;
 
-use super::event::{Event, EventOptions, Events, already_exited, event_callback};
+use super::LIVE_MIGRATION_SOCKET;
+use super::event::{Event, EventOptions, Events, already_exited, event_callback, waited};
 use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
 use super::future::OperationFuture;
 use super::operation::{Operation, ProcessInfo};
@@ -103,12 +104,20 @@ pub(crate) use options_call;
 impl ComputeSystem {
     /// Creates a compute system with `id` from a `ComputeSystem` document.
     /// Blocks until the system is created; it isn't started yet.
+    ///
+    /// It gets the default security descriptor, and the handle has all access.
+    /// For others, call `HcsCreateComputeSystem` yourself and pass the handle
+    /// to [`from_raw`](Self::from_raw).
     pub fn create(id: &str, configuration: &str) -> Result<Self> {
         Self::created(|operation| Self::create_with(operation, id, configuration))
     }
 
     /// Creates a compute system as [`create`](Self::create) does. Resolves
     /// when it is created.
+    ///
+    /// Dropping the future closes the handle but doesn't stop HCS from creating
+    /// the system. It then goes away by itself only if the document sets
+    /// `ShouldTerminateOnLastHandleClosed`.
     pub async fn create_async(id: &str, configuration: &str) -> Result<Self> {
         Self::created_async(|operation| Self::create_with(operation, id, configuration)).await
     }
@@ -152,7 +161,11 @@ impl ComputeSystem {
     }
 
     /// Creates a compute system as [`create`](Self::create) does, in the
-    /// namespace `namespace`. Added in Windows Server 2022.
+    /// namespace `namespace`.
+    ///
+    /// The three functions for namespaces are in Microsoft's reference since
+    /// Windows Server 2022, but that and Windows Server 2025 don't implement
+    /// them yet: they fail with `E_NOTIMPL`.
     pub fn create_in_namespace(namespace: &str, id: &str, configuration: &str) -> Result<Self> {
         Self::created(|operation| {
             Self::create_in_namespace_with(operation, namespace, id, configuration)
@@ -161,7 +174,7 @@ impl ComputeSystem {
 
     /// Creates a compute system as
     /// [`create_in_namespace`](Self::create_in_namespace) does. Resolves when
-    /// it is created. Added in Windows Server 2022.
+    /// it is created.
     pub async fn create_in_namespace_async(
         namespace: &str,
         id: &str,
@@ -174,7 +187,7 @@ impl ComputeSystem {
     }
 
     /// Starts creating a compute system in the namespace `namespace` on
-    /// `operation`. Added in Windows Server 2022.
+    /// `operation`. See [`create_in_namespace`](Self::create_in_namespace).
     pub fn create_in_namespace_with(
         operation: &Operation,
         namespace: &str,
@@ -199,7 +212,7 @@ impl ComputeSystem {
         Ok(Self::from_handle(handle, true))
     }
 
-    /// Opens the existing compute system `id`.
+    /// Opens the existing compute system `id`, with all access.
     pub fn open(id: &str) -> Result<Self> {
         let id = WideArg::new(id)?;
         let mut handle = core::ptr::null_mut();
@@ -209,7 +222,7 @@ impl ComputeSystem {
     }
 
     /// Opens the existing compute system `id` in the namespace `namespace`.
-    /// Added in Windows Server 2022.
+    /// See [`create_in_namespace`](Self::create_in_namespace).
     pub fn open_in_namespace(namespace: &str, id: &str) -> Result<Self> {
         let namespace = WideArg::new(namespace)?;
         let id = WideArg::new(id)?;
@@ -251,7 +264,8 @@ impl ComputeSystem {
     }
 
     /// Lists the compute systems in the namespace `namespace`, as
-    /// [`enumerate`](Self::enumerate) does. Added in Windows Server 2022.
+    /// [`enumerate`](Self::enumerate) does. See
+    /// [`create_in_namespace`](Self::create_in_namespace).
     pub fn enumerate_in_namespace(namespace: &str, query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
         Self::enumerate_in_namespace_with(&operation, namespace, query)?;
@@ -260,7 +274,7 @@ impl ComputeSystem {
 
     /// Lists the compute systems as
     /// [`enumerate_in_namespace`](Self::enumerate_in_namespace) does.
-    /// Resolves to the list. Added in Windows Server 2022.
+    /// Resolves to the list.
     pub async fn enumerate_in_namespace_async(
         namespace: &str,
         query: Option<&str>,
@@ -272,7 +286,8 @@ impl ComputeSystem {
     }
 
     /// Starts listing the compute systems in the namespace `namespace` on
-    /// `operation`; its result is the list. Added in Windows Server 2022.
+    /// `operation`; its result is the list. See
+    /// [`create_in_namespace`](Self::create_in_namespace).
     pub fn enumerate_in_namespace_with(
         operation: &Operation,
         namespace: &str,
@@ -299,7 +314,11 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Asks the guest to shut down cleanly.
+        /// Asks the guest to shut down cleanly. The call completes when the
+        /// guest has, or refused to, so this takes as long as the guest's
+        /// programs need, without a limit. To have one, start the call with
+        /// `shutdown_with` and a new operation, which can be dropped at once,
+        /// and then [`wait_for_exit`](Self::wait_for_exit).
         shutdown,
         shutdown_with,
         shutdown_async,
@@ -352,30 +371,70 @@ impl ComputeSystem {
     options_call!(
         /// Prepares a running VM to migrate to another host. `options` is a
         /// `MigrationInitializeOptions` document. Not in Microsoft's
-        /// reference; only newer Windows versions have it.
+        /// reference. Windows Server 2025 has it, Windows Server 2022 doesn't.
         initialize_live_migration_on_source,
         initialize_live_migration_on_source_with,
         initialize_live_migration_on_source_async,
         HcsInitializeLiveMigrationOnSource,
         handle
     );
-    options_call!(
-        /// Starts the source's side of a live migration. The operation needs
-        /// the connection to the other host, from
-        /// [`Operation::add_socket`], so use the `_with` form. `options` is
-        /// a `MigrationStartOptions` document. Not in Microsoft's reference;
-        /// only newer Windows versions have it.
-        start_live_migration_on_source,
-        start_live_migration_on_source_with,
-        start_live_migration_on_source_async,
-        HcsStartLiveMigrationOnSource,
-        handle
-    );
+
+    /// Starts the source's side of a live migration over `connection`, the
+    /// connection to the other host. `options` is a `MigrationStartOptions`
+    /// document. Not in Microsoft's reference. Windows Server 2025 has it,
+    /// Windows Server 2022 doesn't.
+    ///
+    /// Blocks until the call completes. The connection must stay open until the
+    /// migration ends.
+    pub fn start_live_migration_on_source(
+        &self,
+        connection: BorrowedSocket<'_>,
+        options: Option<&str>,
+    ) -> Result<()> {
+        let operation = Operation::new()?;
+        operation.add_socket(LIVE_MIGRATION_SOCKET, connection)?;
+        self.start_live_migration_on_source_with(&operation, options)?;
+        operation.wait(None).map(drop)
+    }
+
+    /// Starts a live migration as
+    /// [`start_live_migration_on_source`](Self::start_live_migration_on_source)
+    /// does. Resolves when the call completes.
+    pub async fn start_live_migration_on_source_async(
+        &self,
+        connection: BorrowedSocket<'_>,
+        options: Option<&str>,
+    ) -> Result<()> {
+        OperationFuture::start(|operation| {
+            operation.add_socket(LIVE_MIGRATION_SOCKET, connection)?;
+            self.start_live_migration_on_source_with(operation, options)
+        })?
+        .await
+        .map(drop)
+    }
+
+    /// Starts a live migration on `operation`, which needs the connection to
+    /// the other host from [`Operation::add_socket`], under
+    /// [`LIVE_MIGRATION_SOCKET`]. Otherwise as
+    /// [`start_live_migration_on_source`](Self::start_live_migration_on_source).
+    pub fn start_live_migration_on_source_with(
+        &self,
+        operation: &Operation,
+        options: Option<&str>,
+    ) -> Result<()> {
+        let options = WideArg::optional(options)?;
+        // SAFETY: both handles are open and `options` is null or
+        // NUL-terminated.
+        operation.run(|operation| unsafe {
+            ffi::HcsStartLiveMigrationOnSource(self.handle, operation, options.as_ptr())
+        })
+    }
+
     options_call!(
         /// Sends or receives the VM's memory, on either side of a live
         /// migration. `options` is a `MigrationTransferOptions` document.
-        /// Not in Microsoft's reference; only newer Windows versions have
-        /// it.
+        /// Not in Microsoft's reference. Windows Server 2025 has it, Windows
+        /// Server 2022 doesn't.
         start_live_migration_transfer,
         start_live_migration_transfer_with,
         start_live_migration_transfer_async,
@@ -385,7 +444,8 @@ impl ComputeSystem {
     options_call!(
         /// Ends a live migration, by resuming or stopping the VM on this
         /// side. `options` is a `MigrationFinalizedOptions` document. Not in
-        /// Microsoft's reference; only newer Windows versions have it.
+        /// Microsoft's reference. Windows Server 2025 has it, Windows Server
+        /// 2022 doesn't.
         finalize_live_migration,
         finalize_live_migration_with,
         finalize_live_migration_async,
@@ -394,8 +454,8 @@ impl ComputeSystem {
     );
     options_call!(
         /// Cancels a live migration. `options` is a `MigrationCancelOptions`
-        /// document. Not in Microsoft's reference; only newer Windows
-        /// versions have it.
+        /// document. Not in Microsoft's reference. **Not tested**, as not even
+        /// Windows Server 2025 has it.
         cancel_live_migration,
         cancel_live_migration_with,
         cancel_live_migration_async,
@@ -462,7 +522,8 @@ impl ComputeSystem {
     }
 
     /// Waits for the compute system to stop, forever if `timeout` is
-    /// `None`, and returns its `SystemExitStatus` document. Added in
+    /// `None`, and returns its `SystemExitStatus` document. It fails with
+    /// `HCS_E_OPERATION_TIMEOUT` if the timeout passes first. Added in
     /// Windows Server 2022.
     pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
         let mut document = LocalString::new();
@@ -471,7 +532,7 @@ impl ComputeSystem {
         let hresult = unsafe {
             ffi::HcsWaitForComputeSystemExit(self.handle, timeout_ms(timeout), &mut document.0)
         }?;
-        check_with_document(hresult, &document)
+        waited(check_with_document(hresult, &document))
     }
 
     /// Resolves when the compute system stops, to its `SystemExitStatus`
@@ -479,7 +540,8 @@ impl ComputeSystem {
     /// wait, before or after the exit.
     ///
     /// On Windows Server 2019, if the system stopped before the first wait
-    /// on this value, the result is its `Properties` document instead.
+    /// on this value, the result is its `Properties` document instead, or
+    /// empty if it doesn't have that any more.
     ///
     /// To also use [`set_callback`](Self::set_callback) with options, call
     /// that first.
@@ -499,16 +561,29 @@ impl ComputeSystem {
             .await
     }
 
+    /// Has HCS report the exit to this handle from now on. Windows Server 2019
+    /// may not say anything about a system that stopped before.
+    #[cfg(feature = "containers")]
+    pub(crate) fn watch_exit(&self) -> Result<()> {
+        self.events
+            .watch(|options, context| register(self.handle, options, context))
+    }
+
     /// Calls `callback` for the compute system's events, such as
     /// [`SystemExited`](super::EventKind::SystemExited), until the handle is
-    /// closed. Calls come from HCS threads, one at a time. A panic in the
-    /// callback is caught and ignored.
+    /// closed. An exit that already happened is reported too, if need be
+    /// before this returns.
     ///
-    /// HCS allows one callback per handle; a second call fails with
-    /// `HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET`.
+    /// Calls come from HCS threads, one at a time. A panic in the callback is
+    /// caught and ignored. HCS allows one callback per handle; a second call
+    /// fails with `HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET`.
+    ///
+    /// Dropping this value waits for a call that is running, unless it is that
+    /// call that drops it. So don't drop it while you hold a lock that the
+    /// callback takes.
     pub fn set_callback<F>(&mut self, options: EventOptions, callback: F) -> Result<()>
     where
-        F: FnMut(&Event<'_>) + Send + 'static,
+        F: FnMut(&Event) + Send + 'static,
     {
         let handle = self.handle;
         self.events
@@ -522,25 +597,41 @@ impl ComputeSystem {
     pub fn create_process(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
         let operation = Operation::new()?;
         let process = self.create_process_with(&operation, parameters)?;
-        let (info, _) = operation.wait_with_process_info(None)?;
+        let info = match operation.wait_with_process_info(None) {
+            Ok((info, _)) => info,
+            // On Windows Server 2022, waiting can fail although the process
+            // runs. Then the process knows the rest.
+            Err(error) => process.info().map_err(|_| error)?,
+        };
         Ok((process, info))
     }
 
     /// Starts a process as [`create_process`](Self::create_process) does.
     /// Resolves when it has started.
+    ///
+    /// Dropping the future doesn't stop HCS from starting the process.
     pub async fn create_process_async(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
         let mut process = None;
-        let (info, _) = OperationFuture::start(|operation| {
+        let started = OperationFuture::start(|operation| {
             process = Some(self.create_process_with(operation, parameters)?);
             Ok(())
         })?
         .with_process_info()
-        .await?;
-        Ok((process.expect("the call returned a handle"), info))
+        .await;
+        let process = process.expect("the call returned a handle");
+        let info = match started {
+            Ok((info, _)) => info,
+            // As in `create_process`.
+            Err(error) => process.info_async().await.map_err(|_| error)?,
+        };
+        Ok((process, info))
     }
 
-    /// Starts creating a process on `operation`. Its pipes come from
-    /// [`Operation::wait_with_process_info`] once it completes.
+    /// Starts creating a process on `operation`. Once it completes, take the
+    /// process's pipes, if it has any, with
+    /// [`Operation::wait_with_process_info`] or
+    /// [`Operation::result_with_process_info`]. The process can't write more
+    /// than its pipes hold until somebody reads them.
     pub fn create_process_with(&self, operation: &Operation, parameters: &str) -> Result<Process> {
         let parameters = WideArg::new(parameters)?;
         let mut process = core::ptr::null_mut();
@@ -560,7 +651,7 @@ impl ComputeSystem {
         Ok(unsafe { Process::from_raw(process) })
     }
 
-    /// Opens the process `process_id` in the compute system.
+    /// Opens the process `process_id` in the compute system, with all access.
     pub fn open_process(&self, process_id: u32) -> Result<Process> {
         let mut process = core::ptr::null_mut();
         // SAFETY: the handle is open and `process` receives the handle.
@@ -624,16 +715,11 @@ impl ComputeSystem {
 impl Drop for ComputeSystem {
     /// Closes the handle. See [Closing the last handle](ComputeSystem#closing-the-last-handle).
     fn drop(&mut self) {
-        if !self.owned {
-            return;
-        }
-        // SAFETY: the handle is open and owned by `self`. HCS doesn't call
-        // a handle's callback once `HcsCloseComputeSystem` has returned.
-        let closed = unsafe { ffi::HcsCloseComputeSystem(self.handle) }.is_ok();
-        // If the close never ran, HCS may still call back: keep the callback
-        // registered. Otherwise dropping `events` unregisters it.
-        if !closed {
-            self.events.keep();
+        if self.owned {
+            let handle = self.handle as usize;
+            // SAFETY: the handle is open, and `self` owned it.
+            self.events
+                .close(move || unsafe { ffi::HcsCloseComputeSystem(handle as HCS_SYSTEM) }.is_ok());
         }
     }
 }

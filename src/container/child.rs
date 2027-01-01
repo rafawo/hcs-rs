@@ -13,16 +13,14 @@ use core::future::poll_fn;
 use core::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use winerror_rs::{Result, codes};
+use winerror_rs::{Error, Result, codes};
 
 use crate::computecore::{PipeReader, PipeWriter, Process, ProcessInfo, block_on, block_on_until};
-use crate::error::io_error;
+use crate::error::{from_document, io_error, unexpected};
 #[cfg(feature = "guest")]
 use crate::guest::GuestProcess;
 use crate::json::{from_json, to_json};
-use crate::schema::process::{
-    CloseHandle, ConsoleSize, ModifyOperation, ProcessModifyRequest, StdHandle,
-};
+use crate::schema::process::{ConsoleSize, ModifyOperation, ProcessModifyRequest};
 use crate::schema::responses::system::ProcessStatus;
 
 /// How a process exited.
@@ -155,14 +153,11 @@ impl Child {
             return Ok(());
         }
         drop(stdin);
-        let request = ProcessModifyRequest {
-            operation: ModifyOperation::CloseHandle,
-            close_handle: Some(CloseHandle {
-                handle: StdHandle::StdIn,
-            }),
-            ..ProcessModifyRequest::default()
-        };
-        exiting(self.modify(&request).await)
+        match &self.process {
+            Running::System(process) => exiting(process.close_stdin_async().await),
+            #[cfg(feature = "guest")]
+            Running::Guest(_) => Ok(()),
+        }
     }
 
     /// Changes the size of the console, in characters.
@@ -214,6 +209,8 @@ impl Child {
     /// ends its standard input if it is still piped, so the process doesn't
     /// wait for more.
     ///
+    /// If its VM stops first, this fails, with `HCS_E_TERMINATED` for example.
+    ///
     /// A process that a Linux VM's agent runs without HCS, from a
     /// `GuestConnection`, only counts as exited once its piped output was
     /// read to its end or dropped.
@@ -246,11 +243,7 @@ impl Child {
                 return process.exited().await.map(|code| ExitStatus { code });
             }
         };
-        let document = process.wait_for_exit_async().await?;
-        let status: ProcessStatus = from_json(&document, "the exit status")?;
-        Ok(ExitStatus {
-            code: status.exit_code,
-        })
+        ended(&process.wait_for_exit_async().await?)
     }
 
     /// Reads the piped output to its end, then waits for the process to
@@ -320,6 +313,22 @@ impl Collect {
     }
 }
 
+/// How a process ended, from its last `document`.
+fn ended(document: &str) -> Result<ExitStatus> {
+    let status: ProcessStatus = from_json(document, "the exit status")?;
+    // The exit code is 0 in these, as if the process had succeeded.
+    if status.last_wait_result != 0 {
+        return Err(Error::with_detail(
+            from_document(status.last_wait_result),
+            "HCS lost the process, whose VM may have stopped",
+        ));
+    }
+    if !status.exited {
+        return Err(unexpected("the process is still running"));
+    }
+    Ok(ExitStatus::new(status.exit_code))
+}
+
 /// A request to a process that has already exited is fine. While it exits, HCS
 /// may find neither the process nor its input.
 fn exiting(result: Result<()>) -> Result<()> {
@@ -327,5 +336,25 @@ fn exiting(result: Result<()>) -> Result<()> {
     match result {
         Err(error) if gone.contains(&error.code()) => Ok(()),
         result => result,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_lost_process_is_no_success() {
+        let status = |exited: bool, result: i32| {
+            ended(&format!(
+                r#"{{"ProcessId":7,"Exited":{exited},"ExitCode":0,"LastWaitResult":{result}}}"#
+            ))
+        };
+        assert!(status(true, 0).unwrap().success());
+        // What HCS says when the VM was terminated.
+        let error = status(true, -1_070_137_081).unwrap_err();
+        assert_eq!(error.code(), codes::HCS_E_TERMINATED);
+        let error = status(false, 0).unwrap_err();
+        assert_eq!(error.code(), codes::E_UNEXPECTED);
     }
 }

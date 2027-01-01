@@ -10,16 +10,18 @@
 
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use winerror_rs::{Error, Result, codes};
 
 #[cfg(feature = "sockets")]
 use crate::Guid;
-use crate::computecore::{ComputeSystem, block_on_until};
+use crate::computecore::{ComputeSystem, Operation, block_on_until};
 use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::system::{ModifySettingRequest, PropertyQuery, PropertyType};
-use crate::schema::responses::system::{ProcessDetails, Properties, Statistics, SystemExitStatus};
+use crate::schema::responses::system::{
+    NotificationType, ProcessDetails, Properties, Statistics, SystemExitStatus,
+};
 
 /// The property `kind` of `system`, or its basic ones.
 pub(crate) async fn properties(
@@ -81,24 +83,106 @@ pub(crate) async fn remove(system: &ComputeSystem, path: &str) -> Result<()> {
     system.modify_async(&request).await
 }
 
-/// Stopping a system that has already stopped is fine.
+/// Stopping a system that has already stopped is fine. Windows Server 2022
+/// doesn't find it any more, except for the program that stopped it.
 pub(crate) fn stopping(result: Result<()>) -> Result<()> {
+    let gone = [
+        codes::HCS_E_SYSTEM_ALREADY_STOPPED,
+        codes::HCS_E_SYSTEM_NOT_FOUND,
+    ];
     match result {
-        Err(error) if error.code() == codes::HCS_E_SYSTEM_ALREADY_STOPPED => Ok(()),
+        Err(error) if gone.contains(&error.code()) => Ok(()),
         result => result,
     }
 }
 
+/// Asks `system` to shut down. HCS only completes the call when the system has
+/// stopped, so nothing waits for that here. The shutdown goes on without it.
+pub(crate) fn shutdown(system: &ComputeSystem) -> Result<()> {
+    // Afterwards, Windows Server 2019 may not say that it has stopped.
+    stopping(system.watch_exit())?;
+    let operation = Operation::new()?;
+    stopping(system.shutdown_with(&operation, None))
+}
+
 /// Resolves when `system` stops.
 pub(crate) async fn stopped(system: &ComputeSystem) -> Result<SystemExitStatus> {
-    let document = system.wait_for_exit_async().await?;
-    // A `Properties` document, on Windows Server 2019, has no status.
-    Ok(serde_json::from_str(&document).unwrap_or_default())
+    exit_status(&system.wait_for_exit_async().await?)
 }
 
 /// Waits for `system` to stop, forever if `timeout` is `None`.
 pub(crate) fn wait(system: &ComputeSystem, timeout: Option<Duration>) -> Result<SystemExitStatus> {
+    within(timeout, stopped(system))
+}
+
+/// Stops `system` at once, and resolves when it has stopped.
+pub(crate) async fn stop(system: &ComputeSystem) -> Result<()> {
+    // Afterwards, Windows Server 2019 may not say that it has.
+    stopping(system.watch_exit())?;
+    stopping(system.terminate_async(None).await)?;
+    stopped(system).await.map(drop)
+}
+
+/// Waits for `future`, but for `timeout` at most.
+pub(crate) fn within<T>(
+    timeout: Option<Duration>,
+    future: impl Future<Output = Result<T>>,
+) -> Result<T> {
     let deadline = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
-    block_on_until(stopped(system), deadline)
+    block_on_until(future, deadline)
         .unwrap_or_else(|| Err(Error::new(codes::HCS_E_OPERATION_TIMEOUT)))
+}
+
+/// How a system ended, from the document of its exit event.
+fn exit_status(document: &str) -> Result<SystemExitStatus> {
+    /// What tells a crash from a clean exit.
+    #[derive(Default, Deserialize)]
+    #[serde(default)]
+    struct Essentials {
+        #[serde(rename = "Status")]
+        status: i32,
+        #[serde(rename = "ExitType")]
+        exit_type: NotificationType,
+    }
+    let mut status = match document {
+        // Windows Server 2019 doesn't always have one.
+        "" => SystemExitStatus::default(),
+        // A detail that can't be read must not hide the rest.
+        document => serde_json::from_str(document).or_else(|_| {
+            let essentials: Essentials = from_json(document, "the exit status")?;
+            Ok::<_, Error>(SystemExitStatus {
+                status: essentials.status,
+                exit_type: essentials.exit_type,
+                ..SystemExitStatus::default()
+            })
+        })?,
+    };
+    if status.exit_type == NotificationType::None {
+        // It did stop.
+        status.exit_type = NotificationType::Unknown;
+    }
+    Ok(status)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_crash_is_never_a_clean_exit() {
+        let crashed = codes::HCS_E_UNEXPECTED_EXIT.0;
+        for details in ["", r#","Attribution":null"#, r#","Attribution":[7]"#] {
+            let document =
+                format!(r#"{{"Status":{crashed},"ExitType":"UnexpectedExit"{details}}}"#);
+            let status = exit_status(&document).unwrap();
+            assert_eq!(status.status, crashed);
+            assert_eq!(status.exit_type, NotificationType::UnexpectedExit);
+        }
+        // No document, one of an older Windows, and the system's properties.
+        for document in ["", r#"{"Status":0}"#, r#"{"Id":"x","State":"Stopped"}"#] {
+            let status = exit_status(document).unwrap();
+            assert_eq!(status.exit_type, NotificationType::Unknown, "{document}");
+        }
+        assert!(exit_status("stopped").is_err());
+    }
 }

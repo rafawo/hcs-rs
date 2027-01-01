@@ -16,29 +16,32 @@
 //! println!("{}", computecore::service_properties(None)?);
 //! println!("{}", ComputeSystem::enumerate(None)?);
 //!
-//! let system = ComputeSystem::open("my-container")?;
-//! system.pause(None)?;
-//! system.resume(None)?;
+//! // Only virtual machines can be paused.
+//! let machine = ComputeSystem::open("my-virtual-machine")?;
+//! machine.pause(None)?;
+//! machine.resume(None)?;
 //! # Ok(())
 //! # }
 //! ```
 //!
 //! # Async
 //!
-//! Calls that take time also have an `*_async` form, and
+//! Every call that takes an [`Operation`] also has an `*_async` form, and
 //! [`Process::wait_for_exit_async`] and [`ComputeSystem::wait_for_exit_async`]
-//! resolve on exit. They work with any async runtime. A process's standard
-//! pipes are [`PipeReader`] and [`PipeWriter`], which block by default and
-//! implement the futures-io traits with the `async` feature and tokio's with
-//! the `tokio` feature.
+//! resolve on exit. They work with any async runtime. The functions of this
+//! module, and opening a system or a process, only have a blocking form, as in
+//! Windows. A process's standard pipes are [`PipeReader`] and [`PipeWriter`],
+//! which block by default and implement the futures-io traits with the `async`
+//! feature and tokio's with the `tokio` feature.
 //!
 //! # Windows versions
 //!
 //! Every function loads computecore.dll and looks itself up on first use, so
 //! a program using this crate starts on any Windows build. A function the
 //! running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`, and a host
-//! without computecore.dll fails with `ERROR_MOD_NOT_FOUND`. Functions marked
-//! "Added in Windows Server 2022" also exist in Windows 11.
+//! without computecore.dll fails with `ERROR_MOD_NOT_FOUND`, also after the
+//! Windows feature that has it was turned on: the program has to start again.
+//! Functions marked "Added in Windows Server 2022" also exist in Windows 11.
 
 mod event;
 mod ffi;

@@ -336,7 +336,8 @@ hcn_object!(
 
 impl Endpoint {
     /// The endpoint's IP addresses, as a JSON document. `query` selects
-    /// which, if given.
+    /// which, if given. Windows Server 2025 has this, Windows Server 2022
+    /// doesn't.
     pub fn addresses(&self, query: Option<&str>) -> Result<String> {
         let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
         // SAFETY: the handle is open, `query` is NUL-terminated, and the
@@ -346,7 +347,8 @@ impl Endpoint {
         })
     }
 
-    /// The endpoint's traffic counters, as a JSON document.
+    /// The endpoint's traffic counters, as a JSON document. Windows Server 2025
+    /// has this, Windows Server 2022 doesn't.
     pub fn stats(&self, query: Option<&str>) -> Result<String> {
         let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
         // SAFETY: as in `addresses`.
@@ -373,3 +375,25 @@ hcn_object!(
     modify: HcnModifyLoadBalancer, query: HcnQueryLoadBalancerProperties, delete: HcnDeleteLoadBalancer
 );
 hcn_create!(LoadBalancer, "load balancer", HcnCreateLoadBalancer);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        let newer = [
+            ("HcnEnumerateGuestNetworkPortReservations", Some(26100)),
+            ("HcnFreeGuestNetworkPortReservations", Some(26100)),
+            ("HcnQueryEndpointAddresses", Some(26100)),
+            ("HcnQueryEndpointStats", Some(26100)),
+            (
+                "HcnReleaseGuestNetworkServicePortReservationHandle",
+                Some(26100),
+            ),
+            ("HcnReserveGuestNetworkServicePort", Some(26100)),
+            ("HcnReserveGuestNetworkServicePortRange", Some(26100)),
+        ];
+        COMPUTENETWORK.check_versions(&[DECLARED], &newer);
+    }
+}

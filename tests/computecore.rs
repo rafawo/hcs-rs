@@ -12,6 +12,8 @@
 
 #![cfg(windows)]
 
+mod common;
+
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -31,7 +33,15 @@ fn service_properties() {
 fn bad_query_fails_with_detail() {
     let error = computecore::service_properties(Some("not json")).unwrap_err();
     println!("{error:?}");
-    assert!(error.code().is_err());
+    assert!(error.detail().is_some());
+}
+
+/// The functions that return an operation say what was wrong too.
+#[test]
+fn a_refused_call_fails_with_detail() {
+    let error = ComputeSystem::enumerate(Some("not json")).unwrap_err();
+    println!("{error:?}");
+    assert!(error.detail().is_some());
 }
 
 #[test]
@@ -80,6 +90,28 @@ fn completion_callback_gets_result() {
     assert!(result.unwrap().trim_start().starts_with('['));
 }
 
+/// HCS's own handle stays open until the callback is done with it.
+#[test]
+fn an_operation_is_dropped_while_its_callback_runs() {
+    let (runs, running) = mpsc::channel();
+    let (go_on, gone_on) = mpsc::channel::<()>();
+    let (sender, receiver) = mpsc::channel();
+    let operation = Operation::with_completion(move |operation| {
+        runs.send(()).unwrap();
+        gone_on.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+        sender.send((operation.id(), operation.result())).unwrap();
+    })
+    .unwrap();
+    ComputeSystem::enumerate_with(&operation, None).unwrap();
+    running.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+    let id = operation.id().unwrap();
+    drop(operation);
+    go_on.send(()).unwrap();
+    let (same, result) = receiver.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+    assert_eq!(same.unwrap(), id);
+    assert!(result.unwrap().trim_start().starts_with('['));
+}
+
 #[test]
 fn dropping_a_running_operation_frees_its_callback() {
     let (sender, receiver) = mpsc::channel::<()>();
@@ -107,24 +139,42 @@ fn unused_operation_with_callback_frees_it() {
     let operation = Operation::with_completion(move |_| drop(sender)).unwrap();
     drop(operation);
     // The callback and its sender were freed without running.
-    assert!(receiver.recv_timeout(Duration::from_secs(1)).is_err());
-}
-
-#[test]
-fn notifications_report_completion() {
-    let (sender, receiver) = mpsc::channel();
-    let operation = Operation::with_notifications(false, move |event| {
-        let _ = sender.send(event.kind());
-    })
-    .unwrap();
-    ComputeSystem::enumerate_with(&operation, None).unwrap();
-    let kind = receiver.recv_timeout(CALLBACK_TIMEOUT).unwrap();
-    assert_eq!(kind, EventKind::OperationCallback);
-    // The completion event freed the callback, and its sender with it.
     assert_eq!(
         receiver.recv_timeout(CALLBACK_TIMEOUT),
         Err(mpsc::RecvTimeoutError::Disconnected)
     );
+}
+
+#[test]
+fn notifications_report_completion() {
+    for progress in [false, true] {
+        let (sender, receiver) = mpsc::channel();
+        let operation = Operation::with_notifications(progress, move |operation, event| {
+            println!("{event:?}");
+            if event.kind() == EventKind::OperationCallback {
+                let same = event.operation() == Some(operation.as_raw());
+                let _ = sender.send((same, operation.result()));
+            } else {
+                assert!(progress);
+                assert_eq!(event.kind(), EventKind::OperationProgress);
+            }
+        });
+        if common::windows_build() < 26100 {
+            let error = operation.unwrap_err();
+            assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
+            continue;
+        }
+        let operation = operation.unwrap();
+        ComputeSystem::enumerate_with(&operation, None).unwrap();
+        let (same, result) = receiver.recv_timeout(CALLBACK_TIMEOUT).unwrap();
+        assert!(same);
+        assert!(result.unwrap().trim_start().starts_with('['));
+        // The completion event freed the callback, and its sender with it.
+        assert_eq!(
+            receiver.recv_timeout(CALLBACK_TIMEOUT),
+            Err(mpsc::RecvTimeoutError::Disconnected)
+        );
+    }
 }
 
 #[test]
@@ -143,8 +193,38 @@ fn raw_handle_round_trip() {
     assert_eq!(operation.operation_type().unwrap(), OperationType::None);
 }
 
+/// Windows has these functions, but they don't do anything yet.
+#[test]
+fn namespaces_are_not_implemented() {
+    let missing = [
+        ComputeSystem::create_in_namespace("hcs-rs", "hcs-rs-test", "{}").map(drop),
+        ComputeSystem::open_in_namespace("hcs-rs", "hcs-rs-test").map(drop),
+        ComputeSystem::enumerate_in_namespace("hcs-rs", None).map(drop),
+    ];
+    for result in missing {
+        assert_eq!(result.unwrap_err().code(), codes::E_NOTIMPL);
+    }
+}
+
+#[test]
+fn creates_state_files() {
+    let folder = std::env::temp_dir();
+    let path = |name: &str| folder.join(format!("hcs-rs-test-{}.{name}", std::process::id()));
+    let (guest, runtime) = (path("vmgs"), path("vmrs"));
+    // They replace a file that is there.
+    for _ in 0..2 {
+        computecore::create_empty_guest_state_file(&guest).unwrap();
+        computecore::create_empty_runtime_state_file(&runtime).unwrap();
+    }
+    for file in [guest, runtime] {
+        assert!(std::fs::metadata(&file).unwrap().len() > 0);
+        std::fs::remove_file(file).unwrap();
+    }
+}
+
 #[test]
 fn processor_compatibility_of_missing_file() {
     let path = std::env::temp_dir().join("hcs-rs-test-no-such.vmrs");
-    assert!(computecore::processor_compatibility_from_saved_state(&path).is_err());
+    let error = computecore::processor_compatibility_from_saved_state(&path).unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_FILE_NOT_FOUND, "{error:?}");
 }

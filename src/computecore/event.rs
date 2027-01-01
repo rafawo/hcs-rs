@@ -10,6 +10,7 @@
 
 //! Events HCS reports about compute systems, processes and operations.
 
+use core::cell::RefCell;
 use core::ffi::c_void;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,8 +20,7 @@ use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide;
 
-use super::operation::Operation;
-use crate::handle::Borrowed;
+use crate::handle::RawHcsHandle;
 use crate::sync::{Promise, Registration, Registry, lock};
 
 /// What an [`Event`] is about.
@@ -29,9 +29,10 @@ use crate::sync::{Promise, Registration, Registry, lock};
 pub enum EventKind {
     /// The compute system stopped. The data is a `SystemExitStatus` document.
     SystemExited,
-    /// The guest started to crash.
+    /// The guest started to crash. The data is a `CrashReport` document.
     SystemCrashInitiated,
-    /// A guest crash report is available.
+    /// A guest crash report is available. The data is a `CrashReport`
+    /// document, which [`submit_wer_report`](super::submit_wer_report) takes.
     SystemCrashReport,
     /// RDP enhanced mode was turned on or off.
     SystemRdpEnhancedModeStateChanged,
@@ -39,21 +40,33 @@ pub enum EventKind {
     SystemSiloJobCreated,
     /// The connection to the guest agent closed.
     SystemGuestConnectionClosed,
-    /// A live migration made progress. The data is an
-    /// `OperationSystemMigrationNotificationInfo` document.
+    /// A call changed the state of a VM, with
+    /// [`EventOptions::VM_LIFECYCLE`]. The data is an `OperationInfo` document.
+    VmLifecycle,
+    /// A live migration made progress, with [`EventOptions::LIVE_MIGRATION`].
+    /// The data is an `OperationSystemMigrationNotificationInfo` document.
     LiveMigration,
     /// The process exited. The data is a `ProcessStatus` document.
     ProcessExited,
-    /// An operation completed or reported progress.
+    /// An operation completed, with [`EventOptions::OPERATION_CALLBACKS`] or
+    /// for [`Operation::with_notifications`].
+    ///
+    /// [`Operation::with_notifications`]: super::Operation::with_notifications
     OperationCallback,
+    /// How far an operation is, for
+    /// [`Operation::with_notifications`](super::Operation::with_notifications)
+    /// with progress.
+    OperationProgress,
     /// The connection to the HCS service was lost.
     ServiceDisconnect,
     /// A value this crate doesn't know.
     Other(i32),
 }
 
-/// hcsshim's `HcsEventTypeGroupLiveMigration`.
+// The groups of events in Microsoft's newer headers.
+const VM_LIFECYCLE: HCS_EVENT_TYPE = 0x8000_0002_u32 as HCS_EVENT_TYPE;
 const LIVE_MIGRATION: HCS_EVENT_TYPE = 0x8000_0003_u32 as HCS_EVENT_TYPE;
+const OPERATION_INFO: HCS_EVENT_TYPE = 0xC000_0001_u32 as HCS_EVENT_TYPE;
 
 impl EventKind {
     fn from_raw(value: HCS_EVENT_TYPE) -> Self {
@@ -64,9 +77,11 @@ impl EventKind {
             HcsEventSystemRdpEnhancedModeStateChanged => Self::SystemRdpEnhancedModeStateChanged,
             HcsEventSystemSiloJobCreated => Self::SystemSiloJobCreated,
             HcsEventSystemGuestConnectionClosed => Self::SystemGuestConnectionClosed,
+            VM_LIFECYCLE => Self::VmLifecycle,
             LIVE_MIGRATION => Self::LiveMigration,
             HcsEventProcessExited => Self::ProcessExited,
             HcsEventOperationCallback => Self::OperationCallback,
+            OPERATION_INFO => Self::OperationProgress,
             HcsEventServiceDisconnect => Self::ServiceDisconnect,
             other => Self::Other(other),
         }
@@ -75,28 +90,31 @@ impl EventKind {
 
 bitflags::bitflags! {
     /// Which events a compute system or process callback receives, besides
-    /// the default ones (exit and service disconnect).
+    /// those that it always gets, such as the exit and a crash.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct EventOptions: i32 {
-        /// Also report the completion of every operation started on it.
+        /// Also report the completion of every operation started on it, as
+        /// [`EventKind::OperationCallback`].
         const OPERATION_CALLBACKS = HcsEventOptionEnableOperationCallbacks;
-        /// Also report VM lifecycle events such as crashes.
+        /// Also report the calls that change the state of a VM, as
+        /// [`EventKind::VmLifecycle`].
         const VM_LIFECYCLE = HcsEventOptionEnableVmLifecycle;
-        /// Also report the progress of a live migration. Not in Microsoft's
-        /// reference; only newer Windows versions take it.
+        /// Also report the progress of a live migration, as
+        /// [`EventKind::LiveMigration`]. Not in Microsoft's reference.
         const LIVE_MIGRATION = 4;
     }
 }
 
 /// An event HCS reported to a callback.
-#[derive(Debug)]
-pub struct Event<'a> {
+#[derive(Debug, Clone)]
+pub struct Event {
     kind: EventKind,
     data: Option<String>,
-    operation: Option<Borrowed<'a, Operation>>,
+    /// The handle, as a number that any thread can have.
+    operation: Option<usize>,
 }
 
-impl Event<'_> {
+impl Event {
     /// What the event is about.
     pub fn kind(&self) -> EventKind {
         self.kind
@@ -107,13 +125,26 @@ impl Event<'_> {
         self.data.as_deref()
     }
 
-    /// The operation the event is about, for an operation event.
-    pub fn operation(&self) -> Option<&Operation> {
-        self.operation.as_deref()
+    /// The handle of the operation that completed, for
+    /// [`EventKind::OperationCallback`]. It belongs to whoever made the call,
+    /// who may close it at any time: compare it with [`Operation::as_raw`] of
+    /// an operation that you have.
+    ///
+    /// [`Operation::as_raw`]: super::Operation::as_raw
+    pub fn operation(&self) -> Option<RawHcsHandle> {
+        self.operation.map(|handle| handle as RawHcsHandle)
+    }
+
+    /// Whether the system or process is gone, so that no more events come.
+    fn is_last(&self) -> bool {
+        matches!(
+            self.kind,
+            EventKind::SystemExited | EventKind::ProcessExited | EventKind::ServiceDisconnect
+        )
     }
 }
 
-type EventFn = Box<dyn FnMut(&Event<'_>) + Send + 'static>;
+type EventFn = Box<dyn FnMut(&Event) + Send + 'static>;
 
 /// A registered event callback.
 pub(crate) struct EventContext {
@@ -126,13 +157,18 @@ pub(crate) struct EventContext {
 /// Every live event callback.
 static LIVE: Registry<EventContext> = Registry::new();
 
+thread_local! {
+    /// The contexts of the callbacks that run on this thread.
+    static RUNNING: RefCell<Vec<*const c_void>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Registers `callback`. Its context goes to HCS with [`event_callback`].
 pub(crate) fn register_callback<F>(
     callback: F,
     release_on_completion: bool,
 ) -> Registration<EventContext>
 where
-    F: FnMut(&Event<'_>) + Send + 'static,
+    F: FnMut(&Event) + Send + 'static,
 {
     LIVE.register(EventContext {
         callback: Mutex::new(Box::new(callback)),
@@ -153,11 +189,19 @@ pub(crate) struct Events {
 }
 
 struct SharedEvents {
-    callback: Mutex<Option<EventFn>>,
+    callback: Mutex<CallerCallback>,
     /// The exit document, or why no exit event will come.
     exit: Promise<Result<String>>,
     /// Whether it was checked that no exit came before the registration.
     checked: AtomicBool,
+}
+
+#[derive(Default)]
+struct CallerCallback {
+    function: Option<EventFn>,
+    /// The event that said that the system or process is gone, for a callback
+    /// that is set after it came.
+    last: Option<Event>,
 }
 
 impl Default for SharedEvents {
@@ -171,7 +215,7 @@ impl Default for SharedEvents {
 }
 
 impl SharedEvents {
-    fn dispatch(&self, event: &Event<'_>) {
+    fn dispatch(&self, event: &Event) {
         match event.kind() {
             EventKind::SystemExited | EventKind::ProcessExited => {
                 self.exit
@@ -183,8 +227,12 @@ impl SharedEvents {
             }
             _ => {}
         }
-        if let Some(callback) = lock(&self.callback).as_mut() {
-            callback(event);
+        let mut callback = lock(&self.callback);
+        if event.is_last() && callback.last.is_none() {
+            callback.last = Some(event.clone());
+        }
+        if let Some(function) = &mut callback.function {
+            function(event);
         }
     }
 }
@@ -214,32 +262,47 @@ impl Events {
         Ok(())
     }
 
-    /// Sets the caller's callback.
+    /// Sets the caller's callback. If the exit was already reported, because a
+    /// future waited for it, the callback gets it now: HCS reports it only once.
     pub(crate) fn set_callback<F>(
         &mut self,
         options: EventOptions,
-        callback: F,
+        mut callback: F,
         register: impl FnOnce(EventOptions, *const c_void) -> Result<()>,
     ) -> Result<()>
     where
-        F: FnMut(&Event<'_>) + Send + 'static,
+        F: FnMut(&Event) + Send + 'static,
     {
         if self.has_callback {
             return Err(Error::new(
                 codes::HCS_E_OPERATION_SYSTEM_CALLBACK_ALREADY_SET,
             ));
         }
-        *lock(&self.shared.callback) = Some(Box::new(callback));
+        {
+            let mut current = lock(&self.shared.callback);
+            if let Some(last) = &current.last {
+                let _ = catch_unwind(AssertUnwindSafe(|| callback(last)));
+            }
+            current.function = Some(Box::new(callback));
+        }
         let result = self.register(options, register);
         self.has_callback = result.is_ok();
         if !self.has_callback {
-            *lock(&self.shared.callback) = None;
+            lock(&self.shared.callback).function = None;
         }
         result
     }
 
     pub(crate) fn has_callback(&self) -> bool {
         self.has_callback
+    }
+
+    /// Has HCS report the exit from now on, for a later [`exit`](Self::exit).
+    pub(crate) fn watch(
+        &self,
+        register: impl FnOnce(EventOptions, *const c_void) -> Result<()>,
+    ) -> Result<()> {
+        self.register(EventOptions::empty(), register)
     }
 
     /// Waits for the exit event. The event may have come before HCS had a
@@ -250,7 +313,10 @@ impl Events {
         register: impl FnOnce(EventOptions, *const c_void) -> Result<()>,
         already_exited: impl Future<Output = Result<Option<String>>>,
     ) -> Result<String> {
-        self.register(EventOptions::empty(), register)?;
+        match self.watch(register) {
+            Err(error) if says_exited(&error) => return Ok(String::new()),
+            result => result?,
+        }
         let shared = &self.shared;
         if !shared.checked.load(Ordering::Acquire) && !shared.exit.is_set() {
             match already_exited.await {
@@ -275,6 +341,49 @@ impl Events {
             registration.keep();
         }
     }
+
+    /// Closes the handle with `close`, which says whether that function exists.
+    /// HCS doesn't call back any more once it has returned, and it waits for a
+    /// callback that runs. So if this is called in that callback, another
+    /// thread closes the handle.
+    pub(crate) fn close(&mut self, close: impl FnOnce() -> bool + Send + 'static) {
+        let Some((registration, _)) = lock(&self.registered).take() else {
+            close();
+            return;
+        };
+        let context = registration.context();
+        let end = move || {
+            if !close() {
+                registration.keep();
+            }
+        };
+        if RUNNING.with_borrow(|running| running.contains(&context)) {
+            // Without a thread, the handle stays open.
+            let _ = std::thread::Builder::new().spawn(end);
+        } else {
+            end();
+        }
+    }
+}
+
+/// The outcome of a blocking wait for an exit, which has more than one code for
+/// a timeout that passed.
+pub(crate) fn waited(result: Result<String>) -> Result<String> {
+    let passed = [codes::WAIT_TIMEOUT, codes::ERROR_TIMEOUT];
+    result.map_err(|error| match passed.contains(&error.code()) {
+        true => Error::new(codes::HCS_E_OPERATION_TIMEOUT),
+        false => error,
+    })
+}
+
+/// Whether HCS refused a call because the system or process isn't there any
+/// more.
+fn says_exited(error: &Error) -> bool {
+    [
+        codes::HCS_E_SYSTEM_ALREADY_STOPPED,
+        codes::HCS_E_PROCESS_ALREADY_STOPPED,
+    ]
+    .contains(&error.code())
 }
 
 /// Whether a system or process has already exited, for [`Events::exit`].
@@ -290,20 +399,21 @@ pub(crate) async fn already_exited(
         Ok(document) => return Ok(Some(document)),
         Err(error) => error,
     };
-    let running = [
-        codes::HCS_E_OPERATION_TIMEOUT,
-        codes::WAIT_TIMEOUT,
-        codes::ERROR_TIMEOUT,
-    ];
-    if running.contains(&error.code()) {
+    if error.code() == codes::HCS_E_OPERATION_TIMEOUT {
         return Ok(None);
     }
     if error.code() != codes::ERROR_PROC_NOT_FOUND {
         return Err(error);
     }
-    let document = properties.await?;
-    let compact: String = document.split_whitespace().collect();
-    Ok(compact.contains(exited).then_some(document))
+    match properties.await {
+        Ok(document) => {
+            let compact: String = document.split_whitespace().collect();
+            Ok(compact.contains(exited).then_some(document))
+        }
+        // There is nothing left that knows how it ended.
+        Err(error) if says_exited(&error) => Ok(Some(String::new())),
+        Err(error) => Err(error),
+    }
 }
 
 /// The `HCS_EVENT_CALLBACK` every event callback in this crate goes through.
@@ -327,16 +437,23 @@ pub(crate) unsafe extern "system" fn event_callback(
         // call.
         data: (!raw.EventData.is_null())
             .then(|| unsafe { wide::from_wide_ptr_lossy(raw.EventData) }),
-        // SAFETY: HCS keeps the operation open while it reports on it.
-        operation: (!raw.Operation.is_null())
-            .then(|| unsafe { Operation::borrow_raw(raw.Operation) }),
+        // The field means something only for this kind.
+        operation: (kind == EventKind::OperationCallback && !raw.Operation.is_null())
+            .then_some(raw.Operation as usize),
     };
-    if let Ok(mut callback) = entry.callback.lock() {
-        let _ = catch_unwind(AssertUnwindSafe(|| callback(&event)));
-    }
-    if entry.release_on_completion && kind == EventKind::OperationCallback {
-        drop(LIVE.take(context));
-    }
+    RUNNING.with_borrow_mut(|running| running.push(context));
+    // A panic can come from the callback, from a task that it wakes, or from
+    // dropping it. It must not leave this function, which Windows calls.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        lock(&entry.callback)(&event);
+    }));
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if entry.release_on_completion && kind == EventKind::OperationCallback {
+            drop(LIVE.take(context));
+        }
+        drop(entry);
+    }));
+    RUNNING.with_borrow_mut(|running| running.pop());
 }
 
 #[cfg(test)]
