@@ -42,7 +42,7 @@ pub(crate) struct ContainerAddress(#[expect(dead_code, reason = "only kept open"
 
 impl ContainerAddress {
     pub(crate) fn new(container: Guid, vm: Guid) -> Result<Self> {
-        let path = WideArg::new(&format!(r"\\.\HvSocketSystem\AddressInfo\{{{container}}}"));
+        let path = WideArg::new(&format!(r"\\.\HvSocketSystem\AddressInfo\{{{container}}}"))?;
         // SAFETY: `path` is NUL-terminated, and the other pointers are
         // optional.
         let handle = unsafe {

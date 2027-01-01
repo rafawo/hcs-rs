@@ -315,7 +315,7 @@ impl Operation {
     /// progress. `options` says which ones. Not in Microsoft's reference;
     /// only newer Windows versions have it.
     pub fn properties(&self, options: Option<&str>) -> Result<String> {
-        let options = WideArg::optional(options);
+        let options = WideArg::optional(options)?;
         let mut document = LocalString::new();
         // SAFETY: the handle is open, `options` is null or NUL-terminated,
         // and `document` receives a string HCS allocates.
@@ -421,7 +421,7 @@ impl Operation {
             ResourceType::File => HcsResourceTypeFile,
             ResourceType::Job => HcsResourceTypeJob,
         };
-        let uri = WideArg::new(uri);
+        let uri = WideArg::new(uri)?;
         // SAFETY: the handle is open, `uri` is NUL-terminated, and the
         // borrowed handle is valid for the call.
         check(unsafe {
@@ -435,7 +435,7 @@ impl Operation {
     pub fn add_socket(&self, uri: &str, socket: BorrowedSocket<'_>) -> Result<()> {
         /// hcsshim's `HcsResourceTypeSocket`.
         const SOCKET: HCS_RESOURCE_TYPE = 4;
-        let uri = WideArg::new(uri);
+        let uri = WideArg::new(uri)?;
         let socket = socket.as_raw_socket() as HANDLE;
         // SAFETY: the handle is open, `uri` is NUL-terminated, and the
         // borrowed socket is open for the call.

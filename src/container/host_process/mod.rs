@@ -173,7 +173,7 @@ fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let (path_arg, target_arg) = (WideArg::new(path), WideArg::new(target));
+    let (path_arg, target_arg) = (WideArg::new(path)?, WideArg::new(target)?);
     let mut flags = CURRENT_SILO_MAPPING;
     if read_only {
         flags |= READ_ONLY_MAPPING;
@@ -189,7 +189,7 @@ fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
             0,
         )
     }?)
-    .map_err(|error| error.set_detail(format!("could not show {target} at {path}")))
+    .map_err(|error| error.context(format_args!("could not show {target} at {path}")))
 }
 
 /// A host-process container: processes of the host that see an image's files,

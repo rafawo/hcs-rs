@@ -33,7 +33,7 @@ fn open_missing_network() {
     assert_eq!(error.code(), codes::HCN_E_NETWORK_NOT_FOUND);
     // These have no code of their own.
     let id = Guid::new().unwrap();
-    let not_found = winerror_rs::HResult::from_win32(1168);
+    let not_found = codes::ERROR_NOT_FOUND;
     assert_eq!(Namespace::open(&id).unwrap_err().code(), not_found);
     assert_eq!(LoadBalancer::open(&id).unwrap_err().code(), not_found);
 }

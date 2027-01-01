@@ -20,8 +20,7 @@ use windows_sys::Wdk::Storage::FileSystem::{
     FileLinkInformation, NtCreateFile, NtSetInformationFile,
 };
 use windows_sys::Win32::Foundation::{
-    ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, NTSTATUS,
-    OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND,
+    ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, OBJ_CASE_INSENSITIVE,
     UNICODE_STRING,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -35,25 +34,14 @@ use windows_sys::Win32::Storage::FileSystem::{
     SetFileInformationByHandle, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, Result, codes};
 
 use super::format::{BasicInfo, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
-use crate::error::invalid;
+use crate::error::{check_nt, invalid, is_not_found};
 use crate::ffi::{WideArg, check_bool};
 
 /// `ACCESS_SYSTEM_SECURITY`: read and write the SACL.
 const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
-
-fn nt(status: NTSTATUS, what: &str, name: &str) -> Result<()> {
-    if status >= 0 {
-        Ok(())
-    } else {
-        Err(Error::with_detail(
-            HResult::from_nt(status),
-            format!("{what} {name}"),
-        ))
-    }
-}
 
 /// Sets the times and attributes of `handle`. The reparse point attribute
 /// is left to the reparse data itself.
@@ -76,12 +64,6 @@ pub(crate) fn set_basic_info(handle: &OwnedHandle, info: &BasicInfo) -> Result<(
         )
     })?;
     Ok(())
-}
-
-fn is_not_found(error: &Error) -> bool {
-    [STATUS_OBJECT_NAME_NOT_FOUND, STATUS_OBJECT_PATH_NOT_FOUND]
-        .iter()
-        .any(|status| error.code() == HResult::from_nt(*status))
 }
 
 /// The times and attributes of an open file.
@@ -241,7 +223,7 @@ fn nt_open(
             0,
         )
     };
-    nt(result, "could not open", name)?;
+    check_nt(result, || format!("could not open {name}"))?;
     // SAFETY: NtCreateFile succeeded, so the handle is open and owned.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
 }
@@ -280,7 +262,7 @@ impl Open {
 
 impl Root {
     pub(crate) fn open(path: &Path) -> Result<Self> {
-        let wide = WideArg::path(path);
+        let wide = WideArg::path(path)?;
         // SAFETY: the path is NUL-terminated; a directory needs
         // FILE_FLAG_BACKUP_SEMANTICS.
         let handle = unsafe {
@@ -295,9 +277,8 @@ impl Root {
             )
         };
         if handle as isize == -1 {
-            return Err(
-                Error::from_last_error().set_detail(format!("could not open {}", path.display()))
-            );
+            let error = Error::from_last_error();
+            return Err(error.context(format_args!("could not open {}", path.display())));
         }
         // SAFETY: the handle was just opened and is owned here.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
@@ -379,8 +360,8 @@ impl Root {
                 if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
                     break;
                 }
-                return Err(Error::from_last_error()
-                    .set_detail(format!("could not list {}", components.join("/"))));
+                let error = Error::from_last_error();
+                return Err(error.context(format_args!("could not list {}", components.join("/"))));
             }
             class = FileIdBothDirectoryInfo;
             let mut at = 0usize;
@@ -446,8 +427,8 @@ impl Root {
             )
         };
         if ok == 0 {
-            return Err(Error::from_last_error()
-                .set_detail(format!("could not delete {}", components.join("/"))));
+            let error = Error::from_last_error();
+            return Err(error.context(format_args!("could not delete {}", components.join("/"))));
         }
         Ok(true)
     }
@@ -521,6 +502,8 @@ impl Root {
                 FileLinkInformation,
             )
         };
-        nt(result, "could not create the hard link", &name.join("/"))
+        check_nt(result, || {
+            format!("could not create the hard link {}", name.join("/"))
+        })
     }
 }

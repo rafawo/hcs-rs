@@ -16,11 +16,8 @@
 
 use std::sync::OnceLock;
 
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::library::Library;
-
-const ERROR_MOD_NOT_FOUND: u32 = 126;
-const ERROR_PROC_NOT_FOUND: u32 = 127;
 
 /// A system DLL that is loaded from System32 on first use and kept loaded.
 pub(crate) struct Dll {
@@ -44,7 +41,7 @@ impl Dll {
             .get_or_init(|| {
                 Library::load_system(self.name).map_err(|error| {
                     Error::with_detail(
-                        HResult::from_win32(ERROR_MOD_NOT_FOUND),
+                        codes::ERROR_MOD_NOT_FOUND,
                         format!(
                             "{} could not be loaded ({}); it comes with {}",
                             self.name,
@@ -75,7 +72,7 @@ impl Dll {
                 // the library stays loaded for the life of the process.
                 unsafe { library.symbol::<F>(name) }.map_err(|_| {
                     Error::with_detail(
-                        HResult::from_win32(ERROR_PROC_NOT_FOUND),
+                        codes::ERROR_PROC_NOT_FOUND,
                         format!(
                             "{name} is not available in {} on this version of Windows",
                             self.name
@@ -152,7 +149,7 @@ mod tests {
         static CACHE: OnceLock<Result<GetTickCount>> = OnceLock::new();
         // SAFETY: the type is never called.
         let error = unsafe { DLL.function::<GetTickCount>(&CACHE, "GetTickCount") }.unwrap_err();
-        assert_eq!(error.code(), HResult::from_win32(ERROR_MOD_NOT_FOUND));
+        assert_eq!(error.code(), codes::ERROR_MOD_NOT_FOUND);
         assert!(error.detail().unwrap().contains("hcs-rs-no-such.dll"));
     }
 
@@ -163,7 +160,7 @@ mod tests {
         // SAFETY: the type is never called.
         let error =
             unsafe { DLL.function::<GetTickCount>(&CACHE, "HcsRsNoSuchFunction") }.unwrap_err();
-        assert_eq!(error.code(), HResult::from_win32(ERROR_PROC_NOT_FOUND));
+        assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
         assert!(error.detail().unwrap().contains("HcsRsNoSuchFunction"));
     }
 

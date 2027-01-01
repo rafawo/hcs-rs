@@ -63,9 +63,9 @@ dll_functions! {
 /// `layer_path`. `layer_data` describes its parent layers.
 pub fn import_layer(layer_path: &Path, source_folder: &Path, layer_data: &str) -> Result<()> {
     let (layer_path, source_folder, layer_data) = (
-        WideArg::path(layer_path),
-        WideArg::path(source_folder),
-        WideArg::new(layer_data),
+        WideArg::path(layer_path)?,
+        WideArg::path(source_folder)?,
+        WideArg::new(layer_data)?,
     );
     // SAFETY: the strings are NUL-terminated and live across the call.
     check(unsafe {
@@ -86,8 +86,8 @@ pub fn export_layer(
     layer_data: &str,
     options: Option<&str>,
 ) -> Result<()> {
-    let (layer_path, export_folder) = (WideArg::path(layer_path), WideArg::path(export_folder));
-    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    let (layer_path, export_folder) = (WideArg::path(layer_path)?, WideArg::path(export_folder)?);
+    let (layer_data, options) = (WideArg::new(layer_data)?, WideArg::optional(options)?);
     // SAFETY: the strings are NUL-terminated (or null for no options) and
     // live across the call.
     check(unsafe {
@@ -109,8 +109,8 @@ pub fn export_legacy_writable_layer(
     export_folder: &Path,
     layer_data: &str,
 ) -> Result<()> {
-    let (mount_path, folder) = (WideArg::path(mount_path), WideArg::path(folder));
-    let (export_folder, layer_data) = (WideArg::path(export_folder), WideArg::new(layer_data));
+    let (mount_path, folder) = (WideArg::path(mount_path)?, WideArg::path(folder)?);
+    let (export_folder, layer_data) = (WideArg::path(export_folder)?, WideArg::new(layer_data)?);
     // SAFETY: the strings are NUL-terminated and live across the call.
     check(unsafe {
         HcsExportLegacyWritableLayer(
@@ -126,7 +126,7 @@ pub fn export_legacy_writable_layer(
 /// privileges needed to remove files that are normally protected. Check the
 /// path: what it deletes can't be recovered.
 pub fn destroy_layer(layer_path: &Path) -> Result<()> {
-    let layer_path = WideArg::path(layer_path);
+    let layer_path = WideArg::path(layer_path)?;
     // SAFETY: the string is NUL-terminated and lives across the call.
     check(unsafe { HcsDestroyLayer(layer_path.as_ptr()) }?)
 }
@@ -140,7 +140,7 @@ pub fn setup_base_os_layer(
     vhd: Option<BorrowedHandle<'_>>,
     options: Option<&str>,
 ) -> Result<()> {
-    let (layer_path, options) = (WideArg::path(layer_path), WideArg::optional(options));
+    let (layer_path, options) = (WideArg::path(layer_path)?, WideArg::optional(options)?);
     let vhd = vhd.map_or(core::ptr::null_mut(), |vhd| vhd.as_raw_handle());
     // SAFETY: the strings are NUL-terminated (or null) and the handle is
     // null or open for the call.
@@ -155,8 +155,8 @@ pub fn setup_base_os_volume(
     volume_path: &Path,
     options: Option<&str>,
 ) -> Result<()> {
-    let (layer_path, volume_path) = (WideArg::path(layer_path), WideArg::path(volume_path));
-    let options = WideArg::optional(options);
+    let (layer_path, volume_path) = (WideArg::path(layer_path)?, WideArg::path(volume_path)?);
+    let options = WideArg::optional(options)?;
     // SAFETY: the strings are NUL-terminated (or null) and live across the
     // call.
     check(unsafe {
@@ -172,8 +172,8 @@ pub fn initialize_writable_layer(
     layer_data: &str,
     options: Option<&str>,
 ) -> Result<()> {
-    let writable_layer_path = WideArg::path(writable_layer_path);
-    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    let writable_layer_path = WideArg::path(writable_layer_path)?;
+    let (layer_data, options) = (WideArg::new(layer_data)?, WideArg::optional(options)?);
     // SAFETY: the strings are NUL-terminated (or null) and live across the
     // call.
     check(unsafe {
@@ -193,8 +193,8 @@ pub fn initialize_legacy_writable_layer(
     layer_data: &str,
     options: Option<&str>,
 ) -> Result<()> {
-    let (mount_path, folder) = (WideArg::path(mount_path), WideArg::path(folder));
-    let (layer_data, options) = (WideArg::new(layer_data), WideArg::optional(options));
+    let (mount_path, folder) = (WideArg::path(mount_path)?, WideArg::path(folder)?);
+    let (layer_data, options) = (WideArg::new(layer_data)?, WideArg::optional(options)?);
     // SAFETY: the strings are NUL-terminated (or null) and live across the
     // call.
     check(unsafe {
@@ -210,14 +210,14 @@ pub fn initialize_legacy_writable_layer(
 /// Attaches the storage filter to the layer at `layer_path`, so its files,
 /// merged with the parent layers in `layer_data`, can be read.
 pub fn attach_layer_storage_filter(layer_path: &Path, layer_data: &str) -> Result<()> {
-    let (layer_path, layer_data) = (WideArg::path(layer_path), WideArg::new(layer_data));
+    let (layer_path, layer_data) = (WideArg::path(layer_path)?, WideArg::new(layer_data)?);
     // SAFETY: the strings are NUL-terminated and live across the call.
     check(unsafe { HcsAttachLayerStorageFilter(layer_path.as_ptr(), layer_data.as_ptr()) }?)
 }
 
 /// Undoes [`attach_layer_storage_filter`].
 pub fn detach_layer_storage_filter(layer_path: &Path) -> Result<()> {
-    let layer_path = WideArg::path(layer_path);
+    let layer_path = WideArg::path(layer_path)?;
     // SAFETY: the string is NUL-terminated and lives across the call.
     check(unsafe { HcsDetachLayerStorageFilter(layer_path.as_ptr()) }?)
 }
@@ -227,7 +227,7 @@ pub fn detach_layer_storage_filter(layer_path: &Path) -> Result<()> {
 /// `layer_data` too. The document's `FilterType` says which filter: `UnionFS`
 /// or `WCIFS`. Older versions of Windows don't have this function.
 pub fn attach_overlay_filter(volume_path: &Path, layer_data: &str) -> Result<()> {
-    let (volume_path, layer_data) = (WideArg::path(volume_path), WideArg::new(layer_data));
+    let (volume_path, layer_data) = (WideArg::path(volume_path)?, WideArg::new(layer_data)?);
     // SAFETY: the strings are NUL-terminated and live across the call.
     check(unsafe { HcsAttachOverlayFilter(volume_path.as_ptr(), layer_data.as_ptr()) }?)
 }
@@ -235,7 +235,7 @@ pub fn attach_overlay_filter(volume_path: &Path, layer_data: &str) -> Result<()>
 /// Undoes [`attach_overlay_filter`]. `layer_data` only needs the same
 /// `FilterType`.
 pub fn detach_overlay_filter(volume_path: &Path, layer_data: &str) -> Result<()> {
-    let (volume_path, layer_data) = (WideArg::path(volume_path), WideArg::new(layer_data));
+    let (volume_path, layer_data) = (WideArg::path(volume_path)?, WideArg::new(layer_data)?);
     // SAFETY: the strings are NUL-terminated and live across the call.
     check(unsafe { HcsDetachOverlayFilter(volume_path.as_ptr(), layer_data.as_ptr()) }?)
 }

@@ -13,8 +13,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use windows_sys::Win32::Foundation::ERROR_NO_MORE_ITEMS;
-use winerror_rs::{Error, Result};
+use winerror_rs::{Error, Result, codes};
 
 use super::{Key, Resources, Undo, guest_request, image_share, in_guest, on_host};
 use crate::error::{invalid, io_error};
@@ -106,7 +105,7 @@ impl Disks {
             .filter(|slot| !self.used.contains(slot))
             .min_by_key(|slot| self.used_before.contains(slot));
         let slot = free.ok_or_else(|| {
-            Error::from_win32(ERROR_NO_MORE_ITEMS).set_detail(match (controller, lun) {
+            let what = match (controller, lun) {
                 (None, None) => "the utility VM has no room for another disk".to_owned(),
                 _ => {
                     let any = |number: Option<String>| number.unwrap_or_else(|| "any".to_owned());
@@ -114,7 +113,8 @@ impl Disks {
                     let lun = any(lun.map(|lun| lun.to_string()));
                     format!("the utility VM has no free disk at controller {controller}, LUN {lun}")
                 }
-            })
+            };
+            Error::with_detail(codes::ERROR_NO_MORE_ITEMS, what)
         })?;
         self.used.insert(slot);
         Ok(slot)
@@ -220,10 +220,11 @@ impl Resources {
                 Some(device) => format!("the device {device}"),
                 None => "a device".to_owned(),
             };
-            Error::from_win32(ERROR_NO_MORE_ITEMS).set_detail(format!(
+            let detail = format!(
                 "the utility VM doesn't have {what} of persistent memory that is free and \
                  large enough"
-            ))
+            );
+            Error::with_detail(codes::ERROR_NO_MORE_ITEMS, detail)
         })?;
         self.finish_sharing(&key, first, Some(attached.1.clone()));
         Ok(attached)

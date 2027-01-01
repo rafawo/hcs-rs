@@ -64,8 +64,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use virtdisk_rs::{AttachFlags, OpenFlags, VirtualDisk};
-use windows_sys::Win32::Foundation::ERROR_INVALID_FUNCTION;
-use winerror_rs::{HResult, Result};
+use winerror_rs::{Result, codes};
 
 use crate::computestorage;
 use crate::error::io_error;
@@ -96,12 +95,9 @@ pub const UTILITY_VM_SCRATCH_VHD: &str = "SystemTemplate.vhdx";
 /// Block size of every VHD made here: 1 MiB, as HCS's own tools use.
 const BLOCK_SIZE: u32 = 1 << 20;
 
-/// Adds what failed to an error that has no detail.
+/// Says what failed.
 fn during<T>(what: &str, result: Result<T>) -> Result<T> {
-    result.map_err(|error| match error.detail() {
-        None => error.set_detail(format!("could not {what}")),
-        Some(_) => error,
-    })
+    result.map_err(|error| error.context(format_args!("could not {what}")))
 }
 
 /// Removes `path`, a file or a folder, if it exists.
@@ -221,7 +217,7 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
 /// Windows can fail with `ERROR_INVALID_FUNCTION` while another image is set
 /// up, also by another program. This then tries again, for a few seconds.
 pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
-    let busy = HResult::from_win32(ERROR_INVALID_FUNCTION);
+    let busy = codes::ERROR_INVALID_FUNCTION;
     let mut delay = Duration::from_millis(500);
     loop {
         match set_up_utility_vm_image(utility_vm, size) {

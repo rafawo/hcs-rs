@@ -10,11 +10,9 @@
 
 use std::io::{self, Read, Write};
 
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{Error, Result, codes};
 
 pub(super) use self::system::Sha256;
-
-const ERROR_CRC: HResult = HResult::from_win32(23);
 
 /// SHA-256 through Windows' own implementation.
 #[cfg(windows)]
@@ -25,15 +23,14 @@ mod system {
         BCRYPT_HASH_HANDLE, BCRYPT_SHA256_ALG_HANDLE, BCryptCreateHash, BCryptDestroyHash,
         BCryptFinishHash, BCryptHashData,
     };
-    use winerror_rs::{HResult, Result};
+    use winerror_rs::Result;
+
+    use crate::error::check_nt;
 
     pub(in crate::layers) struct Sha256(BCRYPT_HASH_HANDLE);
 
     fn check(status: i32) -> Result<()> {
-        if status < 0 {
-            return Err(HResult::from_nt(status).into());
-        }
-        Ok(())
+        check_nt(status, || "could not hash the archive".to_owned())
     }
 
     impl Sha256 {
@@ -132,7 +129,7 @@ impl<R: Read> Hashed<R> {
         let found = self.hash.finish()?;
         if found != expected {
             return Err(Error::with_detail(
-                ERROR_CRC,
+                codes::ERROR_CRC,
                 format!("the layer's digest is {found}, not {expected}"),
             ));
         }

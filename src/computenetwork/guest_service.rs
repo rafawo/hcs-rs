@@ -42,7 +42,7 @@ hcn_handle!(
 impl GuestNetworkService {
     /// Creates the guest network service `id` from a settings document.
     pub fn create(id: &Guid, settings: &str) -> Result<Self> {
-        let settings = WideArg::new(settings);
+        let settings = WideArg::new(settings)?;
         // SAFETY: `id` is a valid GUID, `settings` is NUL-terminated, and the
         // outputs receive the handle and the error record.
         Self::opened(|handle, record| unsafe {

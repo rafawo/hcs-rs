@@ -144,7 +144,7 @@ impl Drop for PseudoConsole {
 }
 
 fn file(path: &str, access: u32, inheritable: bool) -> Result<OwnedHandle> {
-    let path_arg = WideArg::new(path);
+    let path_arg = WideArg::new(path)?;
     let attributes = SECURITY_ATTRIBUTES {
         nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: ptr::null_mut(),
@@ -163,7 +163,8 @@ fn file(path: &str, access: u32, inheritable: bool) -> Result<OwnedHandle> {
         )
     };
     if handle == INVALID_HANDLE_VALUE {
-        return Err(Error::from_last_error().set_detail(format!("could not open {path}")));
+        let error = Error::from_last_error();
+        return Err(error.context(format_args!("could not open {path}")));
     }
     // SAFETY: the handle is new, and nothing else owns it.
     Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
@@ -182,7 +183,7 @@ enum Direction {
 /// A pipe: our end, for overlapped I/O, and the process's.
 fn pipe(direction: Direction, inheritable: bool) -> Result<(OwnedHandle, OwnedHandle)> {
     let path = format!(r"\\.\pipe\hcs-rs-{}", Guid::new()?);
-    let path_arg = WideArg::new(&path);
+    let path_arg = WideArg::new(&path)?;
     let (ours, access) = match direction {
         Direction::ToProcess => (PIPE_ACCESS_OUTBOUND, GENERIC_READ),
         Direction::FromProcess => (PIPE_ACCESS_INBOUND, GENERIC_WRITE),

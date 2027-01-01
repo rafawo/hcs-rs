@@ -141,7 +141,7 @@ impl Metadata {
         let security_descriptor = match (&windows.security_descriptor, &windows.sddl) {
             (Some(descriptor), _) => descriptor.clone(),
             (None, Some(sddl)) => SecurityDescriptor::from_sddl(sddl)
-                .map_err(|error| error.set_detail(format!("{name}: {sddl:?} is not SDDL")))?
+                .map_err(|error| error.context(format_args!("{name}: {sddl:?} is not SDDL")))?
                 .as_bytes()
                 .to_vec(),
             (None, None) => Vec::new(),
@@ -258,7 +258,7 @@ impl Current {
             #[cfg(feature = "cimfs")]
             Output::Image { .. } => Ok(()),
         }
-        .map_err(|error| error.set_detail(format!("could not finish {}", self.name)))
+        .map_err(|error| error.context(format_args!("could not finish {}", self.name)))
     }
 }
 

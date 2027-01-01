@@ -73,8 +73,9 @@ impl BackupStream {
                 )
             } == 0
             {
-                return Err(Error::from_last_error()
-                    .set_detail(format!("could not restore the {what} of {}", self.name)));
+                let error = Error::from_last_error();
+                let what = format!("could not restore the {what} of {}", self.name);
+                return Err(error.context(what));
             }
             if written == 0 {
                 return Err(Error::with_detail(

@@ -15,9 +15,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use windows_sys::Win32::Foundation::{ERROR_PROC_NOT_FOUND, ERROR_TIMEOUT, WAIT_TIMEOUT};
 use windows_sys::Win32::System::HostComputeSystem::*;
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide;
 
 use super::operation::Operation;
@@ -293,13 +292,13 @@ pub(crate) async fn already_exited(
     };
     let running = [
         codes::HCS_E_OPERATION_TIMEOUT,
-        HResult::from_win32(WAIT_TIMEOUT),
-        HResult::from_win32(ERROR_TIMEOUT),
+        codes::WAIT_TIMEOUT,
+        codes::ERROR_TIMEOUT,
     ];
     if running.contains(&error.code()) {
         return Ok(None);
     }
-    if error.code() != HResult::from_win32(ERROR_PROC_NOT_FOUND) {
+    if error.code() != codes::ERROR_PROC_NOT_FOUND {
         return Err(error);
     }
     let document = properties.await?;

@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{Error, Result, codes};
 
 use super::bridge::{Call, VM};
 use super::{GuestConnection, Inner};
@@ -24,12 +24,6 @@ use crate::error::unexpected;
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream, vsock_service_id};
 use crate::sync::Promise;
 use crate::utility_vm::Guest;
-
-/// The guest doesn't have the process, since it exited.
-const NOT_FOUND: HResult = HResult::from_win32(1168);
-
-/// `ERROR_NOT_SUPPORTED`.
-const NOT_SUPPORTED: u32 = 50;
 
 /// A process in a VM. Dropping it doesn't stop it.
 pub(crate) struct GuestProcess {
@@ -147,14 +141,15 @@ impl GuestProcess {
         if self.guest.os == Guest::Linux && self.container == VM {
             // The agent would answer that the container doesn't exist.
             return Err(Error::with_detail(
-                HResult::from_win32(NOT_SUPPORTED),
+                codes::ERROR_NOT_SUPPORTED,
                 "Linux's guest agent only does this for processes in containers",
             ));
         }
         request["ProcessId"] = self.id.into();
         let bridge = &self.guest.bridge;
         match bridge.call(call, &self.container, request).await {
-            Err(error) if error.code() == NOT_FOUND => Ok(()),
+            // The guest doesn't have the process any more, since it exited.
+            Err(error) if error.code() == codes::ERROR_NOT_FOUND => Ok(()),
             result => result.map(drop),
         }
     }

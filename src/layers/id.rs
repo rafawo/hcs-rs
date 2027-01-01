@@ -11,10 +11,10 @@
 use std::path::Path;
 
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA1_ALG_HANDLE, BCryptHash};
-use winerror_rs::{HResult, Result};
+use winerror_rs::Result;
 use winutils_rs::guid::Guid;
 
-use crate::error::invalid;
+use crate::error::{check_nt, invalid};
 use crate::json::host_path;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::LayerData;
@@ -48,9 +48,7 @@ pub fn layer_id(path: &Path) -> Result<Guid> {
             hash.len() as u32,
         )
     };
-    if status < 0 {
-        return Err(HResult::from_nt(status).into());
-    }
+    check_nt(status, || "could not hash the layer's name".to_owned())?;
     let mut id: [u8; 16] = hash[..16].try_into().expect("16 of 20 bytes");
     id[6] = (id[6] & 0x0f) | 0x50;
     id[8] = (id[8] & 0x3f) | 0x80;

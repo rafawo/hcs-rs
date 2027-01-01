@@ -32,9 +32,12 @@ pub(crate) fn to_value(document: &impl Serialize) -> Value {
     serde_json::to_value(document).expect(SERIALIZES)
 }
 
-/// A path of this computer in a document.
+/// A path of this computer in a document. What can't be in a path, or in a
+/// document, becomes a character that no file has in its name, so that it never
+/// means another file.
 pub(crate) fn host_path(path: &Path) -> String {
-    absolute(path).display().to_string()
+    let path = absolute(path).unwrap_or_else(|_| path.to_owned());
+    path.display().to_string().replace('\0', "\u{FFFD}")
 }
 
 /// Reads what Windows or a guest answered. `what` is what it should be, for

@@ -177,7 +177,7 @@ macro_rules! hcn_handle {
         impl $name {
             #[doc = concat!("Changes the ", $what, " with a settings document.")]
             pub fn modify(&self, settings: &str) -> Result<()> {
-                let settings = WideArg::new(settings);
+                let settings = WideArg::new(settings)?;
                 // SAFETY: the handle is open, `settings` is NUL-terminated,
                 // and the error record is an output.
                 call_checked(|record| unsafe { $modify(self.handle, settings.as_ptr(), record) })
@@ -261,7 +261,7 @@ macro_rules! hcn_object {
             /// `HostComputeQuery` document; `None` asks for the default
             /// properties.
             pub fn properties(&self, query: Option<&str>) -> Result<String> {
-                let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY));
+                let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
                 // SAFETY: the handle is open, `query` is NUL-terminated, and
                 // the outputs receive strings HCN allocates.
                 query_string(|result, record| unsafe { $query(self.handle, query.as_ptr(), result, record) })
@@ -277,7 +277,7 @@ macro_rules! hcn_object {
             #[doc = concat!("The IDs of the ", $what, "s that match `query`, a `HostComputeQuery`")]
             /// document, as a JSON array. `None` lists them all.
             pub fn enumerate(query: Option<&str>) -> Result<String> {
-                let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY));
+                let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
                 // SAFETY: `query` is NUL-terminated and the outputs receive
                 // strings HCN allocates.
                 query_string(|result, record| unsafe { $enumerate(query.as_ptr(), result, record) })
@@ -292,7 +292,7 @@ macro_rules! hcn_create {
         impl $name {
             #[doc = concat!("Creates the ", $what, " `id` from a settings document.")]
             pub fn create(id: &Guid, settings: &str) -> Result<Self> {
-                let settings = WideArg::new(settings);
+                let settings = WideArg::new(settings)?;
                 // SAFETY: `id` is a valid GUID, `settings` is NUL-terminated,
                 // and the outputs receive the handle and the error record.
                 Self::opened(|handle, record| unsafe {
@@ -316,7 +316,7 @@ impl Network {
     /// Creates the endpoint `id` on this network from a `HostComputeEndpoint`
     /// settings document.
     pub fn create_endpoint(&self, id: &Guid, settings: &str) -> Result<Endpoint> {
-        let settings = WideArg::new(settings);
+        let settings = WideArg::new(settings)?;
         // SAFETY: the network handle is open, `id` is a valid GUID,
         // `settings` is NUL-terminated, and the outputs receive the handle and
         // the error record.
@@ -338,7 +338,7 @@ impl Endpoint {
     /// The endpoint's IP addresses, as a JSON document. `query` selects
     /// which, if given.
     pub fn addresses(&self, query: Option<&str>) -> Result<String> {
-        let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY));
+        let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
         // SAFETY: the handle is open, `query` is NUL-terminated, and the
         // outputs receive strings HCN allocates.
         query_string(|result, record| unsafe {
@@ -348,7 +348,7 @@ impl Endpoint {
 
     /// The endpoint's traffic counters, as a JSON document.
     pub fn stats(&self, query: Option<&str>) -> Result<String> {
-        let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY));
+        let query = WideArg::new(query.unwrap_or(DEFAULT_QUERY))?;
         // SAFETY: as in `addresses`.
         query_string(|result, record| unsafe {
             HcnQueryEndpointStats(self.handle, query.as_ptr(), result, record)

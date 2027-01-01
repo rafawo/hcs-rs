@@ -357,7 +357,7 @@ impl<'a> HostCommand<'a> {
         };
         if done == 0 {
             let error = Error::from_last_error();
-            return Err(error.set_detail(format!("could not start {}", self.program)));
+            return Err(error.context(format_args!("could not start {}", self.program)));
         }
         // SAFETY: the call returned both handles, which nothing else owns.
         let process = unsafe {
@@ -383,7 +383,7 @@ fn shell() -> Result<Vec<u16>> {
     // SAFETY: the buffer has the length passed.
     let length = unsafe { GetSystemDirectoryW(folder.as_mut_ptr(), MAX_PATH) } as usize;
     if !(1..folder.len()).contains(&length) {
-        return Err(Error::from_last_error().set_detail("Windows has no system folder"));
+        return Err(Error::from_last_error().context("Windows has no system folder"));
     }
     Ok([&folder[..length], &to_wide(r"\cmd.exe")].concat())
 }
