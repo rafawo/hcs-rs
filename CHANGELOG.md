@@ -25,7 +25,9 @@ Breaking changes:
 - `computestorage` takes `&Path` and `BorrowedHandle`. `get_layer_vhd_mount_path` is `layer_vhd_mount_path`.
 - `hypervdevicevirtualization` has a safe `PciDevice` trait to implement, a `DeviceHost` that tears itself down, and a `DeviceInstance` that reads and writes guest memory as bytes. `register_doorbell` and `unregister_doorbell` replace two functions that Windows doesn't export.
 - Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `VirtualPMemDevice`'s `ReadOnly`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
-- `schema::utils::Guid` is winutils-rs's. `GuidSerde` is a deprecated alias.
+- IDs in the schema are `hcs_rs::Guid`. `GuidSerde` and the rest of `schema::utils` are gone.
+- The schema's enums have `Other(String)`, for names that this version doesn't know, and are `#[non_exhaustive]`. Its structs have more fields: end a literal with `..Default::default()`.
+- `QoSCapabilities::processor_qo_s_supported` is `processor_qos_supported`.
 
 The wrappers:
 
@@ -38,7 +40,7 @@ The wrappers:
 The documents:
 
 - The schema covers versions 2.0 to 2.6 and builds on every OS. A test compares every type and field with Microsoft's reference. New fields are `Option`, so that a zero or `false` that you set is written.
-- Reading HCS's answers no longer fails when it leaves out a field.
+- Reading a document no longer fails when a field is missing, or when it has a name that only a newer Windows knows.
 - `netschema` has HCN's documents: networks, endpoints, namespaces, load balancers and policies.
 
 Containers and VMs (feature `containers`):

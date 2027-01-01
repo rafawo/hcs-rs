@@ -7,13 +7,13 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 //! PCI devices of virtual machines: the host's, and emulated ones.
-
+use crate::Guid;
 use crate::schema::utils::is_default;
-use crate::schema::utils::*;
 use serde::{Deserialize, Serialize};
 
 /// Where a device's emulator runs.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum FlexibleIoDeviceHostingModel {
     /// In the VM's worker process, as a COM server.
     #[default]
@@ -21,65 +21,58 @@ pub enum FlexibleIoDeviceHostingModel {
     /// In another program, which calls the host device virtualization
     /// functions.
     External,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A PCI device that a program on the host emulates.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct FlexibleIoDevice {
     /// The class ID of the emulator, or the device's ID for an external one.
-    #[serde(default, rename = "EmulatorId", skip_serializing_if = "is_default")]
+    #[serde(rename = "EmulatorId", skip_serializing_if = "is_default")]
     pub emulator_id: Guid,
 
     /// Where the emulator runs.
-    #[serde(default, rename = "HostingModel", skip_serializing_if = "is_default")]
+    #[serde(rename = "HostingModel", skip_serializing_if = "is_default")]
     pub hosting_model: FlexibleIoDeviceHostingModel,
 
     /// Text for the emulator.
-    #[serde(default, rename = "Configuration", skip_serializing_if = "is_default")]
+    #[serde(rename = "Configuration", skip_serializing_if = "is_default")]
     pub configuration: Vec<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VirtualPciDevice {
     /// The device's functions.
-    #[serde(default, rename = "Functions", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Functions", skip_serializing_if = "is_default")]
     pub functions: Vec<VirtualPciFunction>,
 
     /// Whether the guest learns which NUMA node the device is on.
     /// Not in Microsoft's reference.
-    #[serde(
-        default,
-        rename = "PropagateNumaAffinity",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "PropagateNumaAffinity", skip_serializing_if = "is_default")]
     pub propagate_numa_affinity: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct VirtualPciFunction {
     /// The instance path of the host's device.
-    #[serde(
-        default,
-        rename = "DeviceInstancePath",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "DeviceInstancePath", skip_serializing_if = "is_default")]
     pub device_instance_path: Option<String>,
 
     /// The number of the virtual function, if the device has any.
-    #[serde(
-        default,
-        rename = "VirtualFunction",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "VirtualFunction", skip_serializing_if = "is_default")]
     pub virtual_function: Option<u16>,
 
     /// Added in schema 2.4.
     #[serde(
-        default,
         rename = "AllowDirectTranslatedP2P",
-        skip_serializing_if = "Option::is_none"
+        skip_serializing_if = "is_default"
     )]
-    pub allow_direct_translated_p2_p: Option<bool>,
+    pub allow_direct_translated_p2p: Option<bool>,
 }

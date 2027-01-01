@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// What to do with a setting.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum ModifyRequestType {
     /// Add it.
     #[default]
@@ -24,4 +25,7 @@ pub enum ModifyRequestType {
     Remove,
     /// Replace it.
     Update,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }

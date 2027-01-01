@@ -9,12 +9,14 @@
 //! Credentials that a container gets from its host, for group managed service
 //! accounts (gMSA).
 
+use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// How a container reaches its credential guard.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum CcgTransport {
     /// With local procedure calls, for a container that shares the host's
     /// kernel.
@@ -22,18 +24,18 @@ pub enum CcgTransport {
     LRPC,
     /// Over a Hyper-V socket, for a container in a VM.
     HvSocket,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// A container's credential guard, which the service returned when the
 /// instance was added.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgState {
     /// The secret that proves who the container is.
-    #[serde(
-        rename = "Cookie",
-        serialize_with = "schema::utils::buffer_to_hex",
-        deserialize_with = "schema::utils::hex_to_buffer"
-    )]
+    #[serde(rename = "Cookie", with = "crate::schema::utils::hex_text")]
     pub cookie: Vec<u8>,
 
     /// The name of the endpoint that the container connects to.
@@ -51,18 +53,20 @@ pub struct CcgState {
 
 /// The Hyper-V socket of a credential guard.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgHvSocketServiceConfig {
     /// The service ID that the container connects to.
     #[serde(rename = "ServiceId")]
-    pub service_id: schema::utils::Guid,
+    pub service_id: Guid,
 
     /// Who can use the service.
-    #[serde(default, rename = "ServiceConfig", skip_serializing_if = "is_default")]
+    #[serde(rename = "ServiceConfig", skip_serializing_if = "is_default")]
     pub service_config: Option<schema::hvsocket::HvSocketServiceConfig>,
 }
 
 /// A credential guard that runs on the host.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgInstance {
     /// The ID it was added with, usually the container's.
     #[serde(rename = "Id")]
@@ -73,12 +77,13 @@ pub struct CcgInstance {
     pub credential_guard: CcgState,
 
     /// Its socket, if the container is in a VM.
-    #[serde(default, rename = "HvSocketConfig", skip_serializing_if = "is_default")]
+    #[serde(rename = "HvSocketConfig", skip_serializing_if = "is_default")]
     pub hvsocket_config: Option<CcgHvSocketServiceConfig>,
 }
 
 /// The credential guards on the host.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgSystemInfo {
     /// Each of them.
     #[serde(rename = "Instances")]
@@ -89,20 +94,23 @@ pub struct CcgSystemInfo {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 pub struct CcgAddInstanceRequest {
     /// An ID for it, usually the container's.
-    #[serde(rename = "Id")]
+    #[serde(rename = "Id", default)]
     pub id: String,
 
     /// The credential specification, a JSON document in a string.
+    // It can't be missing: that's how `CcgModifyOperation` tells this from a
+    // `CcgRemoveInstanceRequest`.
     #[serde(rename = "CredentialSpec")]
     pub credential_spec: String,
 
     /// How the container will reach it.
-    #[serde(rename = "Transport")]
+    #[serde(rename = "Transport", default)]
     pub transport: CcgTransport,
 }
 
 /// Removes a credential guard.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgRemoveInstanceRequest {
     /// The ID it was added with.
     #[serde(rename = "Id")]
@@ -111,12 +119,16 @@ pub struct CcgRemoveInstanceRequest {
 
 /// What a [`CcgOperationRequest`] does.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum CcgModifyOperationType {
     /// Adds a credential guard.
     #[default]
     AddInstance,
     /// Removes a credential guard.
     RemoveInstance,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 impl std::default::Default for CcgModifyOperation {
@@ -138,6 +150,7 @@ pub enum CcgModifyOperation {
 /// Adds or removes a credential guard, as the settings of a
 /// [`ModificationRequest`](crate::schema::requests::service::ModificationRequest).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgOperationRequest {
     /// What to do.
     #[serde(rename = "Operation")]

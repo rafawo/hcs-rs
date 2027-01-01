@@ -14,10 +14,11 @@ use serde::{Deserialize, Serialize};
 
 /// A change to a running compute system.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ModifySettingRequest {
     /// The path of what to change in the system's document, such as
     /// `VirtualMachine/Devices/Scsi/0/Attachments/1`.
-    #[serde(default, rename = "ResourcePath", skip_serializing_if = "is_default")]
+    #[serde(rename = "ResourcePath", skip_serializing_if = "is_default")]
     pub resource_path: String,
 
     /// What to do with it.
@@ -25,31 +26,24 @@ pub struct ModifySettingRequest {
     pub request_type: schema::requests::ModifyRequestType,
 
     /// The new settings: the part of the document at that path.
-    #[serde(
-        default,
-        rename = "Settings",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "Settings", skip_serializing_if = "is_default")]
     pub settings: serde_json::Value,
 
     /// A change for the agent in the VM to make too: a
     /// [`GuestModifySettingRequest`](crate::schema::requests::guest::GuestModifySettingRequest)
     /// for Windows.
-    #[serde(
-        default,
-        rename = "GuestRequest",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "GuestRequest", skip_serializing_if = "is_default")]
     pub guest_request: serde_json::Value,
 }
 
 /// A property of a compute system.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum PropertyType {
     /// A VM's memory, as its host sees it.
     #[default]
     Memory,
-    /// A VM's memory, as its guest sees it.
+    /// A VM's memory, as its guest sees it. Not in Microsoft's reference.
     GuestMemory,
     /// The processor time, memory and storage used.
     Statistics,
@@ -61,68 +55,66 @@ pub enum PropertyType {
     SharedMemoryRegion,
     /// The connection to the agent in a VM.
     GuestConnection,
+    /// The ID that Hyper-V sockets have for a Windows container in a VM. Not in
+    /// Microsoft's reference.
+    SystemGUID,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Asks for properties of a compute system.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct PropertyQuery {
     /// The properties.
-    #[serde(
-        default,
-        rename = "PropertyTypes",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "PropertyTypes", skip_serializing_if = "is_default")]
     pub property_types: Vec<PropertyType>,
 
     /// This is a new property request object, introduced in version 2.5, which
     /// takes the names of the properties and their associated query objects if
     /// needed.
     /// Added in schema 2.5.
-    #[serde(
-        default,
-        rename = "Queries",
-        skip_serializing_if = "std::collections::HashMap::is_empty"
-    )]
+    #[serde(rename = "Queries", skip_serializing_if = "is_default")]
     pub queries: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// Which compute systems to list: those that match one value of each list
 /// that has any.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct SystemQuery {
     /// The systems' IDs.
-    #[serde(default, rename = "Ids", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Ids", skip_serializing_if = "is_default")]
     pub ids: Vec<String>,
 
     /// Their names.
-    #[serde(default, rename = "Names", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Names", skip_serializing_if = "is_default")]
     pub names: Vec<String>,
 
     /// Their types.
-    #[serde(default, rename = "Types", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Types", skip_serializing_if = "is_default")]
     pub types: Vec<schema::responses::system::SystemType>,
 
     /// Their owners.
-    #[serde(default, rename = "Owners", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "Owners", skip_serializing_if = "is_default")]
     pub owners: Vec<String>,
 }
 
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ConsoleImageQuery {
     /// Requested width of the resulting image.
-    #[serde(default, rename = "Width", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Width", skip_serializing_if = "is_default")]
     pub width: Option<u16>,
 
     /// Requested height of the resulting image.
-    #[serde(default, rename = "Height", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "Height", skip_serializing_if = "is_default")]
     pub height: Option<u16>,
 
-    /// Flags that determine certain characteristics of the output of the
-    /// returned image 0x00000001ul: The image data is returned in the
-    /// OctetString format defined by the DMTF. The first four bytes of the
-    /// data contains the number of octets (bytes), including the four-byte
-    /// length, in the big-endian format.
-    #[serde(default, rename = "Flags", skip_serializing_if = "Option::is_none")]
+    /// 1 for an image in the DMTF's `OctetString` format: it starts with its
+    /// length in bytes, including these four, as a big-endian number.
+    #[serde(rename = "Flags", skip_serializing_if = "is_default")]
     pub flags: Option<u32>,
 }

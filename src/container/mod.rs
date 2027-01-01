@@ -64,17 +64,15 @@ use std::time::Duration;
 
 use winerror_rs::Result;
 
+use crate::Guid;
 use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
 use crate::json::{host_path, to_json, to_value};
 use crate::schema;
 use crate::schema::common::resources::StorageQoS;
-use crate::schema::containers::resources::{
-    MappedDirectory, MappedPipe, Memory, Processor, Storage,
-};
+use crate::schema::containers::resources::{MappedDirectory, MappedPipe, Memory, Processor};
 use crate::schema::layer_management::LayerData;
 use crate::schema::responses::system::{Statistics, SystemExitStatus};
-use crate::schema::utils::Guid;
 use crate::storage::{MountedSandbox, Sandbox};
 use crate::utility_vm::{Guest, Resources, UtilityVm};
 
@@ -189,18 +187,16 @@ impl ContainerBuilder {
     }
 
     /// Changes the container's document directly, for what the other methods
-    /// don't cover. [`create`](Self::create) sets its storage.
+    /// don't cover. [`create`](Self::create) sets its layers and their path.
     pub fn configure(mut self, change: impl FnOnce(&mut schema::Container)) -> Self {
         change(&mut self.container);
         self
     }
 
     fn document(mut self, sandbox: &MountedSandbox) -> String {
-        self.container.storage = Storage {
-            layers: sandbox.layers().layers.clone(),
-            path: sandbox.path().display().to_string(),
-            qos: self.container.storage.qos.take(),
-        };
+        let storage = &mut self.container.storage;
+        storage.layers = sandbox.layers().layers.clone();
+        storage.path = sandbox.path().display().to_string();
         let system = schema::ComputeSystem {
             owner: self.owner,
             container: Some(self.container),
@@ -262,9 +258,9 @@ impl ContainerBuilder {
         }
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
-        let qos = self.container.storage.qos.take();
-        self.container.storage = resources.windows_storage(sandbox, layers).await?;
-        self.container.storage.qos = qos;
+        let (layers, path) = resources.windows_storage(sandbox, layers).await?;
+        self.container.storage.layers = layers;
+        self.container.storage.path = path;
         resources.mappings(&mut self.container).await?;
         let namespace = &self.container.networking.namespace;
         if !namespace.is_empty() {

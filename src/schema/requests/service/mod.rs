@@ -7,88 +7,78 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 //! Queries and changes of the host's HCS service.
-
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// A property of the service.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
+#[non_exhaustive]
 pub enum PropertyType {
     /// The schema versions it supports.
     #[default]
     Basic,
-    /// The host's memory.
+    /// The host's memory. Not in Microsoft's reference.
     Memory,
     /// The host's CPU groups.
     CpuGroup,
     /// The host's processors.
     ProcessorTopology,
-    /// How processor cache is divided.
+    /// How processor cache is divided. Not in Microsoft's reference.
     CacheAllocation,
-    /// How processor cache is watched.
+    /// How processor cache is watched. Not in Microsoft's reference.
     CacheMonitoring,
     /// The credential guards of containers.
     ContainerCredentialGuard,
     /// Which quality of service controls the host has.
     QoSCapabilities,
-    /// How memory bandwidth is divided.
+    /// How memory bandwidth is divided. Not in Microsoft's reference.
     MemoryBwAllocation,
-    /// No property.
+    /// No property. Not in Microsoft's reference.
     Undefined,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
-/// Asks for one property with a filter.
+/// Asks for one property with a filter. Not in Microsoft's reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct FilteredPropertyQuery {
     /// The property.
     #[serde(rename = "PropertyType")]
     pub property_type: PropertyType,
 
     /// The filter, whose type depends on the property.
-    #[serde(
-        default,
-        rename = "Filter",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "Filter", skip_serializing_if = "is_default")]
     pub filter: serde_json::Value,
 }
 
 /// Asks for properties of the service.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct PropertyQuery {
     /// The properties. None is the same as `Basic`.
-    #[serde(default, rename = "PropertyTypes", skip_serializing_if = "is_default")]
+    #[serde(rename = "PropertyTypes", skip_serializing_if = "is_default")]
     pub property_types: Vec<PropertyType>,
 
-    /// Properties with filters.
-    #[serde(
-        default,
-        rename = "FilteredQueries",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    /// Properties with filters. Not in Microsoft's reference.
+    #[serde(rename = "FilteredQueries", skip_serializing_if = "is_default")]
     pub filtered_queries: Vec<FilteredPropertyQuery>,
 
     /// Added in schema 2.5.
-    #[serde(
-        default,
-        rename = "PropertyQueries",
-        skip_serializing_if = "std::collections::HashMap::is_empty"
-    )]
+    #[serde(rename = "PropertyQueries", skip_serializing_if = "is_default")]
     pub property_queries: std::collections::HashMap<String, serde_json::Value>,
 }
 
 /// A change to the service.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ModificationRequest {
     /// The property to change.
     #[serde(rename = "PropertyType")]
     pub property_type: PropertyType,
 
     /// Its new settings, whose type depends on the property.
-    #[serde(
-        default,
-        rename = "Settings",
-        skip_serializing_if = "serde_json::Value::is_null"
-    )]
+    #[serde(rename = "Settings", skip_serializing_if = "is_default")]
     pub settings: serde_json::Value,
 }

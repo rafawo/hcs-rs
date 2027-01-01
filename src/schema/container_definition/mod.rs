@@ -10,262 +10,265 @@
 //! accepts only the device part, as
 //! [`Container::additional_device_namespace`](crate::schema::Container::additional_device_namespace).
 
+use crate::Guid;
+use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
 /// `ContainersDef_Container` in Microsoft's reference.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ContainerDefinition {
-    #[serde(default, rename = "namespace", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "namespace", skip_serializing_if = "is_default")]
     pub namespace: Option<Namespace>,
 }
 
 /// `ContainersDef_BatchedBinding` in Microsoft's reference.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct BatchedBinding {
-    #[serde(default, rename = "filepath", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "filepath", skip_serializing_if = "is_default")]
     pub filepath: Option<String>,
 
-    #[serde(
-        default,
-        rename = "bindingroots",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "bindingroots", skip_serializing_if = "is_default")]
     pub bindingroots: Vec<String>,
 }
 
 /// `ContainersDef_Device` in Microsoft's reference.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeviceDefinition {
-    #[serde(
-        default,
-        rename = "device_extension",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "device_extension", skip_serializing_if = "is_default")]
     pub device_extension: Vec<DeviceExtension>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct Namespace {
-    #[serde(default, rename = "job", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "job", skip_serializing_if = "is_default")]
     pub job: Option<JobNamespace>,
 
-    #[serde(
-        default,
-        rename = "filesystem",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "filesystem", skip_serializing_if = "is_default")]
     pub filesystem: Option<FilesystemNamespace>,
 
-    #[serde(default, rename = "mountmgr", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "mountmgr", skip_serializing_if = "is_default")]
     pub mountmgr: Option<MountManagerNamespace>,
 
-    #[serde(default, rename = "namedpipe", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "namedpipe", skip_serializing_if = "is_default")]
     pub namedpipe: Option<NamedPipeNamespace>,
 
-    #[serde(default, rename = "ob", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "ob", skip_serializing_if = "is_default")]
     pub ob: Option<ObjectNamespace>,
 
-    #[serde(default, rename = "registry", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "registry", skip_serializing_if = "is_default")]
     pub registry: Option<RegistryNamespace>,
 
-    #[serde(default, rename = "network", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "network", skip_serializing_if = "is_default")]
     pub network: Option<NetworkNamespace>,
 
-    #[serde(default, rename = "device", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "device", skip_serializing_if = "is_default")]
     pub device: Option<DeviceNamespace>,
 
-    #[serde(default, rename = "hostfiles", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hostfiles", skip_serializing_if = "is_default")]
     pub hostfiles: Option<HostFiles>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct JobNamespace {
-    #[serde(default, rename = "cpu", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "cpu", skip_serializing_if = "is_default")]
     pub cpu: Option<JobCpu>,
 
-    #[serde(default, rename = "memory", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "memory", skip_serializing_if = "is_default")]
     pub memory: Option<JobMemory>,
 
-    #[serde(
-        default,
-        rename = "systemroot",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "systemroot", skip_serializing_if = "is_default")]
     pub systemroot: Option<JobSystemRoot>,
 
-    #[serde(
-        default,
-        rename = "terminationpolicy",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "terminationpolicy", skip_serializing_if = "is_default")]
     pub terminationpolicy: Option<JobTerminationPolicy>,
 
-    #[serde(
-        default,
-        rename = "threadimpersonation",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "threadimpersonation", skip_serializing_if = "is_default")]
     pub threadimpersonation: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct JobCpu {
-    #[serde(default, rename = "rate", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "rate", skip_serializing_if = "is_default")]
     pub rate: Option<u32>,
 
-    #[serde(default, rename = "weight", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "weight", skip_serializing_if = "is_default")]
     pub weight: Option<u32>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct JobMemory {
-    #[serde(default, rename = "limit", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "limit", skip_serializing_if = "is_default")]
     pub limit: Option<u64>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct JobSystemRoot {
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum JobTerminationPolicy {
     #[default]
     PermanentQuiescent,
     KillOnHandleClose,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct FilesystemNamespace {
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 
-    #[serde(default, rename = "isolation", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "isolation", skip_serializing_if = "is_default")]
     pub isolation: Option<FilesystemIsolationMode>,
 
-    #[serde(default, rename = "nesting", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "nesting", skip_serializing_if = "is_default")]
     pub nesting: Option<FilesystemNestingMode>,
 
-    #[serde(default, rename = "layer", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "layer", skip_serializing_if = "is_default")]
     pub layer: Vec<FilesystemLayer>,
 
-    #[serde(default, rename = "bindings", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "bindings", skip_serializing_if = "is_default")]
     pub bindings: Vec<BatchedBinding>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilesystemIsolationMode {
     #[default]
     #[serde(rename = "hard")]
     Hard,
     #[serde(rename = "soft")]
     Soft,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FilesystemNestingMode {
     #[default]
     #[serde(rename = "inner")]
     Inner,
     #[serde(rename = "outer")]
     Outer,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct FilesystemLayer {
-    #[serde(
-        default,
-        rename = "identifier",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub identifier: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "identifier", skip_serializing_if = "is_default")]
+    pub identifier: Option<Guid>,
 
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MountManagerNamespace {
-    #[serde(default, rename = "mount_point", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "mount_point", skip_serializing_if = "is_default")]
     pub mount_point: Vec<MountManagerMountPoint>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct MountManagerMountPoint {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct NamedPipeNamespace {
-    #[serde(default, rename = "symlink", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "symlink", skip_serializing_if = "is_default")]
     pub symlink: Vec<NamedPipeSymlink>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct NamedPipeSymlink {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ObjectNamespace {
-    #[serde(default, rename = "shadow", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "shadow", skip_serializing_if = "is_default")]
     pub shadow: Option<ObjectDirectoryShadow>,
 
-    #[serde(default, rename = "symlink", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "symlink", skip_serializing_if = "is_default")]
     pub symlink: Vec<ObjectSymlink>,
 
-    #[serde(default, rename = "objdir", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "objdir", skip_serializing_if = "is_default")]
     pub objdir: Vec<ObjectDirectory>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ObjectDirectory {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(default, rename = "clonesd", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "clonesd", skip_serializing_if = "is_default")]
     pub clonesd: Option<String>,
 
-    #[serde(default, rename = "shadow", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "shadow", skip_serializing_if = "is_default")]
     pub shadow: Option<ObjectDirectoryShadow>,
 
-    #[serde(default, rename = "symlink", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "symlink", skip_serializing_if = "is_default")]
     pub symlink: Vec<ObjectSymlink>,
 
-    #[serde(default, rename = "objdir", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "objdir", skip_serializing_if = "is_default")]
     pub objdir: Vec<ObjectDirectory>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObjectDirectoryShadow {
     #[default]
     #[serde(rename = "false")]
@@ -274,342 +277,276 @@ pub enum ObjectDirectoryShadow {
     True,
     #[serde(rename = "ifexists")]
     IfExists,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct ObjectSymlink {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(default, rename = "path", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "path", skip_serializing_if = "is_default")]
     pub path: Option<String>,
 
-    #[serde(default, rename = "scope", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "scope", skip_serializing_if = "is_default")]
     pub scope: Option<ObjectSymlinkScope>,
 
-    #[serde(
-        default,
-        rename = "pathtoclone",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "pathtoclone", skip_serializing_if = "is_default")]
     pub pathtoclone: Option<String>,
 
-    #[serde(
-        default,
-        rename = "access_mask",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "access_mask", skip_serializing_if = "is_default")]
     pub access_mask: Option<u32>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObjectSymlinkScope {
     #[default]
     Local,
     Global,
     GlobalDropSilo,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryNamespace {
-    #[serde(default, rename = "symlink", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "symlink", skip_serializing_if = "is_default")]
     pub symlink: Vec<RegistrySymlink>,
 
-    #[serde(
-        default,
-        rename = "redirectionnode",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "redirectionnode", skip_serializing_if = "is_default")]
     pub redirectionnode: Vec<RegistryRedirectionNode>,
 
-    #[serde(default, rename = "hivestack", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "hivestack", skip_serializing_if = "is_default")]
     pub hivestack: Vec<RegistryHiveStack>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistrySymlink {
-    #[serde(default, rename = "key", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "key", skip_serializing_if = "is_default")]
     pub key: Option<String>,
 
-    #[serde(default, rename = "target", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "target", skip_serializing_if = "is_default")]
     pub target: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryRedirectionNode {
-    #[serde(
-        default,
-        rename = "containerpath",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "containerpath", skip_serializing_if = "is_default")]
     pub containerpath: Option<String>,
 
-    #[serde(default, rename = "hostpath", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hostpath", skip_serializing_if = "is_default")]
     pub hostpath: Option<String>,
 
-    #[serde(default, rename = "hivestack", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hivestack", skip_serializing_if = "is_default")]
     pub hivestack: Option<String>,
 
-    #[serde(
-        default,
-        rename = "access_mask",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "access_mask", skip_serializing_if = "is_default")]
     pub access_mask: Option<u32>,
 
-    #[serde(
-        default,
-        rename = "trustedhive",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "trustedhive", skip_serializing_if = "is_default")]
     pub trustedhive: Option<bool>,
 
-    #[serde(default, rename = "exitnode", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "exitnode", skip_serializing_if = "is_default")]
     pub exitnode: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryHiveStack {
-    #[serde(default, rename = "hive", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hive", skip_serializing_if = "is_default")]
     pub hive: Option<String>,
 
-    #[serde(default, rename = "layer", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "layer", skip_serializing_if = "is_default")]
     pub layer: Vec<RegistryLayer>,
 
-    #[serde(default, rename = "mkkey", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "mkkey", skip_serializing_if = "is_default")]
     pub mkkey: Vec<RegistryMakeKey>,
 
-    #[serde(default, rename = "delkey", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "delkey", skip_serializing_if = "is_default")]
     pub delkey: Vec<RegistryDeleteKey>,
 }
 
 /// Added in schema 2.3. `fileaccesstoken` is left out: HCS uses it only in
 /// memory.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryLayer {
     /// Added in schema 2.3.
-    #[serde(default, rename = "hosthive", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "hosthive", skip_serializing_if = "is_default")]
     pub hosthive: Option<String>,
 
     /// Added in schema 2.3.
-    #[serde(default, rename = "filepath", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "filepath", skip_serializing_if = "is_default")]
     pub filepath: Option<String>,
 
     /// Added in schema 2.3.
-    #[serde(
-        default,
-        rename = "identifier",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub identifier: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "identifier", skip_serializing_if = "is_default")]
+    pub identifier: Option<Guid>,
 
     /// Added in schema 2.3.
-    #[serde(default, rename = "readonly", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "readonly", skip_serializing_if = "is_default")]
     pub readonly: Option<bool>,
 
     /// Added in schema 2.3.
-    #[serde(default, rename = "immutable", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "immutable", skip_serializing_if = "is_default")]
     pub immutable: Option<bool>,
 
     /// Added in schema 2.3.
-    #[serde(
-        default,
-        rename = "inherittrustclass",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "inherittrustclass", skip_serializing_if = "is_default")]
     pub inherittrustclass: Option<bool>,
 
-    #[serde(
-        default,
-        rename = "trustedhive",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "trustedhive", skip_serializing_if = "is_default")]
     pub trustedhive: Option<bool>,
 
     /// Added in schema 2.3.
-    #[serde(
-        default,
-        rename = "writethrough",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "writethrough", skip_serializing_if = "is_default")]
     pub writethrough: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryMakeKey {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(default, rename = "clonesd", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "clonesd", skip_serializing_if = "is_default")]
     pub clonesd: Option<String>,
 
-    #[serde(default, rename = "mkkey", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "mkkey", skip_serializing_if = "is_default")]
     pub mkkey: Vec<RegistryMakeKey>,
 
-    #[serde(default, rename = "mkvalue", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "mkvalue", skip_serializing_if = "is_default")]
     pub mkvalue: Vec<RegistryMakeValue>,
 
-    #[serde(default, rename = "volatile", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "volatile", skip_serializing_if = "is_default")]
     pub volatile: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryMakeValue {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(
-        default,
-        rename = "data_multistring",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "data_multistring", skip_serializing_if = "is_default")]
     pub data_multistring: Option<String>,
 
-    #[serde(
-        default,
-        rename = "data_dword",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "data_dword", skip_serializing_if = "is_default")]
     pub data_dword: Option<u32>,
 
-    #[serde(
-        default,
-        rename = "data_string",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "data_string", skip_serializing_if = "is_default")]
     pub data_string: Option<String>,
 
     #[serde(
-        default,
         rename = "data_binary",
-        skip_serializing_if = "Option::is_none",
-        with = "crate::schema::utils::optional_base64"
+        skip_serializing_if = "is_default",
+        with = "crate::schema::utils::optional_base64_text"
     )]
     pub data_binary: Option<Vec<u8>>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct RegistryDeleteKey {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct NetworkNamespace {
-    #[serde(
-        default,
-        rename = "compartment",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "compartment", skip_serializing_if = "is_default")]
     pub compartment: Option<String>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeviceNamespace {
-    #[serde(
-        default,
-        rename = "requires_driverstore",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "requires_driverstore", skip_serializing_if = "is_default")]
     pub requires_driverstore: Option<bool>,
 
-    #[serde(
-        default,
-        rename = "device_category",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "device_category", skip_serializing_if = "is_default")]
     pub device_category: Vec<DeviceCategory>,
 
-    #[serde(
-        default,
-        rename = "device_instance",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "device_instance", skip_serializing_if = "is_default")]
     pub device_instance: Vec<DeviceInstance>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeviceExtension {
-    #[serde(
-        default,
-        rename = "device_category",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "device_category", skip_serializing_if = "is_default")]
     pub device_category: Option<DeviceCategory>,
 
-    #[serde(default, rename = "namespace", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "namespace", skip_serializing_if = "is_default")]
     pub namespace: Option<Namespace>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeviceCategory {
-    #[serde(default, rename = "name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    #[serde(
-        default,
-        rename = "interface_class",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "interface_class", skip_serializing_if = "is_default")]
     pub interface_class: Vec<InterfaceClass>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct DeviceInstance {
-    #[serde(default, rename = "id", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "id", skip_serializing_if = "is_default")]
     pub id: Option<String>,
 
-    #[serde(
-        default,
-        rename = "location_path",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "location_path", skip_serializing_if = "is_default")]
     pub location_path: Option<String>,
 
-    #[serde(default, rename = "port_name", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "port_name", skip_serializing_if = "is_default")]
     pub port_name: Option<String>,
 
-    #[serde(
-        default,
-        rename = "interface_class",
-        skip_serializing_if = "Vec::is_empty"
-    )]
+    #[serde(rename = "interface_class", skip_serializing_if = "is_default")]
     pub interface_class: Vec<InterfaceClass>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct InterfaceClass {
-    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
-    pub kind: Option<InterfaceClassType>,
+    #[serde(rename = "type", skip_serializing_if = "is_default")]
+    pub class_type: Option<InterfaceClassType>,
 
-    #[serde(
-        default,
-        rename = "identifier",
-        skip_serializing_if = "Option::is_none"
-    )]
-    pub identifier: Option<crate::schema::utils::Guid>,
+    #[serde(rename = "identifier", skip_serializing_if = "is_default")]
+    pub identifier: Option<Guid>,
 
-    #[serde(default, rename = "recurse", skip_serializing_if = "Option::is_none")]
+    #[serde(rename = "recurse", skip_serializing_if = "is_default")]
     pub recurse: Option<bool>,
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum InterfaceClassType {
     /// Used only in the namespace portion of a device extension (i.e., an
     /// interface class that is added to the container definition when a given
@@ -622,25 +559,21 @@ pub enum InterfaceClassType {
     DeviceInstance,
     /// Represents all device interfaces of this class GUID on the system.
     ClassGuid,
+    /// A name that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(String),
 }
 
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct HostFiles {
-    #[serde(
-        default,
-        rename = "base_image_path",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "base_image_path", skip_serializing_if = "is_default")]
     pub base_image_path: Option<String>,
 
-    #[serde(
-        default,
-        rename = "sandbox_path",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(rename = "sandbox_path", skip_serializing_if = "is_default")]
     pub sandbox_path: Option<String>,
 
-    #[serde(default, rename = "file", skip_serializing_if = "Vec::is_empty")]
+    #[serde(rename = "file", skip_serializing_if = "is_default")]
     pub file: Vec<String>,
 }

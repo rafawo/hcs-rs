@@ -16,12 +16,12 @@ use winerror_rs::{Error, Result, codes};
 
 use super::resources::{guest_request, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
+use crate::Guid;
 use crate::computecore::block_on;
 use crate::json::to_value;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
 use crate::schema::requests::system::ModifySettingRequest;
-use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::vpci::{VirtualPciDevice, VirtualPciFunction};
 
 /// What pnputil exits with when it had nothing better to install.

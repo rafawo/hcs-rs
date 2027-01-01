@@ -20,7 +20,6 @@ use super::{Key, Resources, Undo, guest_request, image_share, in_guest, on_host}
 use crate::error::{invalid, io_error};
 use crate::json::{host_path, to_value};
 use crate::schema::common::resources::{Layer, PathType};
-use crate::schema::containers::resources::Storage;
 use crate::schema::layer_management::LayerData;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
@@ -378,12 +377,12 @@ impl Resources {
     }
 
     /// Makes `layers` and `sandbox` the file system of a container in a
-    /// Windows guest.
+    /// Windows guest. Returns the layers and the container's folder there.
     pub(crate) async fn windows_storage(
         &mut self,
         sandbox: &Sandbox,
         layers: &LayerData,
-    ) -> Result<Storage> {
+    ) -> Result<(Vec<Layer>, String)> {
         let mut guest_layers = Vec::new();
         for layer in &layers.layers {
             let path = self
@@ -411,11 +410,7 @@ impl Resources {
             json!({ "ContainerRootPath": root }),
         )
         .await?;
-        Ok(Storage {
-            layers: guest_layers,
-            path: root,
-            ..Storage::default()
-        })
+        Ok((guest_layers, root))
     }
 
     /// Mounts a layer in a Linux guest, unless a container or the caller did.

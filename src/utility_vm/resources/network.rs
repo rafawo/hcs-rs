@@ -14,6 +14,7 @@ use serde_json::{Value, json};
 use winerror_rs::Result;
 
 use super::{Key, Resources, guest_request, on_host};
+use crate::Guid;
 use crate::computenetwork;
 use crate::error::invalid;
 use crate::json::to_value;
@@ -21,7 +22,6 @@ use crate::netschema::HostComputeEndpoint;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
 use crate::schema::requests::system::ModifySettingRequest;
-use crate::schema::utils::Guid;
 use crate::utility_vm::Guest;
 
 impl Resources {
