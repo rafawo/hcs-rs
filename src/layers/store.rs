@@ -14,7 +14,7 @@
 //! since HCS identifies a layer by it.
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write as _};
 use std::os::windows::io::AsRawHandle;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -25,7 +25,7 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 use winerror_rs::{Error, Result};
 
 use super::decompressed;
-use super::hash::Sha256;
+use super::hash::{Hashed, Sha256};
 use super::import::io_error;
 use super::unpack::archive_error;
 use super::{export_sandbox, import_base_layer, import_layer, layer_data};
@@ -146,6 +146,9 @@ impl LayerStore {
                     "layer {chain_id} is in the store, but {id} below it is not"
                 )));
             };
+            if chain.contains(&description) {
+                return Err(corrupt(format!("layer {id} is below itself")));
+            }
             next = description.parent.clone();
             chain.push(description);
         }
@@ -207,15 +210,7 @@ impl LayerStore {
             } else {
                 import_layer(&path, &mut tar, &parents)?
             };
-            // Whatever follows the tar's end is part of the digest too.
-            io::copy(&mut tar, &mut io::sink()).map_err(|error| io_error(error, &path))?;
-            let found = tar.hash.finish()?;
-            if found != diff_id {
-                return Err(Error::with_detail(
-                    winerror_rs::HResult::from_win32(ERROR_CRC),
-                    format!("the layer's digest is {found}, not {diff_id}"),
-                ));
-            }
+            tar.verify(diff_id)?;
             self.write_description(&Description {
                 chain_id: chain_id.clone(),
                 diff_id: diff_id.to_owned(),
@@ -246,9 +241,7 @@ impl LayerStore {
         let file = File::create_new(&archive.0).map_err(write_error)?;
         let mut tar = Hashed::new(BufWriter::with_capacity(1 << 20, file))?;
         export_sandbox(sandbox, &parent.paths(), &mut tar)?;
-        tar.inner.flush().map_err(write_error)?;
-        let diff_id = tar.hash.finish()?;
-        drop(tar.inner);
+        let diff_id = tar.written()?;
         let file = File::open(&archive.0).map_err(write_error)?;
         self.import(&diff_id, Some(parent), BufReader::new(file))
     }
@@ -430,7 +423,6 @@ impl StoredLayer {
     }
 }
 
-const ERROR_CRC: u32 = windows_sys::Win32::Foundation::ERROR_CRC;
 const ERROR_BUSY: u32 = windows_sys::Win32::Foundation::ERROR_BUSY;
 
 fn corrupt(detail: String) -> Error {
@@ -456,45 +448,6 @@ impl Drop for TempFile {
     }
 }
 
-/// Hashes what is read or written through it.
-struct Hashed<T> {
-    inner: T,
-    hash: Sha256,
-}
-
-impl<T> Hashed<T> {
-    fn new(inner: T) -> Result<Self> {
-        Ok(Self {
-            inner,
-            hash: Sha256::new()?,
-        })
-    }
-}
-
-impl<R: Read> Read for Hashed<R> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let read = self.inner.read(buffer)?;
-        self.hash
-            .update(&buffer[..read])
-            .map_err(io::Error::other)?;
-        Ok(read)
-    }
-}
-
-impl<W: Write> Write for Hashed<W> {
-    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        let written = self.inner.write(buffer)?;
-        self.hash
-            .update(&buffer[..written])
-            .map_err(io::Error::other)?;
-        Ok(written)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -510,6 +463,25 @@ mod tests {
 
     const EXPECTED: &str =
         "sha256:51c0c8ace48498d6f5fee6b0592cc06f2da0f3cbe09c5a34a97dce85c3889676";
+
+    #[test]
+    fn a_layer_below_itself_is_an_error() {
+        let root = std::env::temp_dir().join(format!("hcs-rs-loop-{}", std::process::id()));
+        let store = LayerStore::open(&root).unwrap();
+        let [a, b] = ["a", "b"].map(|digit| format!("sha256:{}", digit.repeat(64)));
+        for (id, parent) in [(&a, &b), (&b, &a)] {
+            let description = Description {
+                chain_id: id.clone(),
+                diff_id: id.clone(),
+                parent: Some(parent.clone()),
+                has_utility_vm: false,
+            };
+            store.write_description(&description).unwrap();
+        }
+        let error = store.get(&a).unwrap_err();
+        assert!(error.detail().unwrap().contains("below itself"));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn digests_that_are_not_file_names_are_refused() {

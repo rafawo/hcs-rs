@@ -86,7 +86,9 @@ impl BaseLayerImport {
     }
 
     /// Imports the base layer in `archive`, a tar or gzipped tar, into
-    /// the folder `layer`, which must not exist yet or be empty.
+    /// the folder `layer`, which must not exist yet or be empty. If the
+    /// import fails, delete `layer` with [`storage::remove_image`] before
+    /// trying again.
     pub fn import(&self, layer: &Path, archive: impl Read) -> Result<ImportedLayer> {
         std::fs::create_dir_all(layer).map_err(|error| io_error(error, layer))?;
         let imported = with_backup_privileges(|| {
@@ -113,7 +115,8 @@ impl BaseLayerImport {
 
 /// Imports the base layer in `archive`, a tar or gzipped tar, into the
 /// folder `layer`, and sets up its VHDs. See [`BaseLayerImport`] for
-/// the options.
+/// the options, and its [`import`](BaseLayerImport::import) for what a
+/// failed import leaves.
 pub fn import_base_layer(layer: &Path, archive: impl Read) -> Result<ImportedLayer> {
     BaseLayerImport::new().import(layer, archive)
 }

@@ -18,7 +18,7 @@ use winerror_rs::{Error, Result};
 
 use super::{Key, Resources, Undo, guest_request, image_share, in_guest};
 use crate::error::{invalid, io_error};
-use crate::json::to_value;
+use crate::json::{host_path, to_value};
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::containers::resources::Storage;
 use crate::schema::layer_management::LayerData;
@@ -234,7 +234,7 @@ impl Resources {
         self.undo.push(Undo::Disk(slot));
         self.grant_access(path)?;
         let attachment = Attachment {
-            path: path.display().to_string(),
+            path: host_path(path),
             read_only: options.read_only,
             ..Attachment::default()
         };
@@ -325,7 +325,7 @@ impl Resources {
         let mut request = ModifySettingRequest {
             resource_path: format!("VirtualMachine/Devices/VirtualPMem/Devices/{device}"),
             settings: to_value(&VirtualPMemDevice {
-                host_path: path.display().to_string(),
+                host_path: host_path(path),
                 read_only: true,
                 image_format: if vhdx {
                     VirtualPMemImageFormat::Vhdx

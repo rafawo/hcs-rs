@@ -71,6 +71,7 @@ use winerror_rs::{HResult, Result};
 
 use super::{Guest, HV_SOCKET_ACCESS, SCSI_CONTROLLER, UtilityVm, UtilityVmBuilder};
 use super::{default_topology, enable_compartments};
+use crate::json::host_path;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
 use crate::schema::utils::Guid;
 use crate::schema::virtual_machines::resources::storage::{
@@ -236,7 +237,7 @@ pub fn create_windows_scratch(path: &Path, size: u64) -> Result<()> {
 
 fn disk(path: &Path, read_only: bool) -> Attachment {
     Attachment {
-        path: path.display().to_string(),
+        path: host_path(path),
         read_only,
         ..Attachment::default()
     }
@@ -340,7 +341,7 @@ impl UtilityVm {
                 ..Devices::default()
             },
             guest_state: Some(GuestState {
-                guest_state_file_path: guest_state.display().to_string(),
+                guest_state_file_path: host_path(guest_state),
                 guest_state_file_type: Some(GuestStateFileType::FileMode),
                 // The file only has what to boot.
                 force_transient_state: true,
@@ -387,7 +388,7 @@ impl UtilityVm {
                 virtual_smb: Some(VirtualSmb {
                     shares: vec![VirtualSmbShare {
                         name: "defaultEmptyShare".to_owned(),
-                        path: empty_folder.display().to_string(),
+                        path: host_path(empty_folder),
                         options: VirtualSmbShareOptions {
                             read_only: true,
                             share_read: true,
@@ -401,7 +402,7 @@ impl UtilityVm {
                 ..Devices::default()
             },
             guest_state: Some(GuestState {
-                guest_state_file_path: guest_state.display().to_string(),
+                guest_state_file_path: host_path(guest_state),
                 guest_state_file_type: Some(GuestStateFileType::BlockStorage),
                 ..GuestState::default()
             }),
@@ -491,11 +492,11 @@ mod tests {
     #[test]
     fn describes_a_windows_vm() {
         let files = ConfidentialWindowsFiles {
-            guest_state: Path::new("state"),
-            boot: Path::new("boot"),
-            image: Path::new("image"),
-            scratch: Path::new("scratch"),
-            empty_folder: Path::new("empty"),
+            guest_state: Path::new(r"C:\vm\state"),
+            boot: Path::new(r"C:\vm\boot"),
+            image: Path::new(r"C:\vm\image"),
+            scratch: Path::new(r"C:\vm\scratch"),
+            empty_folder: Path::new(r"C:\vm\empty"),
         };
         let builder = UtilityVm::confidential_windows("vm", &files, &policy())
             .isolation_type(IsolationType::GuestStateOnly);
@@ -514,7 +515,10 @@ mod tests {
         assert_eq!(document["Version"], json!({ "Major": 12, "Minor": 0 }));
         assert_eq!(document["GuestState"]["GuestStateFileType"], "BlockStorage");
         let disks = &document["Devices"]["Scsi"][SCSI_CONTROLLER]["Attachments"];
-        for (number, path) in ["scratch", "boot", "image"].into_iter().enumerate() {
+        for (number, path) in [r"C:\vm\scratch", r"C:\vm\boot", r"C:\vm\image"]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(disks[number.to_string()]["Path"], path);
         }
         assert_eq!(disks["0"]["ReadOnly"], false);

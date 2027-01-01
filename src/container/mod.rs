@@ -66,7 +66,7 @@ use winerror_rs::Result;
 
 use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
-use crate::json::{to_json, to_value};
+use crate::json::{host_path, to_json, to_value};
 use crate::schema;
 use crate::schema::common::resources::StorageQoS;
 use crate::schema::containers::resources::{
@@ -161,7 +161,7 @@ impl ContainerBuilder {
     /// `C:\data`, in the container.
     pub fn map_directory(mut self, host: &Path, container: &str, read_only: bool) -> Self {
         self.container.mapped_directories.push(MappedDirectory {
-            host_path: host.display().to_string(),
+            host_path: host_path(host),
             container_path: container.to_owned(),
             read_only,
             ..MappedDirectory::default()

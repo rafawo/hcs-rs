@@ -36,7 +36,8 @@
 //!
 //! Importing and exporting Windows layers needs administrator rights. The
 //! backup, restore, security and symbolic link privileges are enabled on the
-//! calling thread for the duration.
+//! calling thread for the duration. A thread that impersonates a user acts as
+//! the process in that time.
 //!
 //! ```no_run
 //! # #[cfg(not(windows))]
@@ -60,6 +61,7 @@
 
 use std::io::{self, BufRead, BufReader, Read};
 
+mod archive;
 mod backup;
 #[cfg(windows)]
 mod backup_api;
@@ -72,7 +74,7 @@ mod export;
 #[cfg(windows)]
 mod files;
 mod format;
-#[cfg(windows)]
+#[cfg(any(windows, feature = "pull"))]
 mod hash;
 #[cfg(windows)]
 mod id;
@@ -105,10 +107,15 @@ pub use self::{
 /// Wraps `archive` in a gzip decoder if it starts with the gzip magic.
 fn decompressed<'a>(archive: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {
     let mut reader = BufReader::with_capacity(1 << 20, archive);
-    let gzip = reader.fill_buf()?.starts_with(&[0x1F, 0x8B]);
-    Ok(if gzip {
-        Box::new(flate2::read::MultiGzDecoder::new(reader))
-    } else {
-        Box::new(reader)
-    })
+    let start = reader.fill_buf()?;
+    if start.starts_with(&[0x1F, 0x8B]) {
+        return Ok(Box::new(flate2::read::MultiGzDecoder::new(reader)));
+    }
+    if start.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        return Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "the layer is compressed with zstd, which is not supported",
+        ));
+    }
+    Ok(Box::new(reader))
 }

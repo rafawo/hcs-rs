@@ -17,7 +17,7 @@ use winerror_rs::Result;
 
 use super::{Key, Resources, Undo};
 use crate::error::invalid;
-use crate::json::to_value;
+use crate::json::{host_path, to_value};
 use crate::schema;
 use crate::schema::containers::resources::{MappedDirectory, MappedPipe};
 use crate::schema::requests::guest::ModifyResourceType;
@@ -113,12 +113,8 @@ pub(in crate::utility_vm) fn image_share() -> VirtualSmbShareOptions {
 /// shared, so a file is the only one to see in its folder.
 fn single_file(host: &Path) -> Option<(String, String)> {
     let (folder, file) = (host.parent()?, host.file_name()?);
-    host.is_file().then(|| {
-        (
-            folder.display().to_string(),
-            file.to_string_lossy().into_owned(),
-        )
-    })
+    host.is_file()
+        .then(|| (host_path(folder), file.to_string_lossy().into_owned()))
 }
 
 impl Resources {
@@ -194,7 +190,7 @@ impl Resources {
         let mut guest = format!("{SMB_FOLDER}{name}");
         let mut share = VirtualSmbShare {
             name,
-            path: host.display().to_string(),
+            path: host_path(host),
             options,
             ..VirtualSmbShare::default()
         };
@@ -225,7 +221,7 @@ impl Resources {
         let mut share = Plan9Share {
             name: name.clone(),
             access_name: name.clone(),
-            path: host.display().to_string(),
+            path: host_path(host),
             port: PLAN9_PORT,
             ..Plan9Share::default()
         };

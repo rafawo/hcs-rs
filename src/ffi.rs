@@ -8,7 +8,7 @@
 
 //! String, result and timeout helpers shared by the API modules.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::LocalFree;
@@ -19,6 +19,13 @@ use winutils_rs::guid::Guid;
 use winutils_rs::wide;
 
 use crate::error::unexpected;
+
+/// `path` as an absolute path. Windows services do much of what this crate
+/// asks for, and they have a current folder of their own.
+pub(crate) fn absolute(path: &Path) -> PathBuf {
+    // Only an empty path fails, which is an error wherever it goes.
+    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+}
 
 /// A NUL-terminated UTF-16 copy of an optional string. `None` passes a null
 /// pointer.
@@ -34,7 +41,7 @@ impl WideArg {
     }
 
     pub(crate) fn path(path: &Path) -> Self {
-        Self(Some(wide::os_to_wide(path.as_os_str())))
+        Self(Some(wide::os_to_wide(absolute(path).as_os_str())))
     }
 
     /// The pointer to pass; valid while `self` lives.

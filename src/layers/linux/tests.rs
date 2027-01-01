@@ -54,18 +54,13 @@ fn tar(entries: &[Entry<'_>]) -> Vec<u8> {
 /// An archive's entries: path, type, link target, contents, and the PAX
 /// records and numbers of its header.
 fn entries(archive: &[u8]) -> Vec<(String, EntryType, String, Vec<u8>, String)> {
-    let mut archive = tar::Archive::new(archive);
-    let entries = archive.entries().unwrap().map(|entry| {
-        let mut entry = entry.unwrap();
+    let mut archive = Archive::new(archive);
+    let mut entries = Vec::new();
+    while let Some(mut entry) = archive.next_entry().unwrap() {
         let mut content = Vec::new();
         entry.read_to_end(&mut content).unwrap();
         let text = |bytes: &[u8]| String::from_utf8(bytes.to_vec()).unwrap();
-        let path = text(&entry.path_bytes());
-        let target = entry
-            .link_name_bytes()
-            .map(|target| text(&target))
-            .unwrap_or_default();
-        let header = entry.header();
+        let header = &entry.header;
         let mut numbers = format!(
             "{:o} {} {} {}",
             header.mode().unwrap(),
@@ -73,22 +68,36 @@ fn entries(archive: &[u8]) -> Vec<(String, EntryType, String, Vec<u8>, String)> 
             header.gid().unwrap(),
             header.mtime().unwrap()
         );
-        let kind = header.entry_type();
-        if matches!(kind, EntryType::Char | EntryType::Block) {
+        if matches!(entry.kind, EntryType::Char | EntryType::Block) {
             let major = header.device_major().unwrap().unwrap();
             let minor = header.device_minor().unwrap().unwrap();
             numbers += &format!(" {major}:{minor}");
         }
-        for record in entry.pax_extensions().unwrap().into_iter().flatten() {
-            let record = record.unwrap();
-            if !matches!(record.key().unwrap(), "path" | "linkpath") {
-                let value = record.value_bytes();
-                numbers += &format!(" {}={}", record.key().unwrap(), hex::encode(value));
+        for (key, value) in &entry.records {
+            if !matches!(key.as_slice(), b"path" | b"linkpath") {
+                numbers += &format!(" {}={}", text(key), hex::encode(value));
             }
         }
-        (path, kind, target, content, numbers)
-    });
-    entries.collect()
+        let (path, target) = (text(&entry.path), text(&entry.target));
+        entries.push((path, entry.kind, target, content, numbers));
+    }
+    entries
+}
+
+/// The names in `archive`, as GNU tar lists them.
+#[cfg(target_os = "linux")]
+fn listed_by_tar(archive: &[u8]) -> Vec<String> {
+    let path = temp_file("listed");
+    std::fs::write(&path, archive).unwrap();
+    let output = Command::new("tar")
+        .args(["--list", "--quoting-style=literal", "--file"])
+        .arg(&path)
+        .output()
+        .expect("the tests need tar");
+    std::fs::remove_file(&path).unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let names = String::from_utf8(output.stdout).unwrap();
+    names.lines().map(str::to_owned).collect()
 }
 
 /// Imports `archive`, has e2fsck check the disk, and returns the disk.
@@ -172,9 +181,10 @@ fn every_kind_of_file_survives_import_and_export() {
             &[
                 ("mtime", b"1600000000.25"),
                 ("uid", b"3000000"),
+                // With a newline, which doesn't end the record.
                 (
                     "SCHILY.xattr.security.capability",
-                    b"\x01\0\0\x02\0\x04\0\0",
+                    b"\x01\0\0\x02\n\x04\0\0",
                 ),
                 ("SCHILY.xattr.system.posix_acl_access", &acl),
                 ("SCHILY.xattr.user.empty", b""),
@@ -228,6 +238,8 @@ fn every_kind_of_file_survives_import_and_export() {
         names.collect::<Vec<_>>()
     };
     assert_eq!(names(&found), names(&expected));
+    #[cfg(target_os = "linux")]
+    assert_eq!(listed_by_tar(&exported), names(&entries(&exported)));
     for (found, expected) in found.iter().zip(&expected) {
         if found.0 == "dir/file" || found.0 == "dir/hard" {
             // Header numbers that PAX records replace differ.
@@ -255,7 +267,7 @@ fn every_kind_of_file_survives_import_and_export() {
         format!("mtime={}", hex::encode("1600000000.25")),
         format!("uid={}", hex::encode("3000000")),
         format!("SCHILY.xattr.system.posix_acl_access={}", hex::encode(&acl)),
-        "SCHILY.xattr.security.capability=0100000200040000".to_owned(),
+        "SCHILY.xattr.security.capability=010000020a040000".to_owned(),
         "SCHILY.xattr.user.empty= ".to_owned(),
         format!("SCHILY.xattr.user.name={}", hex::encode("value")),
     ] {
@@ -283,9 +295,12 @@ fn deleted_files_become_whiteouts_and_come_back() {
         (".wh.replaced", EntryType::Regular, "", b"", &[]),
         ("replaced", EntryType::Regular, "", b"", &[]),
         (".wh..wh.plnk", EntryType::Regular, "", b"", &[]),
+        // What a directory hides comes before the directory itself.
+        ("late/.wh..wh..opq", EntryType::Regular, "", b"", &[]),
+        ("late/", EntryType::Directory, "", b"", &[]),
     ]);
     let (imported, disk) = import(&archive);
-    assert_eq!(imported.deleted, 5);
+    assert_eq!(imported.deleted, 6);
     let names: Vec<_> = entries(&export(&disk, ""))
         .into_iter()
         .map(|entry| entry.0)
@@ -302,6 +317,8 @@ fn deleted_files_become_whiteouts_and_come_back() {
             "etc/",
             "etc/new",
             "etc/.wh.passwd",
+            "late/",
+            "late/.wh..wh..opq",
             "opaque/",
             "opaque/.wh..wh..opq",
             "replaced",
@@ -312,6 +329,39 @@ fn deleted_files_become_whiteouts_and_come_back() {
         .map(|entry| entry.0)
         .collect();
     assert_eq!(etc, ["new", ".wh.passwd"]);
+
+    // A layer can also hide everything below it.
+    let (imported, disk) = import(&tar(&[
+        ("file", EntryType::Regular, "", b"", &[]),
+        (".wh..wh..opq", EntryType::Regular, "", b"", &[]),
+        ("./", EntryType::Directory, "", b"", &[]),
+    ]));
+    assert_eq!((imported.files, imported.deleted), (1, 1));
+    let names = entries(&export(&disk, "")).into_iter().map(|entry| entry.0);
+    assert_eq!(names.collect::<Vec<_>>(), [".wh..wh..opq", "file"]);
+}
+
+#[test]
+fn times_that_no_inode_has_become_the_nearest() {
+    let time = |text: &'static str| -> [(&str, &[u8]); 1] { [("mtime", text.as_bytes())] };
+    let (late, early) = (time("99999999999"), time("-99999999999.5"));
+    let (_, disk) = import(&tar(&[
+        ("early", EntryType::Regular, "", b"", &early),
+        ("late", EntryType::Regular, "", b"", &late),
+    ]));
+    let found = entries(&export(&disk, ""));
+    let mtime = |time: &str| format!("mtime={}", hex::encode(time));
+    // 1901 and 2446.
+    assert!(
+        found[0].4.ends_with(&mtime("-2147483647.5")),
+        "{:?}",
+        found[0]
+    );
+    assert!(
+        found[1].4.ends_with(&mtime("15032385535")),
+        "{:?}",
+        found[1]
+    );
 }
 
 #[test]
@@ -351,6 +401,32 @@ fn unsafe_archives_are_refused() {
     assert!(error.contains("parent"), "{error}");
     let error = refused(&[("hard", EntryType::Link, "missing", b"", &[])]);
     assert!(error.contains("target"), "{error}");
+    let error = refused(&[("./", EntryType::Symlink, "/etc", b"", &[])]);
+    assert!(error.contains("root"), "{error}");
+}
+
+#[test]
+fn numbers_that_linux_has_no_room_for_are_refused() {
+    let device = |major, minor| {
+        let mut archive = tar(&[("device", EntryType::Char, "", b"", &[])]);
+        let mut header = tar::Header::from_byte_slice(&archive[..512]).clone();
+        header.set_device_major(major).unwrap();
+        header.set_device_minor(minor).unwrap();
+        header.set_cksum();
+        archive[..512].copy_from_slice(header.as_bytes());
+        write_ext4(Cursor::new(Vec::new()), archive.as_slice())
+    };
+    assert!(device((1 << 12) - 1, (1 << 20) - 1).is_ok());
+    assert!(device(1 << 12, 0).is_err());
+    assert!(device(0, 1 << 20).is_err());
+
+    let names: Vec<_> = (0..65_000).map(|index| index.to_string()).collect();
+    let mut files: Vec<Entry<'_>> = vec![("file", EntryType::Regular, "", b"", &[])];
+    let link = |name| (name, EntryType::Link, "file", &b""[..], &[][..]);
+    files.extend(names.iter().map(|name| link(name.as_str())));
+    let error = write_ext4(Cursor::new(Vec::new()), tar(&files).as_slice());
+    let error = error.map(drop).unwrap_err().to_string();
+    assert!(error.contains("65,000"), "{error}");
 }
 
 /// Reads a file system that mkfs.ext4 made, with the features Linux uses.
@@ -455,6 +531,12 @@ fn a_layer_on_disk_is_a_fixed_vhd() {
     assert!(import_layer(&path, archive.as_slice()).is_err());
     assert!(path.exists());
     std::fs::remove_file(&path).unwrap();
-    assert!(import_layer(&path, &b"not a tar, but long enough"[..]).is_err());
-    assert!(!path.exists());
+    for (archive, expected) in [
+        (&b"not a tar, but long enough"[..], ""),
+        (b"\x28\xB5\x2F\xFD", "zstd"),
+    ] {
+        let error = import_layer(&path, archive).unwrap_err();
+        assert!(format!("{error:#}").contains(expected), "{error:#}");
+        assert!(!path.exists());
+    }
 }

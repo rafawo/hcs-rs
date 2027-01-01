@@ -102,11 +102,12 @@ fn imports_metadata_streams_and_links() {
         entry(b, EntryType::Regular, "Files/a.txt", None, b"hello");
         entry(b, EntryType::Regular, "Files/a.txt:meta", None, b"stream");
         entry(b, EntryType::Link, "Files/b.txt", Some("Files/a.txt"), b"");
+        entry(b, EntryType::Link, "Files/c", Some("Files/a.txt"), b"");
         entry(b, EntryType::Symlink, "Files/link", Some("a.txt"), b"");
     });
     let imported = result.unwrap();
     println!("{imported:?}");
-    assert_eq!(imported.files, 4);
+    assert_eq!(imported.files, 5);
     assert_eq!(imported.bytes, 11);
     assert!(!imported.has_utility_vm);
 
@@ -117,6 +118,7 @@ fn imports_metadata_streams_and_links() {
         b"stream"
     );
     assert_eq!(std::fs::read(layer.join(r"Files\b.txt")).unwrap(), b"hello");
+    assert_eq!(std::fs::read(layer.join(r"Files\c")).unwrap(), b"hello");
     let metadata = std::fs::metadata(&a).unwrap();
     assert!(metadata.permissions().readonly());
     let created = metadata
@@ -245,6 +247,30 @@ fn entries(archive: &[u8]) -> Vec<(String, EntryType, String, Vec<u8>)> {
         .collect()
 }
 
+/// The security descriptor of the entry `name` in an exported archive.
+fn sddl_of(archive: &[u8], name: &str) -> String {
+    use base64::Engine as _;
+    use winutils_rs::security::SecurityDescriptor;
+
+    let mut tar = tar::Archive::new(archive);
+    let mut entries = tar.entries().unwrap().map(Result::unwrap);
+    let mut entry = entries
+        .find(|entry| *entry.path_bytes() == *name.as_bytes())
+        .unwrap();
+    let mut records = entry.pax_extensions().unwrap().unwrap();
+    let raw = records
+        .find_map(|record| {
+            let record = record.unwrap();
+            (record.key() == Ok("MSWINDOWS.rawsd")).then(|| record.value_bytes().to_vec())
+        })
+        .unwrap();
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(raw)
+        .unwrap();
+    let descriptor = SecurityDescriptor::from_bytes(&raw).unwrap();
+    descriptor.to_sddl().unwrap()
+}
+
 #[test]
 fn exported_base_layer_imports_again() {
     let build = |b: &mut tar::Builder<Vec<u8>>| {
@@ -266,6 +292,11 @@ fn exported_base_layer_imports_again() {
             "Files/dir/b.txt",
             Some("Files/dir/a.txt"),
             b"",
+        );
+        // As older archives have it. The administrators can only read.
+        pax(
+            b,
+            &[("MSWINDOWS.sd", "O:BAG:BAD:P(A;;FA;;;SY)(A;;0x1200a9;;;BA)")],
         );
         entry(b, EntryType::Regular, "Files/dir/empty", None, b"");
         entry(b, EntryType::Symlink, "Files/link", Some("dir/a.txt"), b"");
@@ -295,6 +326,10 @@ fn exported_base_layer_imports_again() {
     assert!(text.contains("MSWINDOWS.xattr.HCSRSTEST=dmFsdWU="));
     assert!(text.contains("MSWINDOWS.fileattr=33"));
     assert!(text.contains("LIBARCHIVE.creationtime=1600000000.5"));
+    let sddl = sddl_of(&first, "Files/dir/empty");
+    println!("{sddl}");
+    assert!(sddl.starts_with("O:BAG:BAD:"), "{sddl}");
+    assert!(sddl.contains("(A;;FA;;;SY)(A;;0x1200a9;;;BA)"), "{sddl}");
 
     // A second trip changes nothing, times and security included.
     let again = temp_dir("export-again").join("layer");
@@ -310,12 +345,16 @@ fn exported_base_layer_imports_again() {
 #[test]
 fn refuses_what_a_layer_on_a_parent_cannot_have() {
     type Build = fn(&mut tar::Builder<Vec<u8>>);
-    let cases: [(&str, Build); 4] = [
+    let cases: [(&str, Build); 5] = [
         ("no layer has the hard link target", |b| {
             entry(b, EntryType::Link, "Files/a", Some("Files/missing"), b"");
         }),
         ("deletion marker", |b| {
             entry(b, EntryType::Regular, "Files/.wh..wh..opq", None, b"");
+        }),
+        // It has no name to delete, and must not delete the folder.
+        ("deletion marker", |b| {
+            entry(b, EntryType::Regular, "Files/.wh.", None, b"");
         }),
         ("can't be deleted", |b| {
             entry(b, EntryType::Regular, "Hives/.wh.System_Delta", None, b"");
@@ -344,6 +383,19 @@ fn refuses_what_a_layer_on_a_parent_cannot_have() {
         .filter(|name| name.contains(".import-"))
         .collect();
     assert!(left.is_empty(), "{left:?}");
+}
+
+/// HCS has a current folder of its own.
+#[test]
+fn documents_have_absolute_paths() {
+    let data = layers::layer_data(&[r"layers\top", r"C:\layers\base"]).unwrap();
+    let paths: Vec<_> = data
+        .layers
+        .iter()
+        .map(|layer| Path::new(&layer.path))
+        .collect();
+    let top = std::env::current_dir().unwrap().join(r"layers\top");
+    assert_eq!(paths, [top.as_path(), Path::new(r"C:\layers\base")]);
 }
 
 /// The IDs must be the ones HCS itself makes from the same names.

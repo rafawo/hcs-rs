@@ -10,12 +10,15 @@
 
 #![allow(dead_code, reason = "not every feature needs all of them")]
 
+use std::path::Path;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
 use winerror_rs::Result;
 
 use crate::error::unexpected;
+use crate::ffi::absolute;
 
 const SERIALIZES: &str = "documents have only string keys, and nothing that fails to serialize";
 
@@ -27,6 +30,11 @@ pub(crate) fn to_json(document: &impl Serialize) -> String {
 /// A document as a part of another one.
 pub(crate) fn to_value(document: &impl Serialize) -> Value {
     serde_json::to_value(document).expect(SERIALIZES)
+}
+
+/// A path of this computer in a document.
+pub(crate) fn host_path(path: &Path) -> String {
+    absolute(path).display().to_string()
 }
 
 /// Reads what Windows or a guest answered. `what` is what it should be, for

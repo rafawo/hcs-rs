@@ -48,6 +48,7 @@ use tar::EntryType;
 use winerror_rs::Result;
 
 use self::ext4::{Inode, Kind, Metadata, Reader, WHITEOUT, Writer};
+use super::archive::{Archive, Entry, invalid};
 use super::format::{UnixTime, parse_pax_time};
 use crate::error::io_error;
 
@@ -57,6 +58,8 @@ const OPAQUE_WHITEOUT: &[u8] = b".wh..wh..opq";
 /// overlayfs's own extended attributes.
 const OVERLAY_PREFIX: &[u8] = b"trusted.overlay.";
 const OPAQUE_XATTR: &[u8] = b"trusted.overlay.opaque";
+/// overlayfs only sets them if it is told to.
+const UNSUPPORTED_XATTRS: [&[u8]; 2] = [b"trusted.overlay.redirect", b"trusted.overlay.metacopy"];
 const PAX_XATTR_PREFIX: &str = "SCHILY.xattr.";
 
 #[cfg(windows)]
@@ -89,15 +92,12 @@ pub struct ExportedLinuxLayer {
     pub bytes: u64,
 }
 
-fn invalid(message: impl Into<String>) -> io::Error {
-    io::Error::new(io::ErrorKind::InvalidData, message.into())
-}
-
 /// Writes the layer in `archive`, a tar or gzipped tar, to the new virtual
 /// disk `disk`, a fixed-size `.vhd` with one ext4 file system and no
 /// partitions. If it fails, it deletes the disk.
 ///
-/// `disk` must not exist yet.
+/// `disk` must not exist yet. Nothing checks that the archive has the digest
+/// that an image promises for it, as `pull_linux` does.
 pub fn import_layer(disk: &Path, archive: impl Read) -> Result<ImportedLinuxLayer> {
     let file = File::options()
         .read(true)
@@ -130,16 +130,10 @@ fn write_ext4<W: Write + Seek>(
 ) -> io::Result<(ImportedLinuxLayer, u64, W)> {
     let mut layer = Writer::new(disk)?;
     let mut imported = ImportedLinuxLayer::default();
-    let mut archive = tar::Archive::new(archive);
-    for entry in archive.entries()? {
-        let mut entry = entry?;
-        let kind = entry.header().entry_type();
-        if kind == EntryType::XGlobalHeader {
-            continue;
-        }
-        let path = entry.path_bytes().into_owned();
-        add_entry(&mut layer, &mut entry, kind, &path, &mut imported).map_err(|error| {
-            let path = String::from_utf8_lossy(&path);
+    let mut archive = Archive::new(archive);
+    while let Some(mut entry) = archive.next_entry()? {
+        add_entry(&mut layer, &mut entry, &mut imported).map_err(|error| {
+            let path = String::from_utf8_lossy(&entry.path);
             io::Error::new(error.kind(), format!("{path}: {error}"))
         })?;
     }
@@ -149,16 +143,17 @@ fn write_ext4<W: Write + Seek>(
 
 fn add_entry<W: Write + Seek>(
     layer: &mut Writer<W>,
-    entry: &mut tar::Entry<'_, impl Read>,
-    kind: EntryType,
-    path: &[u8],
+    entry: &mut Entry<'_, impl Read>,
     imported: &mut ImportedLinuxLayer,
 ) -> io::Result<()> {
     let metadata = tar_metadata(entry)?;
-    let components = components(path)?;
+    let path = entry.path.clone();
+    let components = components(&path)?;
     let Some((&name, parents)) = components.split_last() else {
-        // The layer's root.
-        *layer.metadata_mut(Writer::<W>::ROOT) = metadata;
+        if entry.kind != EntryType::Directory {
+            return Err(invalid("the layer's root is not a directory"));
+        }
+        set_metadata(layer.metadata_mut(Writer::<W>::ROOT), metadata);
         return Ok(());
     };
     let parent = parent_folder(layer, parents, metadata.modified)?;
@@ -176,15 +171,11 @@ fn add_entry<W: Write + Seek>(
         return Ok(());
     }
 
-    let node = match kind {
+    let node = match entry.kind {
         EntryType::Directory => {
             match layer.lookup(parent, name) {
                 Some(node) if layer.is_directory(node) => {
-                    let old = layer.metadata_mut(node);
-                    let opaque = old.xattrs.iter().find(|(name, _)| name == OPAQUE_XATTR);
-                    let opaque = opaque.cloned();
-                    *old = metadata;
-                    old.xattrs.extend(opaque);
+                    set_metadata(layer.metadata_mut(node), metadata);
                 }
                 _ => {
                     new_directory(layer, parent, name, metadata)?;
@@ -194,19 +185,13 @@ fn add_entry<W: Write + Seek>(
             return Ok(());
         }
         EntryType::Regular | EntryType::Continuous | EntryType::GNUSparse => {
-            imported.bytes += entry.size();
+            imported.bytes += entry.size;
             layer.file(metadata, entry)?
         }
-        EntryType::Symlink => {
-            let target = entry.link_name_bytes();
-            let target = target.ok_or_else(|| invalid("a link without a target"))?;
-            layer.symlink(metadata, &target)?
-        }
+        EntryType::Symlink => layer.symlink(metadata, &entry.target)?,
         EntryType::Link => {
-            let target = entry.link_name_bytes();
-            let target = target.ok_or_else(|| invalid("a link without a target"))?;
             let mut node = Writer::<W>::ROOT;
-            for component in self::components(&target)? {
+            for component in self::components(&entry.target)? {
                 node = layer
                     .lookup(node, component)
                     .ok_or_else(|| invalid("its link target is not in the layer"))?;
@@ -217,10 +202,13 @@ fn add_entry<W: Write + Seek>(
             node
         }
         EntryType::Char | EntryType::Block => {
-            let header = entry.header();
-            let major = header.device_major()?.unwrap_or(0);
-            let minor = header.device_minor()?.unwrap_or(0);
-            let kind = if kind == EntryType::Char {
+            let major = entry.header.device_major()?.unwrap_or(0);
+            let minor = entry.header.device_minor()?.unwrap_or(0);
+            // The numbers have 12 and 20 bits in Linux.
+            if major >= 1 << 12 || minor >= 1 << 20 {
+                return Err(invalid(format!("no device has the number {major}:{minor}")));
+            }
+            let kind = if entry.kind == EntryType::Char {
                 Kind::CharDevice(major, minor)
             } else {
                 Kind::BlockDevice(major, minor)
@@ -297,6 +285,15 @@ fn new_directory<W: Write + Seek>(
     layer.directory(parent, name, metadata)
 }
 
+/// Gives a directory the metadata of its own entry, which may come after what
+/// is in it.
+fn set_metadata(directory: &mut Metadata, metadata: Metadata) {
+    let old = core::mem::replace(directory, metadata);
+    let mut xattrs = old.xattrs.into_iter();
+    let opaque = xattrs.find(|(name, _)| name == OPAQUE_XATTR);
+    directory.xattrs.extend(opaque);
+}
+
 /// Makes a directory hide what the layers below have in it.
 fn make_opaque(metadata: &mut Metadata) {
     metadata.xattrs.retain(|(name, _)| name != OPAQUE_XATTR);
@@ -316,60 +313,41 @@ fn components(path: &[u8]) -> io::Result<Vec<&[u8]>> {
     Ok(components)
 }
 
-fn tar_metadata(entry: &mut tar::Entry<'_, impl Read>) -> io::Result<Metadata> {
-    let header = entry.header();
-    let modified = UnixTime {
-        seconds: header.mtime()? as i64,
-        nanoseconds: 0,
+fn tar_metadata<R>(entry: &Entry<'_, R>) -> io::Result<Metadata> {
+    let header = &entry.header;
+    let id = |key: &str, from_header: io::Result<u64>| {
+        let id = match entry.text(key)? {
+            Some(text) => text.parse().ok(),
+            None => u32::try_from(from_header?).ok(),
+        };
+        id.ok_or_else(|| invalid(format!("its {key} is not valid")))
     };
-    let mut metadata = Metadata {
+    let time = |key: &str| {
+        let time = entry.text(key)?.map(parse_pax_time).transpose();
+        time.map_err(|error| invalid(error.0))
+    };
+    let modified = match time("mtime")? {
+        Some(time) => time,
+        None => UnixTime {
+            seconds: header.mtime()? as i64,
+            nanoseconds: 0,
+        },
+    };
+    let xattrs = entry.records.iter().filter_map(|(key, value)| {
+        let name = key.strip_prefix(PAX_XATTR_PREFIX.as_bytes())?;
+        // Not overlayfs's: the archive has whiteouts for those.
+        let own = !name.starts_with(OVERLAY_PREFIX);
+        own.then(|| (name.to_vec(), value.clone()))
+    });
+    Ok(Metadata {
         mode: (header.mode()? & 0o7777) as u16,
-        uid: u32::try_from(header.uid()?).map_err(|_| invalid("its owner is not valid"))?,
-        gid: u32::try_from(header.gid()?).map_err(|_| invalid("its group is not valid"))?,
+        uid: id("uid", header.uid())?,
+        gid: id("gid", header.gid())?,
         modified,
-        accessed: modified,
-        changed: modified,
-        xattrs: Vec::new(),
-    };
-    let (mut accessed, mut changed) = (None, None);
-    let Some(extensions) = entry.pax_extensions()? else {
-        return Ok(metadata);
-    };
-    for extension in extensions {
-        let extension = extension?;
-        let Ok(key) = extension.key() else { continue };
-        let value = extension.value_bytes();
-        if let Some(name) = key.strip_prefix(PAX_XATTR_PREFIX) {
-            // Not overlayfs's: the archive has whiteouts for those.
-            if !name.as_bytes().starts_with(OVERLAY_PREFIX) {
-                let xattr = (name.as_bytes().to_vec(), value.to_vec());
-                metadata.xattrs.push(xattr);
-            }
-            continue;
-        }
-        let text = || {
-            extension
-                .value()
-                .map_err(|_| invalid(format!("{key} is not text")))
-        };
-        let time = || parse_pax_time(text()?).map_err(|error| invalid(error.0));
-        let id = || {
-            text()?
-                .parse()
-                .map_err(|_| invalid(format!("{key} is not valid")))
-        };
-        match key {
-            "mtime" => metadata.modified = time()?,
-            "atime" => accessed = Some(time()?),
-            "ctime" => changed = Some(time()?),
-            "uid" => metadata.uid = id()?,
-            "gid" => metadata.gid = id()?,
-            _ => {}
-        }
-    }
-    metadata.accessed = accessed.unwrap_or(metadata.modified);
-    metadata.changed = changed.unwrap_or(metadata.modified);
-    Ok(metadata)
+        accessed: time("atime")?.unwrap_or(modified),
+        changed: time("ctime")?.unwrap_or(modified),
+        xattrs: xattrs.collect(),
+    })
 }
 
 /// Writes the files in the folder `folder` of an ext4 disk to `archive`, as
@@ -409,9 +387,18 @@ fn read_ext4(
         links: HashMap::new(),
         exported: ExportedLinuxLayer::default(),
     };
+    if is_opaque(&root) {
+        export.whiteout(OPAQUE_WHITEOUT)?;
+    }
     export.directory(&root)?;
     export.archive.into_inner()?.flush()?;
     Ok(export.exported)
+}
+
+/// Whether a directory hides what the layers below have in it.
+fn is_opaque(directory: &Inode) -> bool {
+    let mut xattrs = directory.metadata.xattrs.iter();
+    xattrs.any(|(name, value)| name == OPAQUE_XATTR && value == b"y")
 }
 
 struct Export<R, W: Write> {
@@ -468,10 +455,8 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
 
     /// Exports one file. The path of a directory gets its slash.
     fn entry(&mut self, inode: &Inode, path: &mut Vec<u8>) -> io::Result<()> {
-        let overlay = |name: &[u8]| inode.metadata.xattrs.iter().find(|xattr| xattr.0 == name);
-        if overlay(b"trusted.overlay.redirect").is_some()
-            || overlay(b"trusted.overlay.metacopy").is_some()
-        {
+        let mut xattrs = inode.metadata.xattrs.iter();
+        if xattrs.any(|(name, _)| UNSUPPORTED_XATTRS.contains(&name.as_slice())) {
             return Err(io::Error::new(
                 io::ErrorKind::Unsupported,
                 "overlayfs with redirected directories or metadata copies can't be exported",
@@ -528,9 +513,7 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
         }
         self.exported.files += 1;
 
-        if inode.kind == Kind::Directory
-            && overlay(OPAQUE_XATTR).is_some_and(|(_, value)| value == b"y")
-        {
+        if inode.kind == Kind::Directory && is_opaque(inode) {
             let length = path.len();
             path.extend(OPAQUE_WHITEOUT);
             self.whiteout(path)?;
@@ -589,8 +572,11 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
             if name.starts_with(OVERLAY_PREFIX) {
                 continue;
             }
-            let name = std::str::from_utf8(name)
-                .map_err(|_| invalid("the name of an extended attribute is not UTF-8"))?;
+            // What follows an equals sign would be a part of the value.
+            let name = core::str::from_utf8(name).ok();
+            let name = name.filter(|name| !name.contains('=')).ok_or_else(|| {
+                invalid("a tar has no room for the name of an extended attribute")
+            })?;
             records.push((format!("{PAX_XATTR_PREFIX}{name}"), value.clone()));
         }
         header.set_cksum();

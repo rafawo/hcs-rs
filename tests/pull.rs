@@ -20,9 +20,21 @@ const LINUX_IMAGE: &str = "mcr.microsoft.com/oss/kubernetes/pause:3.9";
 #[test]
 fn pulls_a_linux_image() {
     let folder = temp_dir("pull-linux");
-    let disks = layers::pull_linux(&folder, LINUX_IMAGE).unwrap();
+    // Two at once, which want the same disks.
+    let pull = || layers::pull_linux(&folder, LINUX_IMAGE).unwrap();
+    let (disks, other) = std::thread::scope(|scope| {
+        let other = scope.spawn(pull);
+        (pull(), other.join().unwrap())
+    });
     println!("{disks:?}");
     assert!(!disks.is_empty());
+    assert_eq!(other, disks);
+    // Nothing else is left of either.
+    let left = std::fs::read_dir(&folder)
+        .unwrap()
+        .map(|file| file.unwrap().path());
+    let left: Vec<_> = left.filter(|path| !disks.contains(path)).collect();
+    assert_eq!(left, [folder.join("downloads")]);
     let modified = |disk: &std::path::PathBuf| disk.metadata().unwrap().modified().unwrap();
     let times: Vec<_> = disks.iter().map(modified).collect();
 

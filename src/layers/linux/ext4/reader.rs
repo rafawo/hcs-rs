@@ -181,11 +181,16 @@ impl<R: Read + Seek> Reader<R> {
             }
             read_xattrs(&block, 32, &mut metadata.xattrs)?;
         }
+        let size = u64::from(u32_at(bytes, 4)) | u64::from(u32_at(bytes, 108)) << 32;
+        // Blocks have 32-bit numbers in a file.
+        if size.div_ceil(self.block_size) > 1 << 32 {
+            return Err(corrupt(format!("size of inode {number}")));
+        }
         Ok(Inode {
             number,
             kind,
             links: u16_at(bytes, 26),
-            size: u64::from(u32_at(bytes, 4)) | u64::from(u32_at(bytes, 108)) << 32,
+            size,
             metadata,
             flags: u32_at(bytes, 32),
             block,
@@ -194,6 +199,7 @@ impl<R: Read + Seek> Reader<R> {
         })
     }
 
+    /// Where the contents of an inode are, from its beginning to its end.
     fn extents(&mut self, inode: &Inode) -> io::Result<Vec<Extent>> {
         if inode.flags & FLAG_EXTENTS == 0 {
             if inode.size == 0 {
@@ -218,7 +224,7 @@ impl<R: Read + Seek> Reader<R> {
         if u16_at(bytes, 0) != EXTENT_MAGIC
             || 12 + 12 * entries > bytes.len()
             || own_depth > 5
-            || depth.is_some_and(|depth| depth != own_depth)
+            || depth.is_some_and(|depth| depth != own_depth || entries == 0)
         {
             return Err(corrupt("extents"));
         }
@@ -230,16 +236,20 @@ impl<R: Read + Seek> Reader<R> {
                 continue;
             }
             let length = u64::from(u16_at(entry, 4));
-            extents.push(Extent {
+            let unwritten = length > 32768;
+            let extent = Extent {
                 logical: u64::from(u32_at(entry, 0)),
-                length: if length > 32768 {
-                    length - 32768
-                } else {
-                    length
-                },
+                length: if unwritten { length - 32768 } else { length },
                 start: u64::from(u32_at(entry, 8)) | u64::from(u16_at(entry, 6)) << 32,
-                unwritten: length > 32768,
-            });
+                unwritten,
+            };
+            // This also ends a damaged tree that leads to the same nodes
+            // again and again.
+            let end = extents.last().map_or(0, |last| last.logical + last.length);
+            if extent.logical < end || extent.length == 0 {
+                return Err(corrupt("extents out of order"));
+            }
+            extents.push(extent);
         }
         Ok(())
     }
@@ -249,12 +259,9 @@ impl<R: Read + Seek> Reader<R> {
         let mut at = 0;
         let mut buffer = vec![0; 1 << 20];
         for extent in self.extents(inode)? {
-            let start = extent.logical * self.block_size;
-            if start < at {
-                return Err(corrupt("overlapping extents"));
-            }
-            zeros(out, start.min(inode.size) - at)?;
-            at = start.min(inode.size);
+            let start = (extent.logical * self.block_size).min(inode.size);
+            zeros(out, start - at)?;
+            at = start;
             let length = (extent.length * self.block_size).min(inode.size - at);
             if extent.unwritten {
                 zeros(out, length)?;
@@ -356,7 +363,7 @@ fn time_at(fields: &[u8], at: usize, extra: usize) -> UnixTime {
     };
     UnixTime {
         seconds: low + (i64::from(extra & 3) << 32),
-        nanoseconds: extra >> 2,
+        nanoseconds: (extra >> 2).min(999_999_999),
     }
 }
 
@@ -409,4 +416,86 @@ fn acl_from_disk(value: &[u8]) -> Option<Vec<u8>> {
         }
     }
     Some(acl)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Cursor;
+
+    use super::*;
+
+    const BLOCK: usize = 1024;
+
+    /// A node of an extent tree. In a leaf, an entry is where an extent is in
+    /// the file, its length, and where it is on the disk; in other nodes, it
+    /// has the block of another node as its second number.
+    fn node(depth: u16, entries: &[[u32; 3]]) -> Vec<u8> {
+        let mut node = EXTENT_MAGIC.to_le_bytes().to_vec();
+        node.extend((entries.len() as u16).to_le_bytes());
+        node.extend(4u16.to_le_bytes());
+        node.extend(depth.to_le_bytes());
+        node.extend([0; 4]);
+        for entry in entries {
+            node.extend(entry.iter().flat_map(|number| number.to_le_bytes()));
+        }
+        node
+    }
+
+    /// The extents that a file has whose tree starts with `root`. The other
+    /// nodes are on the disk, the first one in block 0.
+    fn extents(root: &[u8], nodes: &[Vec<u8>]) -> io::Result<Vec<(u64, u64, u64)>> {
+        let mut disk = Vec::new();
+        for node in nodes {
+            disk.extend(node);
+            disk.resize(disk.len().next_multiple_of(BLOCK), 0);
+        }
+        let mut reader = Reader {
+            disk: Cursor::new(disk),
+            block_size: BLOCK as u64,
+            inode_size: 128,
+            inodes: 1,
+            inodes_per_group: 1,
+            descriptor_size: 32,
+            first_data_block: 0,
+        };
+        let mut found = Vec::new();
+        reader.extent_node(root, None, &mut found)?;
+        let numbers = |extent: &Extent| (extent.logical, extent.length, extent.start);
+        Ok(found.iter().map(numbers).collect())
+    }
+
+    #[test]
+    fn extent_trees_go_through_a_file_once() {
+        let leaves = [
+            node(0, &[[0, 2, 10], [2, 1, 20]]),
+            node(0, &[[5, 32768, 30]]),
+        ];
+        let root = node(1, &[[0, 0, 0], [5, 1, 0]]);
+        let expected = [(0, 2, 10), (2, 1, 20), (5, 32768, 30)];
+        assert_eq!(extents(&root, &leaves).unwrap(), expected);
+        assert!(extents(&node(0, &[]), &[]).unwrap().is_empty());
+
+        for (what, root, node) in [
+            ("a node twice", node(1, &[[0, 0, 0], [5, 0, 0]]), &leaves[0]),
+            ("another depth", node(2, &[[0, 0, 0]]), &leaves[0]),
+            ("an empty node", node(1, &[[0, 0, 0]]), &node(0, &[])),
+            ("overlapping", node(0, &[[0, 2, 1], [1, 1, 9]]), &leaves[0]),
+            ("no length", node(0, &[[0, 0, 1]]), &leaves[0]),
+        ] {
+            assert!(
+                extents(&root, std::slice::from_ref(node)).is_err(),
+                "{what}"
+            );
+        }
+    }
+
+    #[test]
+    fn times_have_less_than_a_second_of_nanoseconds() {
+        let fields = [0xFF; 8];
+        let time = UnixTime {
+            seconds: (3 << 32) - 1,
+            nanoseconds: 999_999_999,
+        };
+        assert_eq!(time_at(&fields, 0, 4), time);
+    }
 }
