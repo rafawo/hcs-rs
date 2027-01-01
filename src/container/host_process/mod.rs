@@ -9,18 +9,23 @@
 //! Host-process containers.
 
 mod process;
+mod shell;
 mod streams;
 mod user;
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount};
 use windows_sys::core::{HRESULT, PCWSTR};
-use winerror_rs::{Error, Result, codes};
+use winerror_rs::Result;
 
+use self::process::signaled;
 use self::user::Account;
+use super::CLOSE_TIMEOUT;
 use super::job::Job;
+use super::system::within;
 use crate::dll::{Dll, dll_functions};
 use crate::error::io_error;
 use crate::ffi::{WideArg, check};
@@ -51,50 +56,58 @@ const ROOT: &str = r"C:\hpc";
 pub struct HostProcessContainerBuilder {
     root: Option<String>,
     user: Option<String>,
-    memory_mb: Option<u64>,
-    processor_maximum: Option<u32>,
-    storage: Option<(u64, u64)>,
+    // 0 is no limit, for each of these.
+    memory_mb: u64,
+    processor_maximum: u64,
+    storage: (u64, u64),
     affinity: Vec<(u16, u64)>,
     directories: Vec<(PathBuf, String, bool)>,
 }
 
 impl HostProcessContainerBuilder {
     /// The folder where the container's processes see the image. Default
-    /// `C:\hpc`. Nothing else on the host sees it there.
+    /// `C:\hpc`. Nothing else on the host sees it there. The folders above it
+    /// are made on the host if they don't exist, and stay.
     pub fn root(mut self, path: &str) -> Self {
         self.root = Some(path.trim_end_matches('\\').to_owned());
         self
     }
 
     /// Who the container's processes run as, instead of the user this program
-    /// runs as: a service account, such as `NT AUTHORITY\LOCAL SERVICE`, or a
-    /// local group, such as `Administrators`. For a group, they get a user in
-    /// it that exists only as long as the container.
+    /// runs as. Only the system account can choose another, and only these:
     ///
-    /// This program must run as the system account to use this.
+    /// - `NT AUTHORITY\SYSTEM`, `NT AUTHORITY\LOCAL SERVICE` and
+    ///   `NT AUTHORITY\NETWORK SERVICE`.
+    /// - A local group, such as `Administrators`. The processes get a user in
+    ///   it that exists only as long as the container. Its profile isn't
+    ///   loaded, so its `HKEY_CURRENT_USER` is that of the default user.
+    ///
+    /// If this program crashes, the processes end, but such a user stays. Its
+    /// name starts with `hcs-rs-`, and it can be deleted then.
     pub fn user(mut self, name: &str) -> Self {
         self.user = Some(name.to_owned());
         self
     }
 
-    /// The most memory all of the processes can use, in MiB.
+    /// The most memory all of the processes can use, in MiB. 0 is no limit.
     pub fn memory_mb(mut self, size: u64) -> Self {
-        self.memory_mb = Some(size);
+        self.memory_mb = size;
         self
     }
 
-    /// Limits the container to the processor time of `count` processors.
+    /// Limits the container to the processor time of `count` processors. 0 is
+    /// no limit. Replaces [`processor_maximum`](Self::processor_maximum).
     pub fn processor_count(self, count: u32) -> Self {
         // SAFETY: the call has no pointers.
         let host = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) }.max(1);
         let maximum = u64::from(count) * 10_000 / u64::from(host);
-        self.processor_maximum(maximum.min(10_000) as u32)
+        self.processor_maximum(maximum.min(10_000))
     }
 
     /// Limits the container to a share of the host's processor time, from 1
-    /// to 10,000: hundredths of a percent.
-    pub fn processor_maximum(mut self, maximum: u32) -> Self {
-        self.processor_maximum = Some(maximum.max(1));
+    /// to 10,000: hundredths of a percent. 0 is no limit.
+    pub fn processor_maximum(mut self, maximum: u64) -> Self {
+        self.processor_maximum = maximum;
         self
     }
 
@@ -108,70 +121,86 @@ impl HostProcessContainerBuilder {
     /// Limits how fast the container reads and writes storage, in operations
     /// and bytes per second. 0 is no limit.
     pub fn storage_limits(mut self, operations: u64, bytes: u64) -> Self {
-        self.storage = Some((operations, bytes));
+        self.storage = (operations, bytes);
         self
     }
 
     /// Makes the host's file or folder `host` visible at `container`, such as
     /// `C:\data`, to the container's processes. It hides what the host has
-    /// there.
+    /// there. The folders above `container` are made on the host if they don't
+    /// exist, and stay.
     pub fn map_directory(mut self, host: &Path, container: &str, read_only: bool) -> Self {
+        let container = container.trim_end_matches('\\').to_owned();
         self.directories
-            .push((host.to_owned(), container.to_owned(), read_only));
+            .push((host.to_owned(), container, read_only));
         self
     }
 
     /// Creates the container on `sandbox`, which it unmounts when it is
     /// closed.
     pub fn create(self, sandbox: MountedSandbox) -> Result<HostProcessContainer> {
-        let job = Job::new_silo(self.memory_mb)?;
-        if let Some(maximum) = self.processor_maximum {
-            job.set_processor_maximum(maximum)?;
+        let job = Job::new_silo()?;
+        if self.memory_mb != 0 {
+            job.set_memory(self.memory_mb)?;
         }
-        if let Some((operations, bytes)) = self.storage {
-            job.set_storage(operations, bytes)?;
+        if self.processor_maximum != 0 {
+            job.set_processor_maximum(self.processor_maximum)?;
+        }
+        if self.storage != (0, 0) {
+            job.set_storage(self.storage.0, self.storage.1)?;
         }
         if !self.affinity.is_empty() {
             job.set_affinity(&self.affinity)?;
         }
         let root = self.root.unwrap_or_else(|| ROOT.to_owned());
-        // The root of a volume, not the volume itself.
-        let volume = sandbox.path().display().to_string();
-        bind(
-            &job,
-            &root,
-            &format!("{}\\", volume.trim_end_matches('\\')),
-            false,
-        )?;
+        bind(&job, &root, &full_path(sandbox.path())?, false)?;
         for (host, container, read_only) in &self.directories {
             bind(&job, container, &full_path(host)?, *read_only)?;
         }
         let account = Account::open(self.user.as_deref())?;
         Ok(HostProcessContainer {
-            job: RunningJob(job),
+            job: Some(job),
             account,
             root,
-            sandbox,
+            sandbox: Some(sandbox),
         })
     }
 }
 
 /// `path` without relative parts, links and short names.
 fn full_path(path: &Path) -> Result<String> {
-    let full = std::fs::canonicalize(path)
+    // Without a backslash at its end, the path of a volume is a device.
+    let path = match path.parent() {
+        Some(_) => path.to_owned(),
+        None => path.join(""),
+    };
+    let full = std::fs::canonicalize(&path)
+        .or_else(|error| {
+            // It fails on volumes without a drive letter.
+            if path.exists() {
+                std::path::absolute(&path)
+            } else {
+                Err(error)
+            }
+        })
         .map_err(|error| io_error(error, format!("could not find {}", path.display())))?;
-    let full = full.display().to_string();
-    // The usual form of a path on a drive.
-    Ok(match full.strip_prefix(r"\\?\") {
+    Ok(usual_form(&full.display().to_string()))
+}
+
+/// `path` with backslashes, and without `\\?\` if it is on a drive.
+fn usual_form(path: &str) -> String {
+    let path = path.replace('/', r"\");
+    match path.strip_prefix(r"\\?\") {
         Some(rest) if rest.get(1..2) == Some(":") => rest.to_owned(),
-        _ => full,
-    })
+        _ => path,
+    }
 }
 
 /// Shows `target` at `path` to the processes in `job`.
 fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
     if let Some(parent) = Path::new(path).parent() {
-        std::fs::create_dir_all(parent)?;
+        std::fs::create_dir_all(parent)
+            .map_err(|error| io_error(error, format!("could not create {}", parent.display())))?;
     }
     let (path_arg, target_arg) = (WideArg::new(path)?, WideArg::new(target)?);
     let mut flags = CURRENT_SILO_MAPPING;
@@ -218,48 +247,25 @@ fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
 /// call [`close`](Self::close) to see them.
 #[derive(Debug)]
 pub struct HostProcessContainer {
-    // Dropped in this order: the processes, their user, then their files.
-    job: RunningJob,
+    /// `None` once it is closed.
+    job: Option<Job>,
     account: Account,
     root: String,
-    sandbox: MountedSandbox,
+    /// `None` once it is closed.
+    sandbox: Option<MountedSandbox>,
 }
 
-/// Stops its processes when it is dropped. Closing the job also removes the
-/// folders that only its processes see, which must happen before the sandbox
-/// is unmounted.
-#[derive(Debug)]
-struct RunningJob(Job);
-
-impl RunningJob {
-    /// Stops the processes and waits until they are gone, since they keep
-    /// files of the sandbox open.
-    fn stop(&self) -> Result<()> {
-        self.0.terminate()?;
-        for _ in 0..500 {
-            if self.0.process_ids()?.is_empty() {
-                return Ok(());
-            }
-            std::thread::sleep(std::time::Duration::from_millis(10));
+/// Stops the processes in `job`, and resolves when they are gone.
+async fn stop(job: &Job) -> Result<()> {
+    loop {
+        // Each time: a process that was being started may not have been in the
+        // job yet.
+        job.terminate()?;
+        if job.process_ids()?.is_empty() {
+            return Ok(());
         }
-        Err(Error::with_detail(
-            codes::E_FAIL,
-            "the container's processes didn't stop",
-        ))
-    }
-}
-
-impl Drop for RunningJob {
-    fn drop(&mut self) {
-        let _ = self.stop();
-    }
-}
-
-impl std::ops::Deref for RunningJob {
-    type Target = Job;
-
-    fn deref(&self) -> &Job {
-        &self.0
+        // A pause, as nothing signals the job when it is empty.
+        signaled(job.handle(), Some(Duration::from_millis(10))).await?;
     }
 }
 
@@ -269,62 +275,97 @@ impl HostProcessContainer {
         HostProcessContainerBuilder::default()
     }
 
+    fn job(&self) -> &Job {
+        self.job.as_ref().expect("only `close` takes it")
+    }
+
     /// The folder where the container's processes see the image.
     pub fn root(&self) -> &str {
         &self.root
     }
 
-    /// Prepares to run `program` in the container. It is looked up in the
-    /// image's root and in the host's `PATH`.
+    /// Prepares to run `program` in the container: a path as the container
+    /// sees it, or a name to look up in the image's root folder and then in
+    /// the host's `PATH`. `.\tool` is in the
+    /// [current folder](HostCommand::current_dir).
+    ///
+    /// As with [`std::process::Command`], `.exe` can be left out, but not the
+    /// extension of a batch file. A command of `cmd.exe` itself, such as `dir`,
+    /// needs `command("cmd").raw_arg("/c dir")`.
     pub fn command(&self, program: &str) -> HostCommand<'_> {
         HostCommand::new(self, program)
     }
 
     /// The IDs of the container's processes.
     pub fn process_ids(&self) -> Result<Vec<u32>> {
-        self.job.process_ids()
+        self.job().process_ids()
     }
 
     /// The processor time, memory and storage the container used so far. The
     /// times when it started and the private working set are left out.
     pub fn statistics(&self) -> Result<Statistics> {
-        self.job.statistics()
+        self.job().statistics()
     }
 
-    /// Changes the most memory all of the processes can use, in MiB.
+    /// Changes the most memory all of the processes can use, in MiB. 0 is no
+    /// limit.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
-        self.job.set_memory(Some(size))
+        self.job().set_memory(size)
     }
 
-    /// Changes the share of the host's processor time, from 1 to 10,000.
-    pub fn set_processor_maximum(&self, maximum: u32) -> Result<()> {
-        self.job.set_processor_maximum(maximum)
+    /// Changes the share of the host's processor time, from 1 to 10,000. 0 is
+    /// no limit.
+    pub fn set_processor_maximum(&self, maximum: u64) -> Result<()> {
+        self.job().set_processor_maximum(maximum)
     }
 
     /// Moves the processes to some of the host's processors: a processor
     /// group and a mask of the processors in it, for each group.
     pub fn set_processor_affinity(&self, processors: &[(u16, u64)]) -> Result<()> {
-        self.job.set_affinity(processors)
+        self.job().set_affinity(processors)
     }
 
     /// Stops all of the processes at once.
     pub fn terminate(&self) -> Result<()> {
-        self.job.terminate()
+        self.job().terminate()
     }
 
-    /// Stops the processes, unmounts the sandbox and deletes the user that
-    /// was made for the container.
-    pub fn close(self) -> Result<()> {
-        let Self {
-            job,
-            mut account,
-            sandbox,
-            ..
-        } = self;
-        let stopped = job.stop();
-        drop(job);
-        let deleted = account.delete();
-        stopped.and(deleted).and(sandbox.unmount())
+    /// Stops the processes, deletes the user that was made for the container,
+    /// unmounts the sandbox, and reports what went wrong. Processes that take
+    /// longer than a minute to stop give `HCS_E_OPERATION_TIMEOUT`.
+    pub fn close(mut self) -> Result<()> {
+        self.close_inner()
+    }
+
+    /// Closes the container as [`close`](Self::close) does, but waits for its
+    /// processes to stop as long as it takes.
+    pub async fn close_async(mut self) -> Result<()> {
+        let stopped = stop(self.job()).await;
+        stopped.and(self.clean_up())
+    }
+
+    fn close_inner(&mut self) -> Result<()> {
+        let Some(job) = &self.job else {
+            return Ok(());
+        };
+        let stopped = within(Some(CLOSE_TIMEOUT), stop(job));
+        stopped.and(self.clean_up())
+    }
+
+    /// The last step, since the processes use all of it until they are gone.
+    fn clean_up(&mut self) -> Result<()> {
+        // This also removes the folders that only the processes saw, which
+        // would keep the sandbox in use.
+        self.job = None;
+        let deleted = self.account.delete();
+        let sandbox = self.sandbox.take();
+        deleted.and(sandbox.map_or(Ok(()), MountedSandbox::unmount))
+    }
+}
+
+impl Drop for HostProcessContainer {
+    fn drop(&mut self) {
+        let _ = self.close_inner();
     }
 }
 

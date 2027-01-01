@@ -17,18 +17,30 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_FIRST_PIPE_INSTANCE, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ,
     FILE_SHARE_WRITE, OPEN_EXISTING, PIPE_ACCESS_INBOUND, PIPE_ACCESS_OUTBOUND,
 };
-use windows_sys::Win32::System::Console::{
-    COORD, ClosePseudoConsole, CreatePseudoConsole, HPCON, ResizePseudoConsole,
-};
+use windows_sys::Win32::System::Console::{COORD, HPCON};
 use windows_sys::Win32::System::Pipes::{
     CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
 };
+use windows_sys::core::HRESULT;
 use winerror_rs::{Error, Result};
 use winutils_rs::guid::Guid;
 
 use super::super::command::Stdio;
 use crate::computecore::{PipeReader, PipeWriter};
+use crate::dll::{Dll, dll_functions};
 use crate::ffi::{WideArg, check};
+
+static KERNEL32: Dll = Dll::new("kernel32.dll", "Windows");
+
+// Windows has them since Windows 10 1809 and Windows Server 2019. A program
+// that imports them doesn't start on an older one.
+dll_functions! {
+    KERNEL32 from windows_sys::Win32::System::Console;
+
+    fn ClosePseudoConsole(console: HPCON);
+    fn CreatePseudoConsole(size: COORD, input: HANDLE, output: HANDLE, flags: u32, console: *mut HPCON) -> HRESULT;
+    fn ResizePseudoConsole(console: HPCON, size: COORD) -> HRESULT;
+}
 
 /// The streams of a new process.
 #[derive(Default)]
@@ -116,7 +128,7 @@ impl PseudoConsole {
                 0,
                 &mut console,
             )
-        })?;
+        }?)?;
         Ok(Self(console))
     }
 
@@ -126,7 +138,7 @@ impl PseudoConsole {
 
     pub(super) fn resize(&self, width: u16, height: u16) -> Result<()> {
         // SAFETY: the console is open.
-        check(unsafe { ResizePseudoConsole(self.0, size(width, height)) })
+        check(unsafe { ResizePseudoConsole(self.0, size(width, height)) }?)
     }
 }
 
@@ -138,7 +150,7 @@ impl Drop for PseudoConsole {
         // can start, the console stays open.
         let _ = std::thread::Builder::new().spawn(move || {
             // SAFETY: the console is open, and nothing uses it after this.
-            unsafe { ClosePseudoConsole(console) };
+            let _ = unsafe { ClosePseudoConsole(console) };
         });
     }
 }
@@ -209,4 +221,14 @@ fn pipe(direction: Direction, inheritable: bool) -> Result<(OwnedHandle, OwnedHa
     // Only one client can connect, and nobody else knows the name.
     let theirs = file(&path, access, inheritable)?;
     Ok((ours, theirs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn versions_are_as_documented() {
+        KERNEL32.check_versions(&[DECLARED], &[]);
+    }
 }
