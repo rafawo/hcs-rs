@@ -34,7 +34,9 @@
 //! ```
 //!
 //! Needs a Windows that has CimFS, see [`cimfs`](crate::cimfs). Utility VMs
-//! can't boot from these layers.
+//! can't boot from these layers. What such a container changed can't become a
+//! layer, as [`export_sandbox`](super::export_sandbox) only takes parents that
+//! are folders.
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -51,7 +53,9 @@ use winerror_rs::{Error, Result, codes};
 
 use super::import::{ImportedLayer, Staging, io_error};
 use super::unpack::{NewFile, Output, Target, unpack};
-use crate::cimfs::{BlockImage, FileMetadata, ImageWriter, MountedImage, system_time};
+use crate::cimfs::{
+    BlockImage, FileMetadata, ImageWriter, MountOptions, MountedImage, system_time,
+};
 use crate::dll::{Dll, dll_functions};
 use crate::error::{check_win32, invalid, is_not_found};
 use crate::ffi::WideArg;
@@ -122,7 +126,6 @@ impl Drop for Hive {
 }
 
 /// What a layer is on top of.
-#[derive(Clone, Copy)]
 enum Parent<'a> {
     None,
     /// The image `name` in `folder`, which this one is forked from.
@@ -130,8 +133,9 @@ enum Parent<'a> {
         folder: &'a Path,
         name: &'a str,
     },
-    /// Images to merge with this one later, the topmost first.
-    Merged(&'a [BlockImage]),
+    /// Images to merge with this one later, the topmost first, and how each
+    /// of them is mounted.
+    Merged(Vec<(&'a BlockImage, MountOptions)>),
 }
 
 /// A layer that is written to an image.
@@ -218,6 +222,20 @@ impl Target for CimLayer<'_> {
     }
 }
 
+/// The metadata of what the import adds itself. Its times are always the
+/// same, so that the same layer gives the same image. On Windows Server 2022,
+/// the merged registry files still have the time of the import in them.
+fn added_metadata() -> FileMetadata {
+    let time = Some(system_time(0));
+    FileMetadata {
+        creation_time: time,
+        last_write_time: time,
+        change_time: time,
+        last_access_time: time,
+        ..FileMetadata::default()
+    }
+}
+
 /// Copies a file of a mounted image, past the cache: Windows Server 2022 would
 /// keep the image in use for a while after it's dismounted.
 fn copy_uncached(from: &Path, to: &Path) -> Result<()> {
@@ -274,14 +292,15 @@ impl<'a> CimLayer<'a> {
     fn import(mut self, archive: impl Read) -> Result<ImportedLayer> {
         let imported = unpack(archive, &mut self)?;
         self.add_links()?;
-        match self.parent {
+        match &self.parent {
             Parent::None => self.finish_base()?,
             Parent::Forked { folder, name } => {
                 self.finish_child(|| Ok(vec![MountedImage::mount(folder, name)?]))?;
             }
-            Parent::Merged(parents) => {
-                self.finish_child(|| parents.iter().map(BlockImage::mount).collect())?;
-            }
+            Parent::Merged(parents) => self.finish_child(|| {
+                let mounts = parents.iter().map(|(image, options)| options.mount(image));
+                mounts.collect()
+            })?,
         }
         let image = Rc::into_inner(self.image).expect("unpacking is over");
         image.into_inner().commit()?;
@@ -307,7 +326,7 @@ impl<'a> CimLayer<'a> {
     fn finish_base(&mut self) -> Result<()> {
         let mut image = self.image.borrow_mut();
         if !self.added.contains("hives") {
-            image.add_directory("Hives", &FileMetadata::default())?;
+            image.add_directory("Hives", &added_metadata())?;
         }
         for (file, hive) in HIVES {
             let file = format!(r"Files\Windows\System32\config\{file}");
@@ -316,7 +335,7 @@ impl<'a> CimLayer<'a> {
             }
         }
         let layout = b"vhd-with-hives\n";
-        image.add_file("layout", layout.len() as u64, &FileMetadata::default())?;
+        image.add_file("layout", layout.len() as u64, &added_metadata())?;
         image
             .write_all(layout)
             .map_err(|error| io_error(error, Path::new("layout")))
@@ -340,7 +359,7 @@ impl<'a> CimLayer<'a> {
 
             let contents = std::fs::read(&path).map_err(|error| io_error(error, &path))?;
             let mut image = self.image.borrow_mut();
-            image.add_file(&name, contents.len() as u64, &FileMetadata::default())?;
+            image.add_file(&name, contents.len() as u64, &added_metadata())?;
             image
                 .write_all(&contents)
                 .map_err(|error| io_error(error, Path::new(&name)))?;
@@ -352,10 +371,11 @@ impl<'a> CimLayer<'a> {
 /// Imports the layer in `archive`, a tar or gzipped tar, into the new image
 /// `name`, such as `layer.cim`, in `folder`. `parent` is the name of the
 /// image of the layer below it, in the same folder, or `None` for a base
-/// layer.
+/// layer. Fails with `ERROR_FILE_EXISTS` if there is an image `name` already.
 ///
 /// If the import fails, there is no image `name`. The folder can have `region`
-/// and `objectid` files left that no image uses.
+/// and `objectid` files left that no image uses. If the program is killed, the
+/// parent's image can stay mounted until the machine restarts.
 pub fn import_layer(
     folder: &Path,
     name: &str,
@@ -376,8 +396,8 @@ pub fn import_layer(
 }
 
 /// Imports the layer in `archive`, a tar or gzipped tar, into the new block
-/// image `image`, which is in a file. `parents` are the images of the layers
-/// below it, the topmost first, or empty for a base layer.
+/// image `image`, which must be in a file. `parents` are the images of the
+/// layers below it, the topmost first, or empty for a base layer.
 ///
 /// To run a container, merge the image of its topmost layer and all of
 /// `parents` with [`BlockImage::merge`], mount that, and give it to
@@ -391,36 +411,61 @@ pub fn import_block_layer(
     parents: &[BlockImage],
     archive: impl Read,
 ) -> Result<ImportedLayer> {
-    import_block(image.create()?, image, parents, archive)
+    import_block(image, parents, false, archive)
 }
 
 /// Like [`import_block_layer`], into an image whose contents are verified,
-/// see [`BlockImage::create_verified`]. The parents must be such images too.
+/// see [`BlockImage::create_verified`]. The parents must be such images too,
+/// and the import fails if their registry doesn't match their hash.
 pub fn import_verified_block_layer(
     image: &BlockImage,
     parents: &[BlockImage],
     archive: impl Read,
 ) -> Result<ImportedLayer> {
-    import_block(image.create_verified()?, image, parents, archive)
+    import_block(image, parents, true, archive)
 }
 
 fn import_block(
-    writer: ImageWriter,
     image: &BlockImage,
     parents: &[BlockImage],
+    verified: bool,
     archive: impl Read,
 ) -> Result<ImportedLayer> {
-    let staging = Staging::new(image.path(), "import")?;
+    let path = image.path();
+    if !image.is_in_file() {
+        return Err(invalid(format!(
+            "{} is a disk, and layers can only be imported into files",
+            path.display()
+        )));
+    }
+    image.check_storage(parents)?;
+    let mut merged = Vec::new();
+    for parent in parents {
+        let options = match verified {
+            true => MountOptions::new().hash(parent.root_hash()?),
+            false => MountOptions::new(),
+        };
+        merged.push((parent, options));
+    }
     let parent = match parents {
         [] => Parent::None,
-        parents => Parent::Merged(parents),
+        _ => Parent::Merged(merged),
+    };
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder))?;
+    }
+    let staging = Staging::new(path, "import")?;
+    let writer = match verified {
+        true => image.create_verified()?,
+        false => image.create()?,
     };
     CimLayer::new(writer, staging, parent).import(archive)
 }
 
 /// Describes the mounted image of a container's topmost layer, to mount a
 /// [`Sandbox`](crate::storage::Sandbox) on it. Keep the image mounted for as
-/// long as the sandbox is.
+/// long as the sandbox is. When the sandbox is mounted again, the image can have
+/// another ID.
 pub fn layer_data(image: &MountedImage) -> LayerData {
     LayerData {
         layers: vec![Layer {

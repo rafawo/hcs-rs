@@ -58,6 +58,12 @@ The code has comments where Windows is surprising. These concern more than one p
 - An image can have the same layer twice: every build step that changes nothing adds the same empty one. overlayfs refuses that, so only the upper one is used.
 - overlayfs ignores the mark of a folder that hides what is below it if the folder is the root of a layer. So `layers::linux` reports such a layer, and `pull_linux` leaves out the ones below.
 - An ext4 disk without a journal, such as the ones that hcsshim makes, only says in its superblock's state that it is mounted or wasn't unmounted cleanly.
+- computestorage.dll doesn't check the pointer to a document. So a call without options passes `{}`.
+- A sandbox refers to its layers by their IDs, and can only be mounted again with the same ones. `storage::layer_id` always gives the same ID for the same folder name.
+- `\\?\Volume{...}` is a device, and only `\\?\Volume{...}\` is the folder on it. `computestorage::layer_vhd_mount_path` adds the backslash that Windows leaves out.
+- Windows Server 2022 loses the volumes of some disks while others with the same ID come or go, such as the sandboxes of one layer. `HcsGetLayerVhdMountPath` waits for a minute then, and returns an empty path without an error. So `storage::volume_path` has virtdisk-rs wait for the volume first, which takes such a disk offline and online again.
+- Attaching the storage filters of several layers at once can time out, so `sync::lock_layer_filters` lets only one thread do it.
+- Windows Server 2022 uses a CimFS image for about a second after it was dismounted if this program has read from it through the cache, and sometimes for good if it is mounted and read again meanwhile. So `layers::cim` copies the registry of a parent without the cache, and `cimfs::remove_image` waits.
 - A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it.
 
 ## Tests

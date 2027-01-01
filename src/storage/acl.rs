@@ -37,6 +37,7 @@ pub(crate) const VM_GROUP_SID: &str = "S-1-5-83-0";
 
 /// What [`grant_vm_group_access`] lets VMs do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum VmAccess {
     /// Read and execute, as for image layers and their VHDs.
     Read,
@@ -55,7 +56,8 @@ impl VmAccess {
 
 /// Lets every VM open `path` with `access`: adds an allow entry for the
 /// Virtual Machines group to its DACL. For a folder, the entry is inherited
-/// by everything in it.
+/// by everything in it. VMs also keep the access that they had: to take some of
+/// it from them, [revoke](revoke_vm_group_access) it first.
 ///
 /// This edits the ACL directly, so it works on every supported Windows,
 /// unlike `HcsGrantVmGroupAccess` (see
@@ -64,8 +66,10 @@ pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
     update(path, GRANT_ACCESS, access.mask())
 }
 
-/// Removes every entry for the Virtual Machines group from the DACL of
-/// `path`.
+/// Takes back what [`grant_vm_group_access`] gave to VMs on `path`: removes the
+/// Virtual Machines group's allow entries from its DACL. VMs keep what `path`
+/// inherits from its folder, without an error, so revoke access where it was
+/// granted.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     update(path, REVOKE_ACCESS, 0)
 }

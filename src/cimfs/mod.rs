@@ -67,13 +67,15 @@ const UNIX_EPOCH_SECONDS: u64 = 11_644_473_600;
 /// An image with an empty descriptor is broken.
 const NO_ACCESS_CONTROL: [u8; 20] = [1, 0, 4, 128, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
 
-/// The metadata of a file or folder in an image.
+/// The metadata of a file or folder in an image. End a literal with
+/// `..FileMetadata::default()`, as later versions can have more fields.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FileMetadata {
     /// The `FILE_ATTRIBUTE_*` flags. Those that say whether it's a folder
     /// or a link are set for you.
     pub attributes: u32,
-    /// When it was created. `None` is now, as for the other times.
+    /// When it was created. `None` is now, as for the other times, so that
+    /// the image is a different one each time.
     pub creation_time: Option<SystemTime>,
     /// When its contents last changed.
     pub last_write_time: Option<SystemTime>,
@@ -116,7 +118,8 @@ fn image_path(path: &str) -> Result<WideArg> {
 }
 
 /// Writes an image. Dropping it without [`commit`](Self::commit) gives the
-/// image up.
+/// image up, and leaves nothing of it in the folder. Only the file or disk of a
+/// [`BlockImage`] keeps what was written.
 ///
 /// After [`add_file`](Self::add_file) or
 /// [`add_alternate_stream`](Self::add_alternate_stream), write exactly the
@@ -170,15 +173,17 @@ impl ImageWriter {
         }
     }
 
-    /// Creates the empty image `name`, such as `base.cim`, in `folder`, which
-    /// must not have one with that name.
+    /// Creates the empty image `name`, such as `base.cim`, in `folder`. Fails
+    /// with `ERROR_FILE_EXISTS` if there is an image with that name, which
+    /// [`remove_image`] deletes.
     pub fn create(folder: &Path, name: &str) -> Result<Self> {
         Self::open(folder, None, Some(name))
     }
 
     /// Creates the image `name` in `folder` with everything that the image
     /// `parent` there has, to change from there. The new image needs the
-    /// parent's files, which stay as they are.
+    /// parent's files, which stay as they are. As for
+    /// [`create`](Self::create), there must be no image `name` yet.
     pub fn fork(folder: &Path, parent: &str, name: &str) -> Result<Self> {
         Self::open(folder, Some(parent), Some(name))
     }
@@ -341,17 +346,18 @@ impl io::Write for ImageWriter {
         if bytes.is_empty() {
             return Ok(0);
         }
-        if self.stream.is_null() || bytes.len() as u64 > self.left {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("more bytes than {} was added with", self.path),
-            ));
+        let invalid = |what| Err(io::Error::new(io::ErrorKind::InvalidInput, what));
+        if self.stream.is_null() {
+            return invalid("there is no file to write to".to_owned());
+        }
+        if bytes.len() as u64 > self.left {
+            return invalid(format!("more bytes than {} was added with", self.path));
         }
         let size = u32::try_from(bytes.len()).unwrap_or(1 << 30);
         // SAFETY: the stream is open, and `size` bytes of the buffer are
         // readable.
         let written = unsafe { CimWriteStream(self.stream, bytes.as_ptr().cast(), size) };
-        written.and_then(check).map_err(io::Error::other)?;
+        written.and_then(check).map_err(io::Error::from)?;
         self.left -= u64::from(size);
         Ok(size as usize)
     }
@@ -371,6 +377,11 @@ impl Drop for ImageWriter {
 
 /// An image mounted as a volume. Dropping it dismounts the volume, ignoring
 /// errors; call [`dismount`](Self::dismount) to see them.
+///
+/// The image stays mounted if the program is killed. To find it again, mount
+/// it with [`mount_with_id`](Self::mount_with_id) and an ID that is the same
+/// in the next run, and take it over there with
+/// [`from_volume_id`](Self::from_volume_id).
 #[derive(Debug)]
 pub struct MountedImage {
     /// `None` once dismounted.
@@ -427,11 +438,10 @@ impl MountedImage {
 
     /// Dismounts the volume.
     ///
-    /// Windows Server 2022 uses the image's files for a second or so longer if
-    /// something was read from the volume just before. If the image, or one
-    /// with files of it, is mounted and read again meanwhile, Windows can keep
-    /// them in use until the machine restarts, so that [`remove_image`] fails.
-    /// Wait for two seconds in between there, or leave the image mounted.
+    /// On Windows Server 2022, the image's files stay in use for about a
+    /// second if this program just read from the volume, and sometimes for
+    /// good if it mounts and reads the image again meanwhile. Then only
+    /// [`remove_image`] fails. What containers read doesn't matter.
     pub fn dismount(mut self) -> Result<()> {
         self.dismount_inner()
     }

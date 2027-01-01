@@ -18,12 +18,16 @@
 mod common;
 
 use std::ops::ControlFlow;
+use std::os::windows::fs::{OpenOptionsExt, symlink_dir};
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
+use std::process::Command;
 
 use common::{nanoserver, temp_dir};
 use hcs_rs::layers::LayerStore;
-use hcs_rs::storage;
+use hcs_rs::storage::{self, VmAccess};
 use hcs_rs::utility_vm::UtilityVm;
-use hcs_rs::wim::{Compression, WimFile};
+use hcs_rs::wim::{Compression, WimFile, WimFlags};
 
 #[test]
 fn captures_and_applies_images() {
@@ -37,24 +41,25 @@ fn captures_and_applies_images() {
     let wim = WimFile::create(&path, Compression::Lzx).unwrap();
     assert_eq!(wim.image_count().unwrap(), 0);
     wim.capture(&source).unwrap();
-    drop(wim);
+    wim.close().unwrap();
     assert!(WimFile::create(&path, Compression::None).is_err());
     std::fs::write(source.join("second.txt"), "2").unwrap();
     let wim = WimFile::append(&path).unwrap();
     wim.capture(&source).unwrap();
-    drop(wim);
+    wim.close().unwrap();
 
     let wim = WimFile::open(&path).unwrap();
+    wim.set_temporary_folder(&dir).unwrap();
     assert_eq!(wim.image_count().unwrap(), 2);
     let information = wim.information().unwrap();
     println!("{information}");
     assert!(information.starts_with("<WIM>"));
     assert!(wim.image_information(2).unwrap().contains("INDEX=\"2\""));
 
-    let target = dir.join("target");
-    std::fs::create_dir(&target).unwrap();
+    let target = dir.join(r"new\target");
     let mut reports = Vec::new();
-    wim.apply_with(1, &target, |percent| {
+    let flags = WimFlags::NO_RP_FIX | WimFlags::VERIFY;
+    wim.apply_with(1, &target, flags, |percent| {
         reports.push(percent);
         ControlFlow::Continue(())
     })
@@ -66,10 +71,68 @@ fn captures_and_applies_images() {
     assert_eq!(file.unwrap(), "contents");
     assert!(!target.join("second.txt").exists());
 
-    let stopped = wim.apply_with(2, &target, |_| ControlFlow::Break(()));
+    let stopped = wim.apply_with(2, &target, flags, |_| ControlFlow::Break(()));
     println!("{:?}", stopped.unwrap_err());
+    let panics = AssertUnwindSafe(|| wim.apply_with(2, &target, flags, |_| panic!("on purpose")));
+    let panic = catch_unwind(panics).unwrap_err();
+    assert_eq!(panic.downcast_ref(), Some(&"on purpose"));
+    wim.apply(2, &target).unwrap();
+    assert!(target.join("second.txt").exists());
     let error = wim.apply(3, &target).unwrap_err();
     println!("{error:?}");
+    // The error names the file that is in use.
+    let in_use = std::fs::File::options()
+        .read(true)
+        .share_mode(0)
+        .open(target.join("second.txt"));
+    let error = wim.apply(2, &target).unwrap_err();
+    assert!(error.detail().unwrap().contains("second.txt"), "{error:?}");
+    drop(in_use.unwrap());
+    let error = wim.install(1, &dir.join("vm")).unwrap_err();
+    assert!(error.detail().unwrap().contains("BCD"), "{error:?}");
+
+    drop(wim);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn keeps_links_and_access_lists() {
+    let dir = temp_dir("wim-links");
+    let source = dir.join("source");
+    std::fs::create_dir_all(source.join("folder")).unwrap();
+    std::fs::write(source.join("file.txt"), "contents").unwrap();
+    symlink_dir(source.join("folder"), source.join("link")).unwrap();
+    for name in ["folder", "file.txt"] {
+        storage::grant_vm_group_access(&source.join(name), VmAccess::Read).unwrap();
+    }
+    let path = dir.join("test.wim");
+    let wim = WimFile::create(&path, Compression::None).unwrap();
+    let go_on = |_| ControlFlow::Continue(());
+    wim.capture(&source).unwrap();
+    wim.capture_with(&source, WimFlags::empty(), go_on).unwrap();
+    wim.close().unwrap();
+    let wim = WimFile::open(&path).unwrap();
+
+    let same = |link: PathBuf, folder: PathBuf| {
+        let [link, folder] = [link, folder].map(|path| path.canonicalize().unwrap());
+        assert_eq!(link, folder);
+    };
+    let has_entry = |path: PathBuf| {
+        let output = Command::new("icacls").arg(path).output().unwrap();
+        let list = String::from_utf8_lossy(&output.stdout).into_owned();
+        println!("{list}");
+        list.contains("Virtual Machines:")
+    };
+    let target = dir.join("target");
+    wim.apply(1, &target).unwrap();
+    same(target.join("link"), source.join("folder"));
+    assert!(has_entry(target.join("folder")) && has_entry(target.join("file.txt")));
+
+    let changed = dir.join("changed");
+    let flags = WimFlags::NO_DIRACL | WimFlags::NO_FILEACL;
+    wim.apply_with(2, &changed, flags, go_on).unwrap();
+    same(changed.join("link"), changed.join("folder"));
+    assert!(!has_entry(changed.join("folder")) && !has_entry(changed.join("file.txt")));
 
     drop(wim);
     std::fs::remove_dir_all(&dir).unwrap();
