@@ -13,8 +13,7 @@ use serde::de::DeserializeOwned;
 use winerror_rs::Result;
 
 use crate::computecore::{modify_service_settings, service_properties};
-use crate::error::unexpected;
-use crate::json::{from_json, to_json, to_value};
+use crate::json::{from_json, from_value, to_json, to_value};
 use crate::schema::requests::service::{ModificationRequest, PropertyQuery, PropertyType};
 use crate::schema::responses::service::ServiceProperties;
 
@@ -29,8 +28,7 @@ pub(crate) fn property<T: DeserializeOwned + Default>(kind: PropertyType) -> Res
     let Some(property) = properties.properties.into_iter().next() else {
         return Ok(T::default());
     };
-    serde_json::from_value(property)
-        .map_err(|error| unexpected(format!("a property can't be read: {error}: {document}")))
+    from_value(property, "the service's property")
 }
 
 /// Changes the property `kind`.

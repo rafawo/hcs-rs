@@ -16,6 +16,7 @@ pub mod vpci;
 use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// What a VM boots from.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
@@ -43,11 +44,15 @@ pub struct UefiBootEntry {
     #[serde(rename = "DeviceType")]
     pub device_type: UefiBootDevice,
 
-    /// The path of the boot loader, or of the device.
+    /// What to start. For `VmbFs` and `File`, this is the path of the boot
+    /// loader, such as `\EFI\Microsoft\Boot\bootmgfw.efi`. For `ScsiDrive`, it
+    /// is the name of the controller in
+    /// [`Devices::scsi`](crate::schema::virtual_machines::Devices::scsi). **Not
+    /// tested** for disks.
     #[serde(rename = "DevicePath", skip_serializing_if = "is_default")]
     pub device_path: String,
 
-    /// The number of the disk on its controller.
+    /// The number of the disk on that controller, for `ScsiDrive`.
     #[serde(rename = "DiskNumber", skip_serializing_if = "is_default")]
     pub disk_number: u16,
 
@@ -55,7 +60,8 @@ pub struct UefiBootEntry {
     #[serde(rename = "OptionalData", skip_serializing_if = "is_default")]
     pub optional_data: String,
 
-    /// The path of the share, for `VmbFs`.
+    /// The host's folder with the boot loader, for `VmbFs`. Without it, the
+    /// firmware reads from the virtual SMB share with the name `os`.
     #[serde(rename = "VmbFsRootPath", skip_serializing_if = "is_default")]
     pub vmbfs_root_path: String,
 }
@@ -98,15 +104,18 @@ pub struct Uefi {
     #[serde(rename = "Console", skip_serializing_if = "is_default")]
     pub console: SerialConsole,
 
+    /// Whether the VM stops if there is nothing that it can boot.
     /// Added in schema 2.2.
     #[serde(rename = "StopOnBootFailure", skip_serializing_if = "is_default")]
     pub stop_on_boot_failure: bool,
 
+    /// What to do with the keys of `secure_boot_template_id`.
     /// Added in schema 2.3.
     #[serde(rename = "ApplySecureBootTemplate", skip_serializing_if = "is_default")]
     pub apply_secure_boot_template: Option<ApplySecureBootTemplateType>,
 }
 
+/// A Linux kernel to start without firmware.
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -152,10 +161,12 @@ pub struct Chipset {
     #[serde(rename = "UseUtc", skip_serializing_if = "is_default")]
     pub use_utc: bool,
 
+    /// With a Linux kernel, without firmware.
     /// Added in schema 2.2.
     #[serde(rename = "LinuxKernelDirect", skip_serializing_if = "is_default")]
     pub linux_kernel_direct: Option<LinuxKernelDirect>,
 
+    /// Whether the guest can hibernate.
     /// Added in schema 2.5.
     #[serde(rename = "EnableHibernation", skip_serializing_if = "is_default")]
     pub enable_hibernation: Option<bool>,
@@ -180,12 +191,12 @@ pub struct FirmwareFile {
     pub parameters: Option<Vec<u8>>,
 }
 
-/// Specifies the named pipe that will be used for the port,
-/// with empty string indicating a disconnected port.
+/// A serial port of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ComPort {
-    /// The host's named pipe that the port is connected to.
+    /// The host's named pipe that the port is connected to. If it is empty, the
+    /// port isn't connected.
     #[serde(rename = "NamedPipe", skip_serializing_if = "is_default")]
     pub named_pipe: String,
 
@@ -194,6 +205,7 @@ pub struct ComPort {
     pub optimize_for_debugger: bool,
 }
 
+/// A virtio serial port.
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -207,13 +219,14 @@ pub struct VirtioSerialPort {
     pub name: String,
 }
 
+/// The virtio serial ports of a VM.
 /// Added in schema 2.2.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct VirtioSerial {
     /// The ports, by their numbers.
     #[serde(rename = "Ports", skip_serializing_if = "is_default")]
-    pub ports: std::collections::HashMap<u32, VirtioSerialPort>,
+    pub ports: BTreeMap<u32, VirtioSerialPort>,
 }
 
 /// Who can connect to a VM's screen, and where.
@@ -271,13 +284,13 @@ pub struct EnhancedModeVideo {
 pub struct WindowsCrashReporting {
     /// The host's file for the dump.
     #[serde(rename = "DumpFileName")]
-    pub dump_filename: String,
+    pub dump_file_name: String,
 
     /// The largest dump to write, in bytes.
     #[serde(rename = "MaxDumpSize", skip_serializing_if = "is_default")]
     pub max_dump_size: i64,
 
-    /// Not in Microsoft's reference.
+    /// The kind of dump, such as `Full`. Not in Microsoft's reference.
     #[serde(rename = "DumpType", skip_serializing_if = "is_default")]
     pub dump_type: Option<String>,
 }
@@ -291,8 +304,10 @@ pub struct GuestCrashReporting {
     pub windows_crash_settings: Option<WindowsCrashReporting>,
 }
 
-/// The settings used to configure guest activation, for a change at
-/// `VirtualMachine/Devices/Licensing`. Not in Microsoft's reference.
+/// The license of the guest's Windows, for a
+/// [`ModifySettingRequest`](crate::schema::requests::system::ModifySettingRequest)
+/// with the path `VirtualMachine/Devices/Licensing`. Not in Microsoft's
+/// reference.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Licensing {
@@ -341,7 +356,8 @@ pub struct SystemTime {
     pub milliseconds: u16,
 }
 
-/// A time zone, as in Win32's `TIME_ZONE_INFORMATION`.
+/// A time zone, as in Win32's `TIME_ZONE_INFORMATION`, for the agent of a
+/// Windows guest: `guest::GuestListener::set_time_zone` takes it.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct TimeZoneInformation {
@@ -374,8 +390,12 @@ pub struct TimeZoneInformation {
     pub daylight_bias: i32,
 }
 
-/// This class defines address settings applied to a VM
-/// by the GCS every time a VM starts or restores.
+/// The addresses that a Windows guest uses for Hyper-V sockets, for a guest
+/// request with
+/// [`HvSocket`](crate::schema::requests::guest::ModifyResourceType::HvSocket).
+/// Its agent needs them each time that the VM starts. HCS sends them itself if
+/// the VM has a
+/// [`guest_connection`](crate::schema::VirtualMachine::guest_connection).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct HvSocketAddress {
@@ -388,7 +408,8 @@ pub struct HvSocketAddress {
     pub parent_address: Guid,
 }
 
-/// HvSocket configuration for a VM
+/// The Hyper-V sockets of a VM.
+#[doc(alias = "VirtualMachine_HvSocket")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct HvSocket {
@@ -397,7 +418,9 @@ pub struct HvSocket {
     pub hvsocket_config: crate::schema::hvsocket::HvSocketSystemConfig,
 }
 
-/// Mounts a CimFS image.
+/// A CimFS image to mount in a Windows guest, for a guest request with
+/// [`CimMount`](crate::schema::requests::guest::ModifyResourceType::CimMount).
+/// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CimMount {
@@ -405,7 +428,7 @@ pub struct CimMount {
     #[serde(rename = "ImagePath", skip_serializing_if = "is_default")]
     pub image_path: String,
 
-    /// The name of the file system in it.
+    /// The name of the file system in it, such as `layer.cim`.
     #[serde(rename = "FileSystemName", skip_serializing_if = "is_default")]
     pub file_system_name: String,
 
@@ -413,9 +436,9 @@ pub struct CimMount {
     #[serde(rename = "VolumeGuid", skip_serializing_if = "is_default")]
     pub volume_guid: Guid,
 
-    /// MountFlags are the flags that are used to alter the behaviour of a
-    /// mounted cim. These values are defined by the CIMFS API. The value
-    /// passed for this field will be forwarded to the CimMountImage call.
+    /// Flags for Windows's `CimMountImage`: 0x2 for direct access to the files
+    /// (DAX), 0x10 for an image on a block device, 0x20 for one in a single
+    /// file, 0x80 for one whose content is verified.
     /// Added in schema 2.5.
     #[serde(rename = "MountFlags", skip_serializing_if = "is_default")]
     pub mount_flags: Option<u32>,
@@ -465,7 +488,7 @@ pub struct KernelIntegration {}
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum StateOverride {
-    /// Use the default mode specified by the system.
+    /// The system picks the mode.
     #[default]
     Default,
     /// Off.
@@ -477,6 +500,7 @@ pub enum StateOverride {
     Other(String),
 }
 
+/// What to do with the keys of a secure boot template.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

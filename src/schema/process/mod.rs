@@ -9,9 +9,9 @@
 //! Processes in compute systems.
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-/// How to start a process.
+/// How to start a process, for `ComputeSystem::create_process`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProcessParameters {
@@ -23,7 +23,8 @@ pub struct ProcessParameters {
     #[serde(rename = "CommandLine", skip_serializing_if = "is_default")]
     pub command_line: String,
 
-    /// optional alternative to CommandLine, currently only supported by Linux GCS
+    /// The program and its arguments, instead of `command_line`. Only the agent
+    /// of a Linux guest takes it.
     #[serde(rename = "CommandArgs", skip_serializing_if = "is_default")]
     pub command_args: Vec<String>,
 
@@ -37,13 +38,13 @@ pub struct ProcessParameters {
 
     /// Its environment variables.
     #[serde(rename = "Environment", skip_serializing_if = "is_default")]
-    pub environment: HashMap<String, String>,
+    pub environment: BTreeMap<String, String>,
 
-    /// if set, will run as low-privilege process
+    /// Whether it runs with few privileges.
     #[serde(rename = "RestrictedToken", skip_serializing_if = "is_default")]
     pub restricted_token: bool,
 
-    /// if set, ignore StdErrPipe
+    /// Whether it gets a console. Then `create_std_err_pipe` doesn't count.
     #[serde(rename = "EmulateConsole", skip_serializing_if = "is_default")]
     pub emulate_console: bool,
 
@@ -59,15 +60,15 @@ pub struct ProcessParameters {
     #[serde(rename = "CreateStdErrPipe", skip_serializing_if = "is_default")]
     pub create_std_err_pipe: bool,
 
-    /// height then width
+    /// The rows and the columns of the console, in this order.
     #[serde(rename = "ConsoleSize", skip_serializing_if = "is_default")]
     pub console_size: [u16; 2],
 
-    /// if set, find an existing session for the user and create the process in it
+    /// Whether it runs in a session that the user already has.
     #[serde(rename = "UseExistingLogin", skip_serializing_if = "is_default")]
     pub use_existing_login: bool,
 
-    /// if set, use the legacy console instead of conhost
+    /// Whether it gets the old console instead of `conhost`.
     #[serde(rename = "UseLegacyConsole", skip_serializing_if = "is_default")]
     pub use_legacy_console: bool,
 }
@@ -76,10 +77,10 @@ pub struct ProcessParameters {
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash, Default)]
 #[non_exhaustive]
 pub enum ModifyOperation {
-    /// Update the console size
+    /// Resizes the console.
     #[default]
     ConsoleSize,
-    /// Close one or all of the std handles
+    /// Closes standard streams.
     CloseHandle,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -126,8 +127,7 @@ pub struct CloseHandle {
     pub handle: StdHandle,
 }
 
-// Passed to HcsRpc_ModifyProcess
-/// A change to a running process.
+/// A change to a running process, for `Process::modify`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Hash)]
 #[serde(default)]
 pub struct ProcessModifyRequest {

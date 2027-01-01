@@ -128,8 +128,8 @@ fn runs_host_processes() {
 
     let statistics = container.statistics().unwrap();
     println!("{statistics:#?}");
-    assert!(statistics.processor.total_runtime100ns > 0);
-    assert!(statistics.memory.memory_usage_commit_peak_bytes > 0);
+    assert!(statistics.processor.unwrap().total_runtime100ns > 0);
+    assert!(statistics.memory.unwrap().memory_usage_commit_peak_bytes > 0);
     container.set_memory_mb(256).unwrap();
     container.set_processor_maximum(10_000).unwrap();
     container.set_processor_affinity(&[(0, 1)]).unwrap();

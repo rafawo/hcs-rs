@@ -27,12 +27,16 @@ use crate::sync::{Promise, Registration, Registry, lock};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum EventKind {
-    /// The compute system stopped. The data is a `SystemExitStatus` document.
+    /// The compute system stopped. The data is a
+    /// [`SystemExitStatus`](crate::schema::responses::system::SystemExitStatus)
+    /// document.
     SystemExited,
-    /// The guest started to crash. The data is a `CrashReport` document.
+    /// The guest started to crash. The data is a
+    /// [`CrashReport`](crate::schema::responses::system::CrashReport) document.
     SystemCrashInitiated,
-    /// A guest crash report is available. The data is a `CrashReport`
-    /// document, which [`submit_wer_report`](super::submit_wer_report) takes.
+    /// A guest crash report is available. The data is a
+    /// [`CrashReport`](crate::schema::responses::system::CrashReport) document,
+    /// which [`submit_wer_report`](super::submit_wer_report) takes.
     SystemCrashReport,
     /// RDP enhanced mode was turned on or off.
     SystemRdpEnhancedModeStateChanged,
@@ -41,12 +45,18 @@ pub enum EventKind {
     /// The connection to the guest agent closed.
     SystemGuestConnectionClosed,
     /// A call changed the state of a VM, with
-    /// [`EventOptions::VM_LIFECYCLE`]. The data is an `OperationInfo` document.
+    /// [`EventOptions::VM_LIFECYCLE`]. The data is an
+    /// [`OperationInfo`](crate::schema::responses::system::OperationInfo)
+    /// document.
     VmLifecycle,
     /// A live migration made progress, with [`EventOptions::LIVE_MIGRATION`].
-    /// The data is an `OperationSystemMigrationNotificationInfo` document.
+    /// The data is an
+    /// [`OperationSystemMigrationNotificationInfo`](crate::schema::migration::OperationSystemMigrationNotificationInfo)
+    /// document.
     LiveMigration,
-    /// The process exited. The data is a `ProcessStatus` document.
+    /// The process exited. The data is a
+    /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
+    /// document.
     ProcessExited,
     /// An operation completed, with [`EventOptions::OPERATION_CALLBACKS`] or
     /// for [`Operation::with_notifications`].

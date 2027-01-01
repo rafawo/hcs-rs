@@ -9,51 +9,51 @@
 //! Integration services of a VM: heartbeat, shutdown, time and key-value pairs.
 
 use crate::schema::utils::is_default;
+use crate::schema::virtual_machines::resources::StateOverride;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
+/// The integration services of a VM.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Services {
-    /// Heartbeat integration component that is used to detect if a VM is
-    /// operational.
+    /// Tells the host that the guest works.
     #[serde(rename = "Heartbeat", skip_serializing_if = "is_default")]
     pub heartbeat: Option<Heartbeat>,
 
-    /// Shutdown integration component that is used for any shutdown-related
-    /// actions.
+    /// Shuts the guest down when the host asks for it.
     #[serde(rename = "Shutdown", skip_serializing_if = "is_default")]
     pub shutdown: Option<Shutdown>,
 
-    /// Timesync integration component that syncs the guest's time based on
-    /// host's time.
+    /// Sets the guest's clock by the host's.
     #[serde(rename = "Timesync", skip_serializing_if = "is_default")]
     pub timesync: Option<Timesync>,
 
-    /// Key-value exchange integration component to exchange key-value pairs
-    /// between host and guests.
+    /// Exchanges pairs of keys and values between host and guest.
     #[serde(rename = "KvpExchange", skip_serializing_if = "is_default")]
     pub kvp_exchange: Option<KvpExchange>,
 }
 
-/// Turns on the heartbeat service.
-/// Added in schema 2.5. It has no fields.
+/// Turns on the heartbeat service. It has no fields.
+/// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Heartbeat {}
 
-/// Turns on the shutdown service.
-/// Added in schema 2.5. It has no fields.
+/// Turns on the shutdown service. It has no fields.
+/// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Shutdown {}
 
-/// Turns on the time synchronization service.
-/// Added in schema 2.5. It has no fields.
+/// Turns on the time synchronization service. It has no fields.
+/// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Timesync {}
 
+/// The pairs of keys and values that host and guest exchange.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -63,69 +63,68 @@ pub struct KvpExchange {
         rename = "EnableHostOSInfoKvpItems",
         skip_serializing_if = "is_default"
     )]
-    pub enable_host_os_info_kvp_items:
-        Option<crate::schema::virtual_machines::resources::StateOverride>,
+    pub enable_host_os_info_kvp_items: Option<StateOverride>,
 
     /// Pairs to set.
     #[serde(rename = "EntriesToBeAdded", skip_serializing_if = "is_default")]
-    pub entries_to_be_added: std::collections::HashMap<String, String>,
+    pub entries_to_be_added: BTreeMap<String, String>,
 
     /// The keys of pairs to remove.
     #[serde(rename = "EntriesToBeRemoved", skip_serializing_if = "is_default")]
     pub entries_to_be_removed: Vec<String>,
 }
 
+/// Asks for such pairs. Microsoft's reference doesn't say which call takes it.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct KvpQuery {
-    /// The location of the key-value pairs depending on the type of the key-
-    /// value pairs.
+    /// Whose pairs.
     #[serde(rename = "Source", skip_serializing_if = "is_default")]
     pub source: Option<KvpSource>,
 
-    /// Keys in the key-value pair to be used for the query depending on the
-    /// operation.
+    /// The keys of the pairs.
     #[serde(rename = "Keys", skip_serializing_if = "is_default")]
     pub keys: Vec<String>,
 }
 
+/// Who set the pairs that a [`KvpQuery`] asks for.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum KvpSource {
-    /// This source specifies to use the location of the key-value pairs set by
-    /// host.
+    /// The host.
     #[default]
     KvpSetByHost,
-    /// This source specifies to use the location of the key-value pairs set by
-    /// guest.
+    /// The guest.
     KvpSetByGuest,
-    /// This source specifies to use the location of the populated information
-    /// about guest's operating system.
+    /// The guest's integration service, which describes the operating system.
     GuestOSInfo,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
+/// The state of an integration service. Microsoft's reference doesn't say which
+/// query has this answer.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct IntegrationComponentStatus {
-    /// If IC is enabled on this compute system.
+    /// Whether the VM has the service.
     #[serde(rename = "IsEnabled", skip_serializing_if = "is_default")]
     pub is_enabled: Option<bool>,
 
-    /// The current state of the IC inside the VM.
+    /// How well it works.
     #[serde(rename = "State", skip_serializing_if = "is_default")]
     pub state: Option<IntegrationComponentOperationalState>,
 
-    /// Explanation for the State.
+    /// Why it works well or not.
     #[serde(rename = "Reason", skip_serializing_if = "is_default")]
     pub reason: Option<IntegrationComponentOperatingStateReason>,
 }
 
+/// How well an integration service works.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -152,6 +151,7 @@ pub enum IntegrationComponentOperationalState {
     Other(String),
 }
 
+/// Why an integration service works well or not.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

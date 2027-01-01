@@ -16,6 +16,7 @@ use winerror_rs::{Error, Result, codes};
 #[cfg(feature = "sockets")]
 use crate::Guid;
 use crate::computecore::{ComputeSystem, Operation, block_on_until};
+use crate::error::unexpected;
 use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::system::{ModifySettingRequest, PropertyQuery, PropertyType};
@@ -41,13 +42,18 @@ pub(crate) async fn properties(
 /// The ID that Hyper-V sockets have for the VM `system`.
 #[cfg(feature = "sockets")]
 pub(crate) async fn runtime_id(system: &ComputeSystem) -> Result<Guid> {
-    Ok(properties(system, None).await?.runtime_id)
+    let properties = properties(system, None).await?;
+    properties
+        .runtime_id
+        .ok_or_else(|| unexpected("Windows returned no ID for the VM's sockets"))
 }
 
 /// What `system` used so far.
 pub(crate) async fn statistics(system: &ComputeSystem) -> Result<Statistics> {
     let properties = properties(system, Some(PropertyType::Statistics)).await?;
-    Ok(properties.statistics)
+    properties
+        .statistics
+        .ok_or_else(|| unexpected("Windows returned no statistics"))
 }
 
 /// The processes in the container `system`.

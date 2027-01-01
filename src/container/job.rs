@@ -227,22 +227,22 @@ impl Job {
         let storage = self.query(JobObjectIoAttribution, storage)?;
         let (user, kernel) = (processor.TotalUserTime, processor.TotalKernelTime);
         Ok(Statistics {
-            processor: ProcessorStats {
+            processor: Some(ProcessorStats {
                 total_runtime100ns: (user + kernel) as u64,
                 runtime_user100ns: user as u64,
                 runtime_kernel100ns: kernel as u64,
-            },
-            memory: MemoryStats {
+            }),
+            memory: Some(MemoryStats {
                 memory_usage_commit_bytes: memory.job_memory,
                 memory_usage_commit_peak_bytes: memory.peak_job_memory,
                 ..MemoryStats::default()
-            },
-            storage: StorageStats {
+            }),
+            storage: Some(StorageStats {
                 read_count_normalized: storage.read.count as u64,
                 read_size_bytes: storage.read.size,
                 write_count_normalized: storage.write.count as u64,
                 write_size_bytes: storage.write.size,
-            },
+            }),
             ..Statistics::default()
         })
     }

@@ -42,6 +42,7 @@ pub struct Metrics {
 }
 
 /// The number of processes and threads.
+#[doc(alias = "PidsStat")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Pids {
@@ -56,6 +57,7 @@ pub struct Pids {
 }
 
 /// Processor time.
+#[doc(alias = "CPUStat")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Cpu {
@@ -90,6 +92,7 @@ pub struct CpuUsage {
 }
 
 /// How a limit on processor time worked.
+#[doc(alias = "Throttle")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Throttling {
@@ -107,6 +110,7 @@ pub struct Throttling {
 }
 
 /// Memory, in bytes unless it says otherwise.
+#[doc(alias = "MemoryStat")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct Memory {
@@ -118,7 +122,7 @@ pub struct Memory {
     #[serde(rename = "rss", skip_serializing_if = "is_default")]
     pub rss: u64,
 
-    /// The part of it in huge pages.
+    /// The part of it in huge pages. Only version 1 of control groups has it.
     #[serde(rename = "rss_huge", skip_serializing_if = "is_default")]
     pub rss_huge: u64,
 
@@ -134,11 +138,13 @@ pub struct Memory {
     #[serde(rename = "writeback", skip_serializing_if = "is_default")]
     pub writeback: u64,
 
-    /// How many pages were charged to the container.
+    /// How many pages were charged to the container. Only version 1 of control
+    /// groups has it.
     #[serde(rename = "pg_pg_in", skip_serializing_if = "is_default")]
     pub pg_pg_in: u64,
 
-    /// How many pages were freed again.
+    /// How many pages were freed again. Only version 1 of control groups has
+    /// it.
     #[serde(rename = "pg_pg_out", skip_serializing_if = "is_default")]
     pub pg_pg_out: u64,
 
@@ -159,7 +165,8 @@ pub struct Memory {
     pub active_anon: u64,
 
     /// Cached files that weren't used for a while. The kernel drops these
-    /// first, so tools leave them out of the memory in use.
+    /// first, so tools leave them out of the memory in use. With version 1 of
+    /// control groups, those of nested groups are missing here.
     #[serde(rename = "inactive_file", skip_serializing_if = "is_default")]
     pub inactive_file: u64,
 
@@ -171,14 +178,16 @@ pub struct Memory {
     #[serde(rename = "unevictable", skip_serializing_if = "is_default")]
     pub unevictable: u64,
 
-    /// The limit, with those of the control groups around this one.
+    /// The limit. With version 1 of control groups, the limits of the groups
+    /// around this one count too.
     #[serde(
         rename = "hierarchical_memory_limit",
         skip_serializing_if = "is_default"
     )]
     pub hierarchical_memory_limit: u64,
 
-    /// The same for memory and swap space.
+    /// The same for swap space. With version 1 of control groups, it is for
+    /// memory and swap space together.
     #[serde(rename = "hierarchical_swap_limit", skip_serializing_if = "is_default")]
     pub hierarchical_swap_limit: u64,
 
@@ -186,15 +195,20 @@ pub struct Memory {
     #[serde(rename = "usage", skip_serializing_if = "is_default")]
     pub usage: MemoryEntry,
 
-    /// The same for swap space.
+    /// The same for swap space. With version 1 of control groups, it is for
+    /// memory and swap space together, or has only zeros if the kernel doesn't
+    /// count swap space.
     #[serde(rename = "swap", skip_serializing_if = "is_default")]
     pub swap: MemoryEntry,
 
-    /// The same for what the kernel needs for the container.
+    /// The same for what the kernel needs for the container. With version 2 of
+    /// control groups, it has only the kernel's stacks, and a limit of 0
+    /// although there is none.
     #[serde(rename = "kernel", skip_serializing_if = "is_default")]
     pub kernel: MemoryEntry,
 
-    /// The same for its network buffers.
+    /// The same for its network buffers. With version 2 of control groups, it
+    /// has a limit of 0 although there is none.
     #[serde(rename = "kernel_tcp", skip_serializing_if = "is_default")]
     pub kernel_tcp: MemoryEntry,
 }
@@ -215,7 +229,8 @@ pub struct MemoryEntry {
     #[serde(rename = "max", skip_serializing_if = "is_default")]
     pub max: u64,
 
-    /// How often the limit was reached.
+    /// How often the limit was reached. Only version 1 of control groups has
+    /// it.
     #[serde(rename = "failcnt", skip_serializing_if = "is_default")]
     pub failcnt: u64,
 }
@@ -224,11 +239,12 @@ pub struct MemoryEntry {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct MemoryOomControl {
-    /// 1 if processes wait for memory instead of being killed.
+    /// 1 if processes wait for memory instead of being killed. Only version 1
+    /// of control groups has it.
     #[serde(rename = "oom_kill_disable", skip_serializing_if = "is_default")]
     pub oom_kill_disable: u64,
 
-    /// 1 if they wait for memory now.
+    /// 1 if they wait for memory now. Only version 1 of control groups has it.
     #[serde(rename = "under_oom", skip_serializing_if = "is_default")]
     pub under_oom: u64,
 
@@ -238,6 +254,7 @@ pub struct MemoryOomControl {
 }
 
 /// The huge pages of one size, in bytes.
+#[doc(alias = "HugetlbStat")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct HugePages {
@@ -254,7 +271,8 @@ pub struct HugePages {
     #[serde(rename = "max", skip_serializing_if = "is_default")]
     pub max: u64,
 
-    /// How often the limit was reached.
+    /// How often the limit was reached. Only version 1 of control groups has
+    /// it.
     #[serde(rename = "failcnt", skip_serializing_if = "is_default")]
     pub failcnt: u64,
 }

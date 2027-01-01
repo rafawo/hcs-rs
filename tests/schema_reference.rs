@@ -8,19 +8,33 @@
 
 //! Compares the schema's types with Microsoft's reference:
 //! <https://learn.microsoft.com/virtualization/api/hcs/schemareference>.
-//! `schema_reference.json` has its enums, with their names, and its structs,
-//! with each field's type and the schema version it was added in.
+//!
+//! `schema_reference.json` has the reference's enums, with their names, and its
+//! structs, with their fields and the type of each. `@` is followed by the
+//! schema version that added the name or field. `@extra` is for what the
+//! reference lacks: names of hcsshim, of older versions of the schema, and of
+//! real answers.
+//!
+//! For a new name or field, add it to that file and to the crate's type. A new
+//! type also goes to the list below.
 
 #![cfg(feature = "schema")]
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::PathBuf;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::{Map, Value, json};
+use serde_json::{Value, json};
 
-/// Checks one type, and returns what is wrong with it.
-type Check = fn(&Value) -> Result<Value, String>;
+/// A type of the reference, and the crate's type for it.
+struct Known {
+    name: &'static str,
+    path: &'static str,
+    /// Reads a document, and returns what the type writes again.
+    round_trip: fn(&Value) -> Result<Value, String>,
+}
 
 fn round_trip<T: Serialize + DeserializeOwned>(document: &Value) -> Result<Value, String> {
     let value: T = serde_json::from_value(document.clone()).map_err(|error| error.to_string())?;
@@ -29,7 +43,11 @@ fn round_trip<T: Serialize + DeserializeOwned>(document: &Value) -> Result<Value
 
 macro_rules! types {
     ($($name:literal => $type:path,)*) => {
-        const TYPES: &[(&str, Check)] = &[$(($name, round_trip::<$type>)),*];
+        const TYPES: &[Known] = &[$(Known {
+            name: $name,
+            path: stringify!($type),
+            round_trip: round_trip::<$type>,
+        }),*];
     };
 }
 
@@ -40,13 +58,18 @@ types! {
     "AttributionRecord" => hcs_rs::schema::responses::attribution::AttributionRecord,
     "BasicInformation" => hcs_rs::schema::responses::service::BasicInformation,
     "Battery" => hcs_rs::schema::virtual_machines::resources::Battery,
+    "BlackoutExitedEventDetails" => hcs_rs::schema::migration::BlackoutExitedEventDetails,
+    "CPUStat" => hcs_rs::schema::responses::control_group::Cpu,
+    "CPUUsage" => hcs_rs::schema::responses::control_group::CpuUsage,
     "CacheMode" => hcs_rs::schema::common::resources::CacheMode,
+    "CacheQueryStatsResponse" => hcs_rs::schema::responses::system::CacheQueryStatsResponse,
     "CachingMode" => hcs_rs::schema::virtual_machines::resources::storage::CachingMode,
     "Chipset" => hcs_rs::schema::virtual_machines::resources::Chipset,
     "CimMount" => hcs_rs::schema::virtual_machines::resources::CimMount,
     "CloseHandle" => hcs_rs::schema::process::CloseHandle,
     "ComPort" => hcs_rs::schema::virtual_machines::resources::ComPort,
     "CombinedLayers" => hcs_rs::schema::containers::resources::CombinedLayers,
+    "CompatibilityInfo" => hcs_rs::schema::migration::CompatibilityInfo,
     "ComputeSystem" => hcs_rs::schema::ComputeSystem,
     "ComputeSystemProperties" => hcs_rs::schema::responses::system::ComputeSystemProperties,
     "ConsoleImage" => hcs_rs::schema::responses::system::ConsoleImage,
@@ -56,13 +79,12 @@ types! {
     "ContainerCredentialGuardAddInstanceRequest" => hcs_rs::schema::containers::credential_guard::CcgAddInstanceRequest,
     "ContainerCredentialGuardHvSocketServiceConfig" => hcs_rs::schema::containers::credential_guard::CcgHvSocketServiceConfig,
     "ContainerCredentialGuardInstance" => hcs_rs::schema::containers::credential_guard::CcgInstance,
-    "ContainerCredentialGuardModifyOperation" => hcs_rs::schema::containers::credential_guard::CcgModifyOperationType,
-    "ContainerCredentialGuardOperationRequest" => hcs_rs::schema::containers::credential_guard::CcgOperationRequest,
     "ContainerCredentialGuardRemoveInstanceRequest" => hcs_rs::schema::containers::credential_guard::CcgRemoveInstanceRequest,
     "ContainerCredentialGuardState" => hcs_rs::schema::containers::credential_guard::CcgState,
     "ContainerCredentialGuardSystemInfo" => hcs_rs::schema::containers::credential_guard::CcgSystemInfo,
     "ContainerCredentialGuardTransport" => hcs_rs::schema::containers::credential_guard::CcgTransport,
     "Container_HvSocket" => hcs_rs::schema::containers::resources::HvSocket,
+    "Container_IsolationType" => hcs_rs::schema::containers::resources::IsolationType,
     "Container_Memory" => hcs_rs::schema::containers::resources::Memory,
     "Container_Processor" => hcs_rs::schema::containers::resources::Processor,
     "ContainersDef_BatchedBinding" => hcs_rs::schema::container_definition::BatchedBinding,
@@ -77,6 +99,7 @@ types! {
     "CrashReport" => hcs_rs::schema::responses::system::CrashReport,
     "CrashType" => hcs_rs::schema::options::CrashType,
     "CreateGroupOperation" => hcs_rs::schema::processors::CreateGroupOperation,
+    "DebugOptions" => hcs_rs::schema::virtual_machines::DebugOptions,
     "DeleteGroupOperation" => hcs_rs::schema::processors::DeleteGroupOperation,
     "Device" => hcs_rs::schema::device_assignment::Device,
     "DeviceCategory" => hcs_rs::schema::container_definition::DeviceCategory,
@@ -92,10 +115,13 @@ types! {
     "EventDataType" => hcs_rs::schema::responses::service::EventDataType,
     "ExitInitiator" => hcs_rs::schema::responses::attribution::ExitInitiator,
     "ExportLayerOptions" => hcs_rs::schema::options::ExportLayerOptions,
+    "FileSystemFilterType" => hcs_rs::schema::layer_management::FileSystemFilterType,
     "FilesystemIsolationMode" => hcs_rs::schema::container_definition::FilesystemIsolationMode,
     "FilesystemLayer" => hcs_rs::schema::container_definition::FilesystemLayer,
     "FilesystemNamespace" => hcs_rs::schema::container_definition::FilesystemNamespace,
     "FilesystemNestingMode" => hcs_rs::schema::container_definition::FilesystemNestingMode,
+    "FilteredPropertyQuery" => hcs_rs::schema::requests::service::FilteredPropertyQuery,
+    "FirmwareFile" => hcs_rs::schema::virtual_machines::resources::FirmwareFile,
     "FlexibleIoDevice" => hcs_rs::schema::virtual_machines::resources::vpci::FlexibleIoDevice,
     "FlexibleIoDeviceHostingModel" => hcs_rs::schema::virtual_machines::resources::vpci::FlexibleIoDeviceHostingModel,
     "GetPropertyType" => hcs_rs::schema::requests::service::PropertyType,
@@ -108,10 +134,11 @@ types! {
     "GuestModifySettingRequest" => hcs_rs::schema::requests::guest::GuestModifySettingRequest,
     "GuestOs" => hcs_rs::schema::GuestOs,
     "GuestState" => hcs_rs::schema::virtual_machines::GuestState,
+    "GuestStateFileType" => hcs_rs::schema::virtual_machines::GuestStateFileType,
     "Heartbeat" => hcs_rs::schema::virtual_machines::services::Heartbeat,
     "HostFiles" => hcs_rs::schema::container_definition::HostFiles,
-    "HostProcessorModificationRequest" => hcs_rs::schema::processors::HostProcessorModificationRequest,
     "HostedSystem" => hcs_rs::schema::HostedSystem,
+    "HugetlbStat" => hcs_rs::schema::responses::control_group::HugePages,
     "HvSocketAddress" => hcs_rs::schema::virtual_machines::resources::HvSocketAddress,
     "HvSocketServiceConfig" => hcs_rs::schema::hvsocket::HvSocketServiceConfig,
     "HvSocketSystemConfig" => hcs_rs::schema::hvsocket::HvSocketSystemConfig,
@@ -124,17 +151,21 @@ types! {
     "InterfaceClassType" => hcs_rs::schema::container_definition::InterfaceClassType,
     "InterruptModerationMode" => hcs_rs::schema::virtual_machines::resources::network::InterruptModerationMode,
     "IovSettings" => hcs_rs::schema::virtual_machines::resources::network::IovSettings,
+    "IsolationSettings" => hcs_rs::schema::virtual_machines::IsolationSettings,
+    "IsolationType" => hcs_rs::schema::virtual_machines::IsolationType,
     "JobCpu" => hcs_rs::schema::container_definition::JobCpu,
     "JobMemory" => hcs_rs::schema::container_definition::JobMemory,
     "JobNamespace" => hcs_rs::schema::container_definition::JobNamespace,
     "JobSystemRoot" => hcs_rs::schema::container_definition::JobSystemRoot,
     "JobTerminationPolicy" => hcs_rs::schema::container_definition::JobTerminationPolicy,
+    "KernelIntegration" => hcs_rs::schema::virtual_machines::resources::KernelIntegration,
     "Keyboard" => hcs_rs::schema::virtual_machines::resources::Keyboard,
     "KvpExchange" => hcs_rs::schema::virtual_machines::services::KvpExchange,
     "KvpQuery" => hcs_rs::schema::virtual_machines::services::KvpQuery,
     "KvpSource" => hcs_rs::schema::virtual_machines::services::KvpSource,
     "Layer" => hcs_rs::schema::common::resources::Layer,
     "LayerData" => hcs_rs::schema::layer_management::LayerData,
+    "Licensing" => hcs_rs::schema::virtual_machines::resources::Licensing,
     "LinuxKernelDirect" => hcs_rs::schema::virtual_machines::resources::LinuxKernelDirect,
     "LogicalProcessor" => hcs_rs::schema::processors::LogicalProcessor,
     "MappedDirectory" => hcs_rs::schema::containers::resources::MappedDirectory,
@@ -142,14 +173,31 @@ types! {
     "MappedPipePathType" => hcs_rs::schema::containers::resources::MappedPipePathType,
     "MappedVirtualDisk" => hcs_rs::schema::virtual_machines::resources::storage::MappedVirtualDisk,
     "MemoryBackingPageSize" => hcs_rs::schema::virtual_machines::resources::compute::MemoryBackingPageSize,
+    "MemoryBackingType" => hcs_rs::schema::virtual_machines::resources::compute::MemoryBackingType,
+    "MemoryEntry" => hcs_rs::schema::responses::control_group::MemoryEntry,
     "MemoryInformationForVm" => hcs_rs::schema::responses::system::MemoryInformationForVm,
+    "MemoryMigrationTransferThrottleParams" => hcs_rs::schema::migration::MemoryMigrationTransferThrottleParams,
+    "MemoryOomControl" => hcs_rs::schema::responses::control_group::MemoryOomControl,
+    "MemoryStat" => hcs_rs::schema::responses::control_group::Memory,
     "MemoryStats" => hcs_rs::schema::responses::system::MemoryStats,
+    "Metrics" => hcs_rs::schema::responses::control_group::Metrics,
+    "MigrationCancelOptions" => hcs_rs::schema::migration::MigrationCancelOptions,
+    "MigrationCompressionSettings" => hcs_rs::schema::migration::MigrationCompressionSettings,
+    "MigrationEvent" => hcs_rs::schema::migration::MigrationEvent,
+    "MigrationFinalOperation" => hcs_rs::schema::migration::MigrationFinalOperation,
+    "MigrationFinalizedOptions" => hcs_rs::schema::migration::MigrationFinalizedOptions,
+    "MigrationInitializeOptions" => hcs_rs::schema::migration::MigrationInitializeOptions,
+    "MigrationMemoryTransport" => hcs_rs::schema::migration::MigrationMemoryTransport,
+    "MigrationNetworkSettings" => hcs_rs::schema::migration::MigrationNetworkSettings,
+    "MigrationOrigin" => hcs_rs::schema::migration::MigrationOrigin,
+    "MigrationResult" => hcs_rs::schema::migration::MigrationResult,
+    "MigrationStartOptions" => hcs_rs::schema::migration::MigrationStartOptions,
+    "MigrationTransferOptions" => hcs_rs::schema::migration::MigrationTransferOptions,
     "ModificationRequest" => hcs_rs::schema::requests::service::ModificationRequest,
     "ModifyOperation" => hcs_rs::schema::process::ModifyOperation,
     "ModifyPropertyType" => hcs_rs::schema::requests::service::PropertyType,
     "ModifyRequestType" => hcs_rs::schema::requests::ModifyRequestType,
     "ModifyResourceType" => hcs_rs::schema::requests::guest::ModifyResourceType,
-    "ModifyServiceOperation" => hcs_rs::schema::processors::ModifyServiceOperation,
     "ModifySettingRequest" => hcs_rs::schema::requests::system::ModifySettingRequest,
     "MountManagerMountPoint" => hcs_rs::schema::container_definition::MountManagerMountPoint,
     "MountManagerNamespace" => hcs_rs::schema::container_definition::MountManagerNamespace,
@@ -158,10 +206,15 @@ types! {
     "NamedPipeSymlink" => hcs_rs::schema::container_definition::NamedPipeSymlink,
     "Namespace" => hcs_rs::schema::container_definition::Namespace,
     "NetworkAdapter" => hcs_rs::schema::virtual_machines::resources::network::NetworkAdapter,
+    "NetworkModifyRequest" => hcs_rs::schema::requests::guest::NetworkModifySettingRequest,
+    "NetworkModifyRequestType" => hcs_rs::schema::requests::guest::NetworkModifyRequestType,
     "NetworkNamespace" => hcs_rs::schema::container_definition::NetworkNamespace,
     "Networking" => hcs_rs::schema::containers::resources::Networking,
     "NonArchitecturalCoreSharing" => hcs_rs::schema::processors::NonArchitecturalCoreSharing,
     "NotificationType" => hcs_rs::schema::responses::system::NotificationType,
+    "Numa" => hcs_rs::schema::virtual_machines::resources::compute::Numa,
+    "NumaProcessors" => hcs_rs::schema::virtual_machines::resources::compute::NumaProcessors,
+    "NumaSetting" => hcs_rs::schema::virtual_machines::resources::compute::NumaSetting,
     "ObjectDirectory" => hcs_rs::schema::container_definition::ObjectDirectory,
     "ObjectDirectoryShadow" => hcs_rs::schema::container_definition::ObjectDirectoryShadow,
     "ObjectNamespace" => hcs_rs::schema::container_definition::ObjectNamespace,
@@ -173,6 +226,7 @@ types! {
     "OperationInfo" => hcs_rs::schema::responses::system::OperationInfo,
     "OperationNotificationInfo" => hcs_rs::schema::responses::system::OperationNotificationInfo,
     "OperationProgress" => hcs_rs::schema::responses::system::OperationProgress,
+    "OperationSystemMigrationNotificationInfo" => hcs_rs::schema::migration::OperationSystemMigrationNotificationInfo,
     "OperationType" => hcs_rs::schema::responses::system::OperationType,
     "OsLayerOptions" => hcs_rs::schema::options::OsLayerOptions,
     "OsLayerType" => hcs_rs::schema::options::OsLayerType,
@@ -182,6 +236,7 @@ types! {
     "PauseOptions" => hcs_rs::schema::options::PauseOptions,
     "PauseReason" => hcs_rs::schema::options::PauseReason,
     "PauseSuspensionLevel" => hcs_rs::schema::options::PauseSuspensionLevel,
+    "PidsStat" => hcs_rs::schema::responses::control_group::Pids,
     "Plan9" => hcs_rs::schema::virtual_machines::resources::storage::Plan9,
     "Plan9Share" => hcs_rs::schema::virtual_machines::resources::storage::Plan9Share,
     "ProcessDetails" => hcs_rs::schema::responses::system::ProcessDetails,
@@ -194,6 +249,7 @@ types! {
     "ProcessorFeatureSet" => hcs_rs::schema::processors::ProcessorFeatureSet,
     "ProcessorFeatureSetMode" => hcs_rs::schema::processors::ProcessorFeatureSetMode,
     "ProcessorLimits" => hcs_rs::schema::processors::ProcessorLimits,
+    "ProcessorRange" => hcs_rs::schema::virtual_machines::resources::compute::ProcessorRange,
     "ProcessorStats" => hcs_rs::schema::responses::system::ProcessorStats,
     "ProcessorTopology" => hcs_rs::schema::processors::ProcessorTopology,
     "Properties" => hcs_rs::schema::responses::system::Properties,
@@ -219,6 +275,7 @@ types! {
     "SaveOptions" => hcs_rs::schema::options::SaveOptions,
     "SaveType" => hcs_rs::schema::options::SaveType,
     "Scsi" => hcs_rs::schema::virtual_machines::resources::storage::Scsi,
+    "SecuritySettings" => hcs_rs::schema::virtual_machines::SecuritySettings,
     "SerialConsole" => hcs_rs::schema::virtual_machines::resources::SerialConsole,
     "ServiceProperties" => hcs_rs::schema::responses::service::ServiceProperties,
     "Service_PropertyQuery" => hcs_rs::schema::requests::service::PropertyQuery,
@@ -232,6 +289,7 @@ types! {
     "ShutdownOptions" => hcs_rs::schema::options::ShutdownOptions,
     "ShutdownType" => hcs_rs::schema::options::ShutdownType,
     "SignalProcessOptions" => hcs_rs::schema::options::SignalProcessOptions,
+    "StartOptions" => hcs_rs::schema::migration::StartOptions,
     "State" => hcs_rs::schema::responses::system::State,
     "StateOverride" => hcs_rs::schema::virtual_machines::resources::StateOverride,
     "Statistics" => hcs_rs::schema::responses::system::Statistics,
@@ -250,6 +308,7 @@ types! {
     "SystemType" => hcs_rs::schema::responses::system::SystemType,
     "System_PropertyQuery" => hcs_rs::schema::requests::system::PropertyQuery,
     "System_PropertyType" => hcs_rs::schema::requests::system::PropertyType,
+    "Throttle" => hcs_rs::schema::responses::control_group::Throttling,
     "TimeZoneInformation" => hcs_rs::schema::virtual_machines::resources::TimeZoneInformation,
     "Timesync" => hcs_rs::schema::virtual_machines::services::Timesync,
     "Topology" => hcs_rs::schema::virtual_machines::resources::compute::Topology,
@@ -275,6 +334,7 @@ types! {
     "VirtualPMemMapping" => hcs_rs::schema::virtual_machines::resources::storage::VirtualPMemMapping,
     "VirtualPciDevice" => hcs_rs::schema::virtual_machines::resources::vpci::VirtualPciDevice,
     "VirtualPciFunction" => hcs_rs::schema::virtual_machines::resources::vpci::VirtualPciFunction,
+    "VirtualSlitType" => hcs_rs::schema::virtual_machines::resources::compute::VirtualSlitType,
     "VirtualSmb" => hcs_rs::schema::virtual_machines::resources::storage::VirtualSmb,
     "VirtualSmbShare" => hcs_rs::schema::virtual_machines::resources::storage::VirtualSmbShare,
     "VirtualSmbShareOptions" => hcs_rs::schema::virtual_machines::resources::storage::VirtualSmbShareOptions,
@@ -289,214 +349,366 @@ types! {
     "XsaveProcessorFeature" => hcs_rs::schema::processors::XsaveProcessorFeature,
 }
 
-/// Fields that the samples leave out.
-const LEFT_OUT: &[(&str, &str)] = &[
-    // HCS uses it only in memory: it is a handle.
-    ("RegistryLayer", "fileaccesstoken"),
-    // A registry value has one of these; the crate has an enum for them.
-    ("RegistryValue", "StringValue"),
-    ("RegistryValue", "DWordValue"),
-    ("RegistryValue", "QWordValue"),
+/// Requests whose operation and its details are one enum in the crate. They
+/// have tests of their own.
+const OPERATIONS: &[&str] = &[
+    "ContainerCredentialGuardModifyOperation",
+    "ContainerCredentialGuardOperationRequest",
+    "HostProcessorModificationRequest",
+    "ModifyServiceOperation",
+    "hcs_rs::schema::containers::credential_guard::CcgOperationRequest",
+    "hcs_rs::schema::processors::HostProcessorModificationRequest",
 ];
 
-const CREDENTIAL_GUARD_DETAILS: (&str, &str) = (
-    "ContainerCredentialGuardOperationRequest",
-    "OperationDetails",
-);
+/// A field that the crate leaves out: a handle, which HCS uses only in memory.
+const LEFT_OUT: (&str, &str) = ("RegistryLayer", "fileaccesstoken");
 
-struct Reference(Map<String, Value>);
+/// Newer flags and numbers whose `false` or zero isn't written. It means the
+/// same as nothing, for hcsshim too.
+const ZERO_IS_NOTHING: &[(&str, &str)] = &[
+    ("Uefi", "StopOnBootFailure"),
+    ("VirtualMachine_Memory", "EnableColdDiscardHint"),
+    ("VirtualMachine_Processor", "EnablePerfmonIpt"),
+    ("VirtualMachine_Processor", "EnablePerfmonLbr"),
+    ("VirtualMachine_Processor", "EnablePerfmonPebs"),
+    ("VirtualMachine_Processor", "EnablePerfmonPmu"),
+    ("VirtualPMemDevice", "SizeBytes"),
+];
+
+/// A name that no enum has. They keep it, and never leave it out as their
+/// default.
+const UNKNOWN: &str = "FromTheFuture";
+
+/// A name of an enum, which has no type, or a field of a struct.
+struct Entry<'a> {
+    name: &'a str,
+    kind: &'a str,
+    version: &'a str,
+}
+
+impl Entry<'_> {
+    /// The minor version. What the reference lacks is newer than all others.
+    fn minor(&self) -> u32 {
+        self.version
+            .strip_prefix("2.")
+            .map_or(u32::MAX, |minor| minor.parse().unwrap())
+    }
+}
+
+struct Reference(BTreeMap<String, BTreeMap<String, String>>);
 
 impl Reference {
     fn load() -> Self {
         Self(serde_json::from_str(include_str!("schema_reference.json")).unwrap())
     }
 
-    /// Whether a field of type `kind` has structs that can nest without end.
-    fn nests(&self, kind: &str) -> bool {
-        ["ObjectDirectory", "RegistryMakeKey"]
+    fn entries(&self, name: &str) -> Vec<Entry<'_>> {
+        self.0[name]
             .iter()
-            .any(|name| kind == format!("<{name}> array"))
+            .filter(|(field, _)| (name, field.as_str()) != LEFT_OUT)
+            .map(|(name, entry)| {
+                let (kind, version) = entry.split_once('@').unwrap();
+                let kind = kind.trim();
+                Entry {
+                    name,
+                    kind,
+                    version,
+                }
+            })
+            .collect()
     }
 
-    /// A value of the reference's type `kind`: a field's type or a struct's
-    /// name. Structs have all their fields, down to `depth` levels.
-    fn sample(&self, kind: &str, depth: usize) -> Value {
-        if let Some(item) = kind
-            .strip_prefix('<')
-            .and_then(|kind| kind.strip_suffix("> array"))
-        {
-            // `<uint16, 2>` is an array of two.
-            return match item.strip_suffix(", 2") {
-                Some(item) => json!([self.sample(item, depth), self.sample(item, depth)]),
-                None => json!([self.sample(item, depth)]),
-            };
+    fn is_enum(&self, name: &str) -> bool {
+        let entries = self.entries(name);
+        entries.first().is_some_and(|entry| entry.kind.is_empty())
+    }
+
+    /// The crate's type for the reference's type `kind`, and a value of it with
+    /// all its fields.
+    fn example(&self, kind: &str) -> (String, Value) {
+        if kind == "<uint16, 2> array" {
+            return ("[u16; 2]".to_owned(), json!([1, 2]));
         }
-        if let Some(entry) = kind
-            .strip_prefix("Map<")
-            .and_then(|kind| kind.strip_suffix('>'))
-        {
+        let list = kind.strip_prefix('<');
+        if let Some(item) = list.and_then(|kind| kind.strip_suffix("> array")) {
+            let (item_type, item) = self.example(item);
+            return (format!("Vec<{item_type}>"), json!([item]));
+        }
+        let map = kind.strip_prefix("Map<");
+        if let Some(entry) = map.and_then(|kind| kind.strip_suffix('>')) {
             let (key, value) = entry.split_once(", ").unwrap();
-            let key = match self.sample(key, depth) {
-                Value::String(key) => key,
-                key => key.to_string(),
-            };
-            return json!({ key: self.sample(value, depth) });
+            let (key_type, key) = self.example(key);
+            let (value_type, value) = self.example(value);
+            // Keys are texts in JSON.
+            let key = key.as_str().map_or(key.to_string(), str::to_owned);
+            return (
+                format!("BTreeMap<{key_type},{value_type}>"),
+                json!({ key: value }),
+            );
         }
-        match kind {
-            "bool" => json!(true),
-            "string" => json!("text"),
-            "MacAddress" => json!("00-15-5D-52-C0-00"),
-            "ByteArray" | "NullableByteArray" => json!("AQID"),
-            "string_binary" => json!("010203"),
-            "Guid" => json!("db20fa3e-c476-447f-94a5-51b8322c4c4f"),
-            "DateTime" => json!("2024-05-06T07:08:09.123Z"),
-            "Any" => json!({ "Any": [1, "two"] }),
-            "uint8" => json!(u8::MAX),
-            "uint16" => json!(u16::MAX),
-            "uint32" => json!(u32::MAX),
-            "uint64" => json!(u64::MAX),
-            "int32" => json!(i32::MIN),
-            "int64" => json!(i64::MAX),
-            _ => match &self.0[kind] {
-                Value::Array(names) => names.last().unwrap().clone(),
-                Value::Object(fields) => fields
-                    .iter()
-                    .filter(|(field, _)| !LEFT_OUT.contains(&(kind, field)))
-                    .filter(|(_, kind)| depth > 0 || !self.nests(field_type(kind)))
-                    .map(|(field, field_kind)| {
-                        // The crate has a type for these details.
-                        if (kind, field.as_str()) == CREDENTIAL_GUARD_DETAILS {
-                            return (field.clone(), json!({ "Id": "text" }));
-                        }
-                        let depth = depth.saturating_sub(1);
-                        (field.clone(), self.sample(field_type(field_kind), depth))
-                    })
-                    .collect(),
-                other => panic!("{kind}: {other}"),
-            },
+        let (rust, value) = match kind {
+            "bool" => ("bool", json!(true)),
+            "uint8" => ("u8", json!(u8::MAX)),
+            "uint16" => ("u16", json!(u16::MAX)),
+            "uint32" => ("u32", json!(u32::MAX)),
+            "uint64" => ("u64", json!(u64::MAX)),
+            "int32" => ("i32", json!(i32::MIN)),
+            "int64" => ("i64", json!(i64::MAX)),
+            "double" => ("f64", json!(0.5)),
+            "string" => ("String", json!("text")),
+            "MacAddress" => ("String", json!("00-15-5D-52-C0-00")),
+            "Guid" => ("Guid", json!("db20fa3e-c476-447f-94a5-51b8322c4c4f")),
+            "DateTime" => ("DateTime<Utc>", json!("2024-05-06T07:08:09.123Z")),
+            "ByteArray" | "NullableByteArray" => ("Vec<u8>", json!("AQID")),
+            "string_binary" => ("Vec<u8>", json!("010203")),
+            "Any" => ("Value", json!({ "Any": [1, "two"] })),
+            _ => {
+                let known = TYPES.iter().find(|known| known.name == kind).unwrap();
+                let rust = known.path.rsplit("::").next().unwrap();
+                if self.is_enum(kind) {
+                    (rust, json!(UNKNOWN))
+                } else {
+                    let mut fields = self.entries(kind);
+                    // Some types contain themselves.
+                    fields.retain(|field| field.kind != format!("<{kind}> array"));
+                    // It has one of its fields, so it is an enum in the crate.
+                    if kind == "AttributionRecord" {
+                        fields.truncate(1);
+                    }
+                    let example =
+                        |field: &Entry| (field.name.to_owned(), self.example(field.kind).1);
+                    (rust, fields.iter().map(example).collect())
+                }
+            }
+        };
+        (rust.to_owned(), value)
+    }
+}
+
+/// The name, the type without `Option`, and the version of an entry. The
+/// version is empty for what came with 2.0 or 2.1.
+type Declaration = (String, String, String);
+
+/// What the types in `src/schema` declare, by path. Only the source has the
+/// documentation, and names beyond the reference.
+fn source() -> BTreeMap<String, BTreeSet<Declaration>> {
+    let mut types = BTreeMap::new();
+    let schema = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/src/schema"));
+    let mut folders = vec![("hcs_rs::schema".to_owned(), schema)];
+    while let Some((module, folder)) = folders.pop() {
+        for entry in fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            let module = match path.file_stem().unwrap().to_str().unwrap() {
+                "mod" => module.clone(),
+                name => format!("{module}::{name}"),
+            };
+            if path.is_dir() {
+                folders.push((module, path));
+            } else {
+                read_types(module, &fs::read_to_string(path).unwrap(), &mut types);
+            }
+        }
+    }
+    types
+}
+
+/// Reads the types of one file, as rustfmt formats it.
+fn read_types(mut module: String, text: &str, types: &mut BTreeMap<String, BTreeSet<Declaration>>) {
+    let (mut module_docs, mut type_docs, mut docs) = (String::new(), String::new(), String::new());
+    let mut json_name = None;
+    let mut current = None;
+    let lines = text.lines().map(str::trim);
+    for line in lines.take_while(|line| *line != "#[cfg(test)]") {
+        let mut words = line.split_whitespace();
+        if let Some(text) = line.strip_prefix("//!") {
+            module_docs += text;
+        } else if let Some(text) = line.strip_prefix("///") {
+            docs += text;
+        } else if line.is_empty() {
+            docs.clear();
+        } else if let Some((_, name)) = line.split_once("rename = \"") {
+            json_name = name.split('"').next();
+        } else if line.starts_with("pub mod ") && line.ends_with('{') {
+            module = format!("{module}::{}", words.nth(2).unwrap());
+        } else if line.starts_with("pub struct ") || line.starts_with("pub enum ") {
+            let path = format!("{module}::{}", words.nth(2).unwrap());
+            let declarations = types.entry(path).or_default();
+            current = line.ends_with('{').then_some(declarations);
+            type_docs = std::mem::take(&mut docs);
+        } else if line == "}" {
+            current = None;
+        } else if let Some(declarations) = &mut current {
+            let declaration = line.strip_prefix("pub ").unwrap_or(line);
+            let is_variant = line.starts_with(char::is_uppercase);
+            if declaration == line && !is_variant {
+                continue; // an attribute
+            }
+            let declaration = declaration
+                .strip_suffix(',')
+                .unwrap_or_else(|| panic!("{line}: import the type, so that this fits a line"));
+            let end = if is_variant { '(' } else { ':' };
+            let (name, kind) = declaration.split_once(end).unwrap_or((declaration, ""));
+            let kind = without_paths(kind.trim_end_matches(')'));
+            let inner = kind.strip_prefix("Option<");
+            let kind = inner
+                .and_then(|kind| kind.strip_suffix('>'))
+                .unwrap_or(&kind);
+            let version = [&docs, &type_docs, &module_docs]
+                .into_iter()
+                .find_map(|docs| documented_version(docs))
+                .unwrap_or_default();
+            let declaration = (
+                described_name(name, json_name.take().unwrap_or(name)),
+                kind.to_owned(),
+                version.to_owned(),
+            );
+            // `Other` is for the names that the crate doesn't know.
+            if name != "Other" {
+                declarations.insert(declaration);
+            }
+            docs.clear();
         }
     }
 }
 
-/// The type in `"type @version"`.
-fn field_type(field: &Value) -> &str {
-    field.as_str().unwrap().split_once(" @").unwrap().0
+/// The name in JSON, and that in Rust if it isn't the same.
+fn described_name(rust: &str, json: &str) -> String {
+    let plain = |name: &str| name.replace('_', "").to_lowercase();
+    if plain(rust) == plain(json) || (plain(json) == "type" && rust.ends_with("_type")) {
+        json.to_owned()
+    } else {
+        format!("{json} as {rust}")
+    }
+}
+
+/// `Vec<C>` for `Vec<a::b::C>`.
+fn without_paths(kind: &str) -> String {
+    kind.split_inclusive(['<', ',', '>'])
+        .map(|part| part.rsplit("::").next().unwrap().trim())
+        .collect()
+}
+
+/// The version that the documentation `docs` names, if it does.
+fn documented_version(docs: &str) -> Option<&str> {
+    if docs.contains("Not in Microsoft's reference") {
+        return Some("extra");
+    }
+    let (_, version) = docs.split_once("Added in schema ")?;
+    version.split_whitespace().next()?.strip_suffix('.')
+}
+
+/// Serde ignores fields that a type lacks, and reads wrong names of an enum as
+/// `Other`. So this compares the source.
+#[test]
+fn declarations_are_those_of_the_reference() {
+    let reference = Reference::load();
+    let mut source = source();
+    let mut problems = Vec::new();
+    for name in reference.0.keys() {
+        if !TYPES.iter().any(|known| known.name == name) && !OPERATIONS.contains(&name.as_str()) {
+            problems.push(format!("{name} isn't in the list of types"));
+        }
+    }
+    let paths: BTreeSet<_> = TYPES.iter().map(|known| known.path).collect();
+    for path in paths {
+        // A type of the crate can stand for several of the reference.
+        let names = TYPES.iter().filter(|known| known.path == path);
+        let expected: BTreeSet<_> = names
+            .flat_map(|known| {
+                reference.entries(known.name).into_iter().map(|entry| {
+                    let kind = match (known.name, entry.kind) {
+                        (_, "") => String::new(),
+                        // These are never negative.
+                        ("Container_Processor", "int64") => "u64".to_owned(),
+                        // hcsshim says that HCS doesn't write them well.
+                        ("EventData", "string") => "Value".to_owned(),
+                        (_, kind) => reference.example(kind).0,
+                    };
+                    let version = if entry.minor() > 1 { entry.version } else { "" };
+                    (entry.name.to_owned(), kind, version.to_owned())
+                })
+            })
+            .collect();
+        let found = source.remove(path).unwrap_or_default();
+        for (name, kind, version) in expected.difference(&found) {
+            problems.push(format!(
+                "{path} lacks {name}, type {kind:?}, version {version:?}"
+            ));
+        }
+        for (name, kind, version) in found.difference(&expected) {
+            problems.push(format!(
+                "{path} has {name}, type {kind:?}, version {version:?}"
+            ));
+        }
+    }
+    for path in source.keys() {
+        if !OPERATIONS.contains(&path.as_str()) {
+            problems.push(format!("{path} isn't in the list of types"));
+        }
+    }
+    assert!(
+        problems.is_empty(),
+        "The types differ from schema_reference.json. Correct their names, types and \
+         documentation (\"Added in schema 2.4.\", \"Not in Microsoft's reference.\" for \
+         \"extra\", neither for 2.0 and 2.1), or add to the file what it lacks.\n{problems:#?}"
+    );
 }
 
 #[test]
-fn every_type_and_field_of_the_reference_round_trips() {
+fn every_name_and_field_round_trips() {
     let reference = Reference::load();
-    let mut problems = Vec::new();
-    let known: BTreeSet<_> = TYPES.iter().map(|(name, _)| *name).collect();
-    for name in reference.0.keys() {
-        if !known.contains(name.as_str()) {
-            problems.push(format!("{name}: missing"));
-        }
-    }
-    for &(name, check) in TYPES {
-        let Value::Object(fields) = &reference.0[name] else {
-            for value in reference.0[name].as_array().unwrap() {
-                match check(value) {
-                    Ok(back) if back == *value => {}
-                    other => problems.push(format!("{name}: {value} became {other:?}")),
-                }
+    for known in TYPES {
+        let entries = reference.entries(known.name);
+        if reference.is_enum(known.name) {
+            for name in entries.iter().map(|entry| entry.name).chain([UNKNOWN]) {
+                let name = json!(name);
+                assert_eq!((known.round_trip)(&name), Ok(name), "{}", known.name);
             }
             continue;
-        };
-        let Value::Object(document) = reference.sample(name, 2) else {
-            unreachable!()
-        };
-        match check(&Value::Object(document.clone())) {
-            Ok(Value::Object(back)) => {
-                for field in fields.keys() {
-                    if document.get(field) != back.get(field) {
-                        problems.push(format!(
-                            "{name}.{field}: {:?} became {:?}",
-                            document.get(field),
-                            back.get(field)
-                        ));
-                    }
-                }
-            }
-            other => problems.push(format!("{name}: {other:?}")),
+        }
+        for field in entries {
+            let (_, value) = reference.example(field.kind);
+            let back = (known.round_trip)(&json!({ field.name: value }))
+                .unwrap_or_else(|error| panic!("{}.{}: {error}", known.name, field.name));
+            assert_eq!(back[field.name], value, "{}.{}", known.name, field.name);
         }
     }
-    assert!(problems.is_empty(), "{:#?}", problems);
 }
 
+/// HCS refuses a document with a field that it doesn't know. So a field that
+/// came after its type is written only if the caller sets it. Then it is also
+/// written if it is zero, unless that means nothing.
 #[test]
-fn every_field_can_be_missing() {
+fn newer_fields_are_written_if_they_are_set() {
     let reference = Reference::load();
-    for &(name, check) in TYPES {
-        // An addition without credentials would be read as a removal.
-        let needs_a_field = name == "ContainerCredentialGuardAddInstanceRequest";
-        if reference.0[name].is_object() && !needs_a_field {
-            let read = check(&json!({}));
-            assert!(read.is_ok(), "{name}: {read:?}");
+    for known in TYPES {
+        // The statistics of a Linux container are only read.
+        if reference.is_enum(known.name) || known.path.contains("::control_group::") {
+            continue;
+        }
+        let empty = (known.round_trip)(&json!({})).unwrap();
+        let mut fields = reference.entries(known.name);
+        let oldest = fields.iter().map(Entry::minor).min();
+        fields.retain(|field| field.minor() > 1);
+        for field in fields {
+            let place = (known.name, field.name);
+            assert!(
+                Some(field.minor()) == oldest || empty.get(field.name).is_none(),
+                "{place:?} is written although it isn't set: make it an Option that is left out \
+                 with skip_serializing_if"
+            );
+            let zero = match reference.example(field.kind).1 {
+                Value::Bool(_) => json!(false),
+                Value::Number(_) => json!(0),
+                _ => continue,
+            };
+            let back = (known.round_trip)(&json!({ field.name: zero })).unwrap();
+            assert_eq!(
+                back.get(field.name).is_none(),
+                ZERO_IS_NOTHING.contains(&place),
+                "{place:?} isn't written if it is false or 0: make it an Option, or add it to \
+                 ZERO_IS_NOTHING"
+            );
         }
     }
-}
-
-#[test]
-fn names_this_version_does_not_know_are_kept() {
-    let reference = Reference::load();
-    let name = json!("FromTheFuture");
-    for &(kind, check) in TYPES {
-        if reference.0[kind].is_array() {
-            assert_eq!(check(&name), Ok(name.clone()), "{kind}");
-        }
-    }
-}
-
-#[test]
-fn fields_that_only_hcsshim_has_round_trip() {
-    let id = "db20fa3e-c476-447f-94a5-51b8322c4c4f";
-    let container = json!({
-        "IsolationType": "HostProcess",
-        "Storage": { "Path": "C:\\scratch", "PrivilegedContainerRootPath": "C:\\root" },
-    });
-    let machine = json!({
-        "Chipset": { "FirmwareFile": { "Parameters": "AQID" } },
-        "ComputeTopology": { "Memory": { "SizeInMB": 512 }, "Processor": { "Count": 2 } },
-        "ResourcePartitionId": id,
-    });
-    let properties = json!({
-        "Id": "a container",
-        "SystemType": "Container",
-        "SystemGUID": id,
-        "LCOWMetrics": {
-            "pids": { "current": 2, "limit": 100 },
-            "cpu": {
-                "usage": { "total": 30, "kernel": 10, "user": 20, "per_cpu": [10, 20] },
-                "throttling": { "periods": 3, "throttled_periods": 1, "throttled_time": 5 },
-            },
-            "memory": {
-                "rss": 4096,
-                "usage": { "limit": 65536, "usage": 8192, "max": 16384, "failcnt": 1 },
-            },
-            "memory_oom_control": { "oom_kill": 1 },
-            "hugetlb": [{ "pagesize": "2MB", "usage": 2097152 }],
-        },
-    });
-
-    let read = round_trip::<hcs_rs::schema::Container>(&container);
-    assert_eq!(read, Ok(container));
-    let read = round_trip::<hcs_rs::schema::VirtualMachine>(&machine);
-    assert_eq!(read, Ok(machine));
-    let read = round_trip::<hcs_rs::schema::responses::system::Properties>(&properties);
-    assert_eq!(read, Ok(properties));
-}
-
-#[test]
-fn a_value_that_is_set_is_written_even_if_it_is_zero() {
-    use hcs_rs::schema::processors::ProcessorLimits;
-
-    let limits = ProcessorLimits {
-        reservation: Some(0),
-        ..ProcessorLimits::default()
-    };
-    assert_eq!(
-        serde_json::to_value(limits).unwrap(),
-        json!({ "Reservation": 0 })
-    );
 }

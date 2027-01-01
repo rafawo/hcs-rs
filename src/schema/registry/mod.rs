@@ -48,31 +48,11 @@ pub enum RegistryValueType {
     DWord,
     /// A 64-bit number (`REG_QWORD`).
     QWord,
-    /// The type in [`RegistryValue::custom_type`].
+    /// The type whose number is in [`RegistryValue::custom_type`].
     CustomType,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
-}
-
-impl std::default::Default for RegistryValueData {
-    fn default() -> Self {
-        RegistryValueData::StringValue(String::new())
-    }
-}
-
-/// The data of a registry value. Its type says which one to use.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
-pub enum RegistryValueData {
-    /// Text, for the three text types.
-    StringValue(String),
-    /// Bytes.
-    #[serde(with = "crate::schema::utils::base64_text")]
-    BinaryValue(Vec<u8>),
-    /// A 32-bit number.
-    DWordValue(u32),
-    /// A 64-bit number.
-    QWordValue(u64),
 }
 
 /// A registry key.
@@ -92,7 +72,7 @@ pub struct RegistryKey {
     pub volatile: bool,
 }
 
-/// A registry value.
+/// A registry value. Its data is in the field that goes with `value_type`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct RegistryValue {
@@ -108,12 +88,27 @@ pub struct RegistryValue {
     #[serde(rename = "Type")]
     pub value_type: RegistryValueType,
 
-    /// Its data.
-    #[serde(flatten, skip_serializing_if = "is_default")]
-    pub value_data: Option<RegistryValueData>,
+    /// The data of a `String`, an `ExpandedString` or a `MultiString`.
+    #[serde(rename = "StringValue", skip_serializing_if = "is_default")]
+    pub string_value: Option<String>,
 
-    /// Only used if RegistryValueType is CustomType
-    /// The data is in BinaryValue
+    /// The data of a `Binary` or a `CustomType`.
+    #[serde(
+        rename = "BinaryValue",
+        skip_serializing_if = "is_default",
+        with = "crate::schema::utils::optional_base64_text"
+    )]
+    pub binary_value: Option<Vec<u8>>,
+
+    /// The data of a `DWord`.
+    #[serde(rename = "DWordValue", skip_serializing_if = "is_default")]
+    pub dword_value: Option<u32>,
+
+    /// The data of a `QWord`.
+    #[serde(rename = "QWordValue", skip_serializing_if = "is_default")]
+    pub qword_value: Option<u64>,
+
+    /// The number of the type, for a `CustomType`.
     #[serde(rename = "CustomType", skip_serializing_if = "is_default")]
     pub custom_type: Option<u32>,
 }
@@ -134,134 +129,80 @@ pub struct RegistryChanges {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::{from_value, json, to_value};
 
-    fn get_sample_regkey() -> RegistryKey {
-        RegistryKey {
-            hive: RegistryHive::Software,
-            name: String::from("RegistryName"),
-            volatile: false,
+    #[test]
+    fn each_type_has_its_data() {
+        let of_type = |value_type| RegistryValue {
+            key: RegistryKey {
+                hive: RegistryHive::Software,
+                name: "Example".to_owned(),
+                volatile: false,
+            },
+            name: "Setting".to_owned(),
+            value_type,
+            ..RegistryValue::default()
+        };
+        let text = RegistryValue {
+            string_value: Some("text".to_owned()),
+            ..of_type(RegistryValueType::String)
+        };
+        let binary = RegistryValue {
+            binary_value: Some(vec![1, 2, 3, 4]),
+            ..of_type(RegistryValueType::Binary)
+        };
+        let dword = RegistryValue {
+            dword_value: Some(0),
+            ..of_type(RegistryValueType::DWord)
+        };
+        let qword = RegistryValue {
+            qword_value: Some(u64::MAX),
+            ..of_type(RegistryValueType::QWord)
+        };
+        let custom = RegistryValue {
+            binary_value: Some(vec![]),
+            custom_type: Some(5),
+            ..of_type(RegistryValueType::CustomType)
+        };
+        for (value, data) in [
+            (of_type(RegistryValueType::None), json!({ "Type": "None" })),
+            (text, json!({ "Type": "String", "StringValue": "text" })),
+            (
+                binary,
+                json!({ "Type": "Binary", "BinaryValue": "AQIDBA==" }),
+            ),
+            (dword, json!({ "Type": "DWord", "DWordValue": 0 })),
+            (qword, json!({ "Type": "QWord", "QWordValue": u64::MAX })),
+            (
+                custom,
+                json!({ "Type": "CustomType", "BinaryValue": "", "CustomType": 5 }),
+            ),
+        ] {
+            let mut document = data;
+            document["Key"] = json!({ "Hive": "Software", "Name": "Example" });
+            document["Name"] = json!("Setting");
+            assert_eq!(to_value(&value).unwrap(), document);
+            assert_eq!(from_value::<RegistryValue>(document).unwrap(), value);
         }
     }
 
+    /// The value would be written without its data otherwise.
     #[test]
-    fn registry_value_none() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::None,
-                value_data: None,
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"None"}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_string() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::String,
-                value_data: Some(RegistryValueData::StringValue(String::from("string_val"))),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"String","StringValue":"string_val"}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_expanded_string() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::ExpandedString,
-                value_data: Some(RegistryValueData::StringValue(String::from("string_val"))),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"ExpandedString","StringValue":"string_val"}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_multi_string() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::MultiString,
-                value_data: Some(RegistryValueData::StringValue(String::from(
-                    "string_val1\0string_val2"
-                ))),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"MultiString","StringValue":"string_val1\u0000string_val2"}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_binary() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::Binary,
-                value_data: Some(RegistryValueData::BinaryValue(vec![1, 2, 3, 4])),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"Binary","BinaryValue":"AQIDBA=="}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_dword() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::DWord,
-                value_data: Some(RegistryValueData::DWordValue(56)),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"DWord","DWordValue":56}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_qword() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::QWord,
-                value_data: Some(RegistryValueData::QWordValue(5665)),
-                custom_type: None,
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"QWord","QWordValue":5665}"#
-        )
-    }
-
-    #[test]
-    fn registry_value_custom() {
-        assert_eq!(
-            &serde_json::to_string(&RegistryValue {
-                key: get_sample_regkey(),
-                name: String::from("OtherRegistryName"),
-                value_type: RegistryValueType::CustomType,
-                value_data: Some(RegistryValueData::BinaryValue(vec![1, 2, 3, 4, 5])),
-                custom_type: Some(5),
-            })
-            .unwrap(),
-            r#"{"Key":{"Hive":"Software","Name":"RegistryName"},"Name":"OtherRegistryName","Type":"CustomType","BinaryValue":"AQIDBAU=","CustomType":5}"#
-        )
+    fn data_of_the_wrong_type_is_an_error() {
+        for data in [
+            json!({ "StringValue": 1 }),
+            json!({ "BinaryValue": "AQI" }),
+            json!({ "DWordValue": "1" }),
+            json!({ "DWordValue": -1 }),
+            json!({ "DWordValue": 1u64 << 32 }),
+            json!({ "QWordValue": 1.0 }),
+        ] {
+            let read = from_value::<RegistryValue>(data.clone());
+            assert!(read.is_err(), "{data}: {read:?}");
+        }
+        // A null doesn't hide the data.
+        let value: RegistryValue =
+            from_value(json!({ "BinaryValue": null, "DWordValue": 1 })).unwrap();
+        assert_eq!(value.dword_value, Some(1));
     }
 }

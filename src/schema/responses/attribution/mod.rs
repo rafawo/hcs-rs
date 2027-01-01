@@ -12,48 +12,36 @@ use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-/// One cause of an exit or failure. Exactly one field is set.
+/// One cause of an exit or failure.
 /// Added in schema 2.4.
-#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(default)]
-pub struct AttributionRecord {
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum AttributionRecord {
     /// The VM's worker process ended.
-    #[serde(rename = "WorkerExit", skip_serializing_if = "is_default")]
-    pub worker_exit: Option<WorkerExit>,
-
+    WorkerExit(WorkerExit),
     /// The guest crashed.
-    #[serde(rename = "GuestCrash", skip_serializing_if = "is_default")]
-    pub guest_crash: Option<GuestCrash>,
-
+    GuestCrash(GuestCrash),
     /// The guest had a triple fault.
-    #[serde(rename = "TripleFault", skip_serializing_if = "is_default")]
-    pub triple_fault: Option<TripleFault>,
-
+    TripleFault(TripleFault),
     /// The host sent the VM a non-maskable interrupt.
-    #[serde(
-        rename = "InjectNonMaskableInterrupt",
-        skip_serializing_if = "is_default"
-    )]
-    pub inject_non_maskable_interrupt: Option<InjectNonMaskableInterrupt>,
-
+    InjectNonMaskableInterrupt(InjectNonMaskableInterrupt),
     /// An operation failed.
-    #[serde(rename = "OperationFailure", skip_serializing_if = "is_default")]
-    pub operation_failure: Option<OperationFailure>,
-
+    OperationFailure(OperationFailure),
     /// The system stopped.
-    #[serde(rename = "SystemExit", skip_serializing_if = "is_default")]
-    pub system_exit: Option<SystemExit>,
-
+    SystemExit(SystemExit),
     /// A virtual device failed.
-    #[serde(rename = "VirtualDeviceFailure", skip_serializing_if = "is_default")]
-    pub virtual_device_failure: Option<VirtualDeviceFailure>,
+    VirtualDeviceFailure(VirtualDeviceFailure),
+    /// A record that this version of the crate doesn't know.
+    #[serde(untagged)]
+    Other(serde_json::Value),
 }
 
+/// The end of a VM's worker process.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WorkerExit {
-    /// Exit code of the virtual machine worker process.
+    /// Its exit code.
     #[serde(rename = "ExitCode", skip_serializing_if = "is_default")]
     pub exit_code: Option<u32>,
 
@@ -70,6 +58,7 @@ pub struct WorkerExit {
     pub initiator: Option<ExitInitiator>,
 }
 
+/// How a VM's worker process ended.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -77,25 +66,28 @@ pub enum WorkerExitType {
     /// Not known.
     #[default]
     None,
-    /// VM Failed to initialize.
+    /// The VM couldn't be set up.
     InitializationFailed,
-    /// VM shutdown after complete stop.
+    /// The VM stopped.
     Stopped,
-    /// VM shutdown after complete save.
+    /// The VM was saved.
     Saved,
-    /// VM reset and the VM was configured to stop on reset.
+    /// The VM reset, and has
+    /// [`stop_on_reset`](crate::schema::VirtualMachine::stop_on_reset).
     StoppedOnReset,
-    /// VM worker process exited unexpectedly.
+    /// The process ended unexpectedly.
     UnexpectedStop,
-    /// VM exit after failing to reset.
+    /// The VM couldn't reset.
     ResetFailed,
-    /// VM stopped because of an unrecoverable error (e.g., storage failure).
+    /// The VM couldn't go on, for example because its disk failed.
     UnrecoverableError,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
+/// What made a VM's worker process end. The names are for people to read:
+/// Microsoft advises programs against relying on them.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
@@ -132,13 +124,16 @@ pub enum WorkerExitDetail {
     MigrateFailure,
     CannotReferenceVm,
     MgotUnregister,
-    /// deprecated; use FastSavePreservePartitionWithHandleTransfer.
+    /// Replaced by
+    /// [`FastSavePreservePartitionWithHandleTransfer`](Self::FastSavePreservePartitionWithHandleTransfer).
     /// Added in schema 2.5.
     FastSavePreservePartitionHandleTransferStorage,
-    /// deprecated; see above.
+    /// Replaced by
+    /// [`FastSavePreservePartitionWithHandleTransfer`](Self::FastSavePreservePartitionWithHandleTransfer).
     /// Added in schema 2.5.
     FastSavePreservePartitionHandleTransferNetworking,
-    /// deprecated; see above.
+    /// Replaced by
+    /// [`FastSavePreservePartitionWithHandleTransfer`](Self::FastSavePreservePartitionWithHandleTransfer).
     /// Added in schema 2.5.
     FastSavePreservePartitionHandleTransferStorageAndNetworking,
     /// Added in schema 2.5.
@@ -152,6 +147,7 @@ pub enum WorkerExitDetail {
     Other(String),
 }
 
+/// Who stopped something.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -159,29 +155,30 @@ pub enum ExitInitiator {
     /// Not known.
     #[default]
     None,
-    /// Initiated by the guest OS (e.g. guest OS shutdown).
+    /// The guest, for example because it shut down.
     GuestOS,
-    /// Initiated by the management client.
+    /// The program that manages the VM.
     Client,
-    /// Initiated internally (e.g. due to an error) by the virtual machine or
-    /// HCS.
+    /// The VM or HCS, for example after an error.
     Internal,
-    /// Initiator is unknown, e.g. a process was terminated or crashed.
+    /// HCS doesn't know, for example because a process crashed.
     Unknown,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
+/// A crash of the guest.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct GuestCrash {
-    /// Crash parameters as reported by the guest.
+    /// What the guest reported.
     #[serde(rename = "CrashParameters", skip_serializing_if = "is_default")]
     pub crash_parameters: Vec<u64>,
 }
 
+/// A triple fault of the guest.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -191,13 +188,14 @@ pub struct TripleFault {
     pub error_type: Option<u64>,
 }
 
-/// A non-maskable interrupt (NMI) was injected by the host management client or
-/// another tool.
-/// Added in schema 2.4. It has no fields.
+/// A non-maskable interrupt (NMI) that a program on the host sent to the guest.
+/// It has no fields.
+/// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct InjectNonMaskableInterrupt {}
 
+/// A call that failed.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -207,6 +205,7 @@ pub struct OperationFailure {
     pub detail: Option<OperationFailureDetail>,
 }
 
+/// What HCS was doing when a call failed.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]
@@ -237,7 +236,7 @@ pub enum OperationFailureDetail {
     Modify,
     /// `HcsCrashComputeSystem`.
     Crash,
-    /// A guest OS crash occurred during an HCS API call.
+    /// The guest crashed during a call.
     GuestCrash,
     LifecycleNotify,
     /// `HcsCreateProcess`.
@@ -259,6 +258,7 @@ pub enum OperationFailureDetail {
     Other(String),
 }
 
+/// The end of a compute system.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -272,6 +272,7 @@ pub struct SystemExit {
     pub initiator: Option<ExitInitiator>,
 }
 
+/// Why a compute system stopped.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -279,24 +280,24 @@ pub enum SystemExitDetail {
     /// Not known.
     #[default]
     Invalid,
-    /// A non-recoverable error occurred during an HCS API call.
+    /// A call failed in a way from which the system couldn't recover.
     HcsApiFatalError,
-    /// Forced exit due to stopping the vmcompute service.
+    /// The HCS service stopped.
     ServiceStop,
-    /// If the initiator is `ExitInitiator::Client`, the exit is due to
-    /// `HcsShutdownComputeSystem`. If the initiator is
-    /// `ExitInitiator::GuestOS`, the exit was initiated by the guest OS.
+    /// It shut down: because of `HcsShutdownComputeSystem` if the initiator is
+    /// [`Client`](ExitInitiator::Client), and by itself if it is
+    /// [`GuestOS`](ExitInitiator::GuestOS).
     Shutdown,
-    /// Forced exit due to `HcsTerminateComputeSystem`.
+    /// `HcsTerminateComputeSystem` stopped it.
     Terminate,
-    /// The system exited unexpectedly, other attribution records may provide
-    /// more information.
+    /// It wasn't expected. Other records may say more.
     UnexpectedExit,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
+/// A failure of a VM's virtual device.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -305,19 +306,21 @@ pub struct VirtualDeviceFailure {
     #[serde(rename = "Detail", skip_serializing_if = "is_default")]
     pub detail: Option<VirtualDeviceFailureDetail>,
 
-    /// Friendly name of the virtual device.
+    /// The device's name.
     #[serde(rename = "Name", skip_serializing_if = "is_default")]
     pub name: Option<String>,
 
-    /// Id of the virtual device.
+    /// Its ID.
     #[serde(rename = "DeviceId", skip_serializing_if = "is_default")]
     pub device_id: Option<Guid>,
 
-    /// Instance Id of the virtual device.
+    /// The ID of this instance of it.
     #[serde(rename = "InstanceId", skip_serializing_if = "is_default")]
     pub instance_id: Option<Guid>,
 }
 
+/// What a virtual device was doing when it failed. The names are for people to
+/// read: Microsoft advises programs against relying on them.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[allow(missing_docs, reason = "Microsoft documents only the names")]

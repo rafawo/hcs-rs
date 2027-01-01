@@ -126,6 +126,7 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 - Confidential VMs (`utility_vm::confidential`).
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
+- Booting a VM from a disk (`UefiBootEntry`), and binary values in a container definition (`RegistryMakeValue::data_binary`).
 
 These wrap functions of Windows that no test calls: `Operation::add_resource`, `submit_wer_report`, and `ComputeSystem::cancel_live_migration`, which Windows Server 2025 doesn't have yet.
 
@@ -166,7 +167,13 @@ Breaking changes:
 - Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `VirtualPMemDevice`'s `ReadOnly`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
 - IDs in the schema are `hcs_rs::Guid`. `GuidSerde` and the rest of `schema::utils` are gone.
 - The schema's enums have `Other(String)`, for names that this version doesn't know, and are `#[non_exhaustive]`. Its structs have more fields: end a literal with `..Default::default()`.
-- `QoSCapabilities::processor_qo_s_supported` is `processor_qos_supported`.
+- Renamed in the schema: `QoSCapabilities::processor_qo_s_supported` is `processor_qos_supported`, `SaveOptions::saved_state_filepath` is `save_state_file_path`, `OsLayerOptions::oslayer_type` is `os_layer_type`, and `WindowsCrashReporting::dump_filename` is `dump_file_name`.
+- What an answer of HCS can lack is an `Option`: `state`, `runtime_id`, `memory` and `statistics` of `Properties`, and the parts of `Statistics`. So are the two IDs of a `NetworkAdapter`, because older versions of Windows refuse a document with an `InstanceId`.
+- `RegistryValue` has a field for each kind of data, such as `dword_value`, instead of `RegistryValueData`. Binary data is bytes.
+- `CcgOperationRequest` is an enum of the operations with their details. `CcgModifyOperation` and `CcgModifyOperationType` are gone.
+- The schema's maps are `BTreeMap`s, so the same document always has the same text.
+- `EventData::value` is any JSON, `NetworkModifySettingRequest::adapter_id` is a `String`, and `DebugOptions::bugcheck_saved_state_file_name` is an `Option`.
+- `LaunchOptions`, `ProcessDump` and the module `guest_state` are gone from the schema. Nothing took them.
 
 The wrappers:
 
@@ -179,7 +186,8 @@ The wrappers:
 
 The documents:
 
-- The schema covers versions 2.0 to 2.6 and builds on every OS. A test compares every type and field with Microsoft's reference. New fields are `Option`, so that a zero or `false` that you set is written.
+- The schema covers versions 2.0 to 2.6 and builds on every OS. A test compares every type, field, name and version with Microsoft's reference. Newer flags and numbers are `Option`s, so that a zero or `false` that you set is written.
+- The documentation of each call links to the types of its documents, and finds the types by Microsoft's names too.
 - Reading a document no longer fails when a field is missing, or when it has a name that only a newer Windows knows.
 - `netschema` has HCN's documents: networks, endpoints, namespaces, load balancers and policies.
 

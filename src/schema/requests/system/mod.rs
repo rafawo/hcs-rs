@@ -11,8 +11,9 @@
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// A change to a running compute system.
+/// A change to a running compute system, for `ComputeSystem::modify`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ModifySettingRequest {
@@ -30,13 +31,13 @@ pub struct ModifySettingRequest {
     pub settings: serde_json::Value,
 
     /// A change for the agent in the VM to make too: a
-    /// [`GuestModifySettingRequest`](crate::schema::requests::guest::GuestModifySettingRequest)
-    /// for Windows.
+    /// [`GuestModifySettingRequest`](crate::schema::requests::guest::GuestModifySettingRequest).
     #[serde(rename = "GuestRequest", skip_serializing_if = "is_default")]
     pub guest_request: serde_json::Value,
 }
 
 /// A property of a compute system.
+#[doc(alias = "System_PropertyType")]
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum PropertyType {
@@ -55,6 +56,10 @@ pub enum PropertyType {
     SharedMemoryRegion,
     /// The connection to the agent in a VM.
     GuestConnection,
+    /// The state of a VM's heartbeat service.
+    /// [`Properties`](schema::responses::system::Properties) doesn't have the
+    /// answer. Not in Microsoft's reference.
+    ICHeartbeatStatus,
     /// The ID that Hyper-V sockets have for a Windows container. Not in
     /// Microsoft's reference.
     SystemGUID,
@@ -63,7 +68,11 @@ pub enum PropertyType {
     Other(String),
 }
 
-/// Asks for properties of a compute system.
+/// Asks for properties of a compute system, with `ComputeSystem::properties`.
+/// The answer is a [`Properties`](schema::responses::system::Properties).
+/// Without any property, it has the system's ID, owner and state, and a VM's
+/// runtime ID.
+#[doc(alias = "System_PropertyQuery")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct PropertyQuery {
@@ -71,16 +80,16 @@ pub struct PropertyQuery {
     #[serde(rename = "PropertyTypes", skip_serializing_if = "is_default")]
     pub property_types: Vec<PropertyType>,
 
-    /// This is a new property request object, introduced in version 2.5, which
-    /// takes the names of the properties and their associated query objects if
-    /// needed.
+    /// Newer properties, by name. The value is the document of the property's
+    /// query, or `null` if it needs none. The answers are in
+    /// [`Properties::property_responses`](schema::responses::system::Properties::property_responses).
     /// Added in schema 2.5.
     #[serde(rename = "Queries", skip_serializing_if = "is_default")]
-    pub queries: std::collections::HashMap<String, serde_json::Value>,
+    pub queries: BTreeMap<String, serde_json::Value>,
 }
 
-/// Which compute systems to list: those that match one value of each list
-/// that has any.
+/// Which compute systems `ComputeSystem::enumerate` lists: those that match one
+/// value of each list that has any.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct SystemQuery {
@@ -101,15 +110,19 @@ pub struct SystemQuery {
     pub owners: Vec<String>,
 }
 
+/// Asks for a picture of a VM's screen, as a
+/// [`ConsoleImage`](schema::responses::system::ConsoleImage). It belongs in the
+/// [`queries`](PropertyQuery::queries) of a `PropertyQuery`, but Microsoft's
+/// reference doesn't say under which name.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ConsoleImageQuery {
-    /// Requested width of the resulting image.
+    /// The width that the picture should have.
     #[serde(rename = "Width", skip_serializing_if = "is_default")]
     pub width: Option<u16>,
 
-    /// Requested height of the resulting image.
+    /// The height that the picture should have.
     #[serde(rename = "Height", skip_serializing_if = "is_default")]
     pub height: Option<u16>,
 

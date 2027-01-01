@@ -13,8 +13,10 @@ use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::fmt;
 
 /// How a container reaches its credential guard.
+#[doc(alias = "ContainerCredentialGuardTransport")]
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum CcgTransport {
@@ -31,10 +33,11 @@ pub enum CcgTransport {
 
 /// A container's credential guard, which the service returned when the
 /// instance was added.
-#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[doc(alias = "ContainerCredentialGuardState")]
+#[derive(Default, Deserialize, Serialize, Clone, PartialEq)]
 #[serde(default)]
 pub struct CcgState {
-    /// The secret that proves who the container is.
+    /// The secret that proves who the container is. `Debug` leaves it out.
     #[serde(rename = "Cookie", with = "crate::schema::utils::hex_text")]
     pub cookie: Vec<u8>,
 
@@ -51,7 +54,19 @@ pub struct CcgState {
     pub credential_spec: String,
 }
 
+/// Debug output gets into logs, where the cookie mustn't be.
+impl fmt::Debug for CcgState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CcgState")
+            .field("rpc_endpoint", &self.rpc_endpoint)
+            .field("transport", &self.transport)
+            .field("credential_spec", &self.credential_spec)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The Hyper-V socket of a credential guard.
+#[doc(alias = "ContainerCredentialGuardHvSocketServiceConfig")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CcgHvSocketServiceConfig {
@@ -65,6 +80,7 @@ pub struct CcgHvSocketServiceConfig {
 }
 
 /// A credential guard that runs on the host.
+#[doc(alias = "ContainerCredentialGuardInstance")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CcgInstance {
@@ -82,6 +98,7 @@ pub struct CcgInstance {
 }
 
 /// The credential guards on the host.
+#[doc(alias = "ContainerCredentialGuardSystemInfo")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CcgSystemInfo {
@@ -91,24 +108,25 @@ pub struct CcgSystemInfo {
 }
 
 /// Adds a credential guard.
+#[doc(alias = "ContainerCredentialGuardAddInstanceRequest")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(default)]
 pub struct CcgAddInstanceRequest {
     /// An ID for it, usually the container's.
-    #[serde(rename = "Id", default)]
+    #[serde(rename = "Id")]
     pub id: String,
 
     /// The credential specification, a JSON document in a string.
-    // It can't be missing: that's how `CcgModifyOperation` tells this from a
-    // `CcgRemoveInstanceRequest`.
     #[serde(rename = "CredentialSpec")]
     pub credential_spec: String,
 
     /// How the container will reach it.
-    #[serde(rename = "Transport", default)]
+    #[serde(rename = "Transport")]
     pub transport: CcgTransport,
 }
 
 /// Removes a credential guard.
+#[doc(alias = "ContainerCredentialGuardRemoveInstanceRequest")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CcgRemoveInstanceRequest {
@@ -117,48 +135,18 @@ pub struct CcgRemoveInstanceRequest {
     pub id: String,
 }
 
-/// What a [`CcgOperationRequest`] does.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
-#[non_exhaustive]
-pub enum CcgModifyOperationType {
-    /// Adds a credential guard.
-    #[default]
-    AddInstance,
-    /// Removes a credential guard.
-    RemoveInstance,
-    /// A name that this version of the crate doesn't know.
-    #[serde(untagged)]
-    Other(String),
-}
-
-impl std::default::Default for CcgModifyOperation {
-    fn default() -> Self {
-        CcgModifyOperation::AddInstance(CcgAddInstanceRequest::default())
-    }
-}
-
-/// The details of a [`CcgOperationRequest`].
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(untagged)]
-pub enum CcgModifyOperation {
-    /// The credential guard to add.
-    AddInstance(CcgAddInstanceRequest),
-    /// The credential guard to remove.
-    RemoveInstance(CcgRemoveInstanceRequest),
-}
-
 /// Adds or removes a credential guard, as the settings of a
 /// [`ModificationRequest`](crate::schema::requests::service::ModificationRequest).
-#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(default)]
-pub struct CcgOperationRequest {
-    /// What to do.
-    #[serde(rename = "Operation")]
-    pub operation: CcgModifyOperationType,
-
-    /// The matching details.
-    #[serde(rename = "OperationDetails")]
-    pub operation_details: CcgModifyOperation,
+#[doc(alias = "ContainerCredentialGuardModifyOperation")]
+#[doc(alias = "ContainerCredentialGuardOperationRequest")]
+#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
+#[serde(tag = "Operation", content = "OperationDetails")]
+#[non_exhaustive]
+pub enum CcgOperationRequest {
+    /// Adds a credential guard.
+    AddInstance(CcgAddInstanceRequest),
+    /// Removes a credential guard.
+    RemoveInstance(CcgRemoveInstanceRequest),
 }
 
 #[cfg(test)]
@@ -167,32 +155,54 @@ mod tests {
 
     #[test]
     fn ccg_state() {
+        let state = CcgState {
+            cookie: vec![
+                0x01, 0x00, 0x00, 0x00, 0x5B, 0x00, 0x0A, 0x00, 0x8A, 0xEC, 0xE8, 0x0E, 0x37, 0x30,
+                0xCA, 0x44, 0x84, 0x05, 0xFC, 0x42, 0x56, 0x7C, 0xED, 0xC4,
+            ],
+            rpc_endpoint: String::from("rpc_endpoint"),
+            transport: CcgTransport::LRPC,
+            credential_spec: String::from("some_spec"),
+        };
         assert_eq!(
-            &serde_json::to_string(&CcgState {
-                cookie: vec![
-                    0x01, 0x00, 0x00, 0x00, 0x5B, 0x00, 0x0A, 0x00, 0x8A, 0xEC, 0xE8, 0x0E, 0x37,
-                    0x30, 0xCA, 0x44, 0x84, 0x05, 0xFC, 0x42, 0x56, 0x7C, 0xED, 0xC4
-                ],
-                rpc_endpoint: String::from("rpc_endpoint"),
-                transport: CcgTransport::LRPC,
-                credential_spec: String::from("some_spec"),
-            })
-            .unwrap(),
+            serde_json::to_string(&state).unwrap(),
             r#"{"Cookie":"010000005b000a008aece80e3730ca448405fc42567cedc4","RpcEndpoint":"rpc_endpoint","Transport":"LRPC","CredentialSpec":"some_spec"}"#
-        )
+        );
+        assert_eq!(
+            format!("{state:?}"),
+            r#"CcgState { rpc_endpoint: "rpc_endpoint", transport: LRPC, credential_spec: "some_spec", .. }"#
+        );
     }
 
     #[test]
-    fn ccg_request() {
-        assert_eq!(
-            &serde_json::to_string(&CcgOperationRequest {
-                operation: CcgModifyOperationType::RemoveInstance,
-                operation_details: CcgModifyOperation::RemoveInstance(CcgRemoveInstanceRequest {
-                    id: String::from("some ID"),
+    fn an_operation_is_written_with_its_details() {
+        for (request, text) in [
+            (
+                CcgOperationRequest::AddInstance(CcgAddInstanceRequest {
+                    id: "c1".to_owned(),
+                    credential_spec: "{}".to_owned(),
+                    transport: CcgTransport::HvSocket,
                 }),
-            })
-            .unwrap(),
-            r#"{"Operation":"RemoveInstance","OperationDetails":{"Id":"some ID"}}"#
-        );
+                r#"{"Operation":"AddInstance","OperationDetails":{"Id":"c1","CredentialSpec":"{}","Transport":"HvSocket"}}"#,
+            ),
+            (
+                CcgOperationRequest::RemoveInstance(CcgRemoveInstanceRequest {
+                    id: "c1".to_owned(),
+                }),
+                r#"{"Operation":"RemoveInstance","OperationDetails":{"Id":"c1"}}"#,
+            ),
+        ] {
+            assert_eq!(serde_json::to_string(&request).unwrap(), text);
+            assert_eq!(
+                serde_json::from_str::<CcgOperationRequest>(text).unwrap(),
+                request
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_operation_is_an_error() {
+        let text = r#"{"Operation":"RenewInstance","OperationDetails":{"Id":"c1"}}"#;
+        assert!(serde_json::from_str::<CcgOperationRequest>(text).is_err());
     }
 }

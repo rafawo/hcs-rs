@@ -13,8 +13,8 @@ use winerror_rs::Result;
 use super::service;
 use crate::error::unexpected;
 use crate::schema::containers::credential_guard::{
-    CcgAddInstanceRequest, CcgInstance, CcgModifyOperation, CcgModifyOperationType,
-    CcgOperationRequest, CcgRemoveInstanceRequest, CcgSystemInfo, CcgTransport,
+    CcgAddInstanceRequest, CcgInstance, CcgOperationRequest, CcgRemoveInstanceRequest,
+    CcgSystemInfo, CcgTransport,
 };
 use crate::schema::requests::service::PropertyType;
 
@@ -27,12 +27,8 @@ pub(super) struct CredentialGuard {
     id: Option<String>,
 }
 
-fn modify(operation: CcgModifyOperationType, details: CcgModifyOperation) -> Result<()> {
-    let request = CcgOperationRequest {
-        operation,
-        operation_details: details,
-    };
-    service::modify(PropertyType::ContainerCredentialGuard, &request)
+fn modify(request: &CcgOperationRequest) -> Result<()> {
+    service::modify(PropertyType::ContainerCredentialGuard, request)
 }
 
 impl CredentialGuard {
@@ -48,10 +44,7 @@ impl CredentialGuard {
             credential_spec: credential_spec.to_owned(),
             transport,
         };
-        modify(
-            CcgModifyOperationType::AddInstance,
-            CcgModifyOperation::AddInstance(request),
-        )?;
+        modify(&CcgOperationRequest::AddInstance(request))?;
         let guard = Self {
             id: Some(id.to_owned()),
         };
@@ -67,10 +60,9 @@ impl CredentialGuard {
         let Some(id) = self.id.take() else {
             return Ok(());
         };
-        modify(
-            CcgModifyOperationType::RemoveInstance,
-            CcgModifyOperation::RemoveInstance(CcgRemoveInstanceRequest { id }),
-        )
+        modify(&CcgOperationRequest::RemoveInstance(
+            CcgRemoveInstanceRequest { id },
+        ))
     }
 
     pub(super) fn close(mut self) -> Result<()> {

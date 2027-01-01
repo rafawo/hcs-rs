@@ -31,8 +31,8 @@ pub(crate) const GENERIC_ALL: u32 = 0x1000_0000;
 ///
 /// Every call takes and returns JSON documents from the
 /// [HCS schema](https://learn.microsoft.com/virtualization/api/hcs/schemareference),
-/// as text. With the `schema` feature, build them with
-/// [`crate::schema`] and `serde_json`.
+/// as text. With the `schema` feature, build and read them with the types of
+/// [`crate::schema`] that each call names, and `serde_json`.
 ///
 /// # Closing the last handle
 ///
@@ -102,8 +102,9 @@ macro_rules! options_call {
 pub(crate) use options_call;
 
 impl ComputeSystem {
-    /// Creates a compute system with `id` from a `ComputeSystem` document.
-    /// Blocks until the system is created; it isn't started yet.
+    /// Creates a compute system with `id` from a
+    /// [`ComputeSystem`](crate::schema::ComputeSystem) document. Blocks until
+    /// the system is created; it isn't started yet.
     ///
     /// It gets the default security descriptor, and the handle has all access.
     /// For others, call `HcsCreateComputeSystem` yourself and pass the handle
@@ -240,8 +241,10 @@ impl ComputeSystem {
     }
 
     /// Lists the compute systems the caller can see, as a JSON array of
-    /// `Properties` documents. `query` is a `SystemQuery` document; `None`
-    /// lists them all.
+    /// [`Properties`](crate::schema::responses::system::Properties) documents.
+    /// `query` is a
+    /// [`SystemQuery`](crate::schema::requests::system::SystemQuery) document;
+    /// `None` lists them all.
     pub fn enumerate(query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
         Self::enumerate_with(&operation, query)?;
@@ -306,7 +309,9 @@ impl ComputeSystem {
     }
 
     options_call!(
-        /// Starts the compute system.
+        /// Starts the compute system. `options` is a
+        /// [`StartOptions`](crate::schema::options::StartOptions) document,
+        /// which only the destination of a live migration needs.
         start,
         start_with,
         start_async,
@@ -319,6 +324,10 @@ impl ComputeSystem {
         /// programs need, without a limit. To have one, start the call with
         /// `shutdown_with` and a new operation, which can be dropped at once,
         /// and then [`wait_for_exit`](Self::wait_for_exit).
+        ///
+        /// `options` is a
+        /// [`ShutdownOptions`](crate::schema::options::ShutdownOptions)
+        /// document.
         shutdown,
         shutdown_with,
         shutdown_async,
@@ -326,7 +335,8 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Stops the compute system at once.
+        /// Stops the compute system at once. The schema has no options for
+        /// this.
         terminate,
         terminate_with,
         terminate_async,
@@ -334,7 +344,8 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Pauses the compute system. `options` is a `PauseOptions` document.
+        /// Pauses the compute system. `options` is a
+        /// [`PauseOptions`](crate::schema::options::PauseOptions) document.
         pause,
         pause_with,
         pause_async,
@@ -342,7 +353,8 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Resumes a paused compute system.
+        /// Resumes a paused compute system. The schema has no options for
+        /// this.
         resume,
         resume_with,
         resume_async,
@@ -350,8 +362,8 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Saves the compute system's state. `options` is a `SaveOptions`
-        /// document.
+        /// Saves the compute system's state. `options` is a
+        /// [`SaveOptions`](crate::schema::options::SaveOptions) document.
         save,
         save_with,
         save_async,
@@ -360,7 +372,8 @@ impl ComputeSystem {
     );
     options_call!(
         /// Crashes the guest, for a crash dump. `options` is a
-        /// `CrashOptions` document. Added in Windows Server 2022.
+        /// [`CrashOptions`](crate::schema::options::CrashOptions) document.
+        /// Added in Windows Server 2022.
         crash,
         crash_with,
         crash_async,
@@ -376,8 +389,9 @@ impl ComputeSystem {
 
     options_call!(
         /// Prepares a running VM to migrate to another host. `options` is a
-        /// `MigrationInitializeOptions` document. Not in Microsoft's
-        /// reference. Windows Server 2025 has it, Windows Server 2022 doesn't.
+        /// [`MigrationInitializeOptions`](crate::schema::migration::MigrationInitializeOptions)
+        /// document. Not in Microsoft's reference. Windows Server 2025 has it,
+        /// Windows Server 2022 doesn't.
         initialize_live_migration_on_source,
         initialize_live_migration_on_source_with,
         initialize_live_migration_on_source_async,
@@ -386,7 +400,8 @@ impl ComputeSystem {
     );
 
     /// Starts the source's side of a live migration over `connection`, the
-    /// connection to the other host. `options` is a `MigrationStartOptions`
+    /// connection to the other host. `options` is a
+    /// [`MigrationStartOptions`](crate::schema::migration::MigrationStartOptions)
     /// document. Not in Microsoft's reference. Windows Server 2025 has it,
     /// Windows Server 2022 doesn't.
     ///
@@ -438,9 +453,10 @@ impl ComputeSystem {
 
     options_call!(
         /// Sends or receives the VM's memory, on either side of a live
-        /// migration. `options` is a `MigrationTransferOptions` document.
-        /// Not in Microsoft's reference. Windows Server 2025 has it, Windows
-        /// Server 2022 doesn't.
+        /// migration. `options` is a
+        /// [`MigrationTransferOptions`](crate::schema::migration::MigrationTransferOptions)
+        /// document. Not in Microsoft's reference. Windows Server 2025 has it,
+        /// Windows Server 2022 doesn't.
         start_live_migration_transfer,
         start_live_migration_transfer_with,
         start_live_migration_transfer_async,
@@ -449,9 +465,10 @@ impl ComputeSystem {
     );
     options_call!(
         /// Ends a live migration, by resuming or stopping the VM on this
-        /// side. `options` is a `MigrationFinalizedOptions` document. Not in
-        /// Microsoft's reference. Windows Server 2025 has it, Windows Server
-        /// 2022 doesn't.
+        /// side. `options` is a
+        /// [`MigrationFinalizedOptions`](crate::schema::migration::MigrationFinalizedOptions)
+        /// document. Not in Microsoft's reference. Windows Server 2025 has it,
+        /// Windows Server 2022 doesn't.
         finalize_live_migration,
         finalize_live_migration_with,
         finalize_live_migration_async,
@@ -459,7 +476,8 @@ impl ComputeSystem {
         handle
     );
     options_call!(
-        /// Cancels a live migration. `options` is a `MigrationCancelOptions`
+        /// Cancels a live migration. `options` is a
+        /// [`MigrationCancelOptions`](crate::schema::migration::MigrationCancelOptions)
         /// document. Not in Microsoft's reference. **Not tested**, as not even
         /// Windows Server 2025 has it.
         cancel_live_migration,
@@ -469,9 +487,11 @@ impl ComputeSystem {
         handle
     );
 
-    /// The compute system's properties, as a `Properties` document.
-    /// `query` is a `System_PropertyQuery` document; `None` returns the
-    /// basic properties.
+    /// The compute system's properties, as a
+    /// [`Properties`](crate::schema::responses::system::Properties) document.
+    /// `query` is a
+    /// [`PropertyQuery`](crate::schema::requests::system::PropertyQuery)
+    /// document; `None` returns the basic properties.
     pub fn properties(&self, query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
         self.properties_with(&operation, query)?;
@@ -484,8 +504,8 @@ impl ComputeSystem {
         OperationFuture::start(|operation| self.properties_with(operation, query))?.await
     }
 
-    /// Starts a property query on `operation`; its result is the
-    /// `Properties` document.
+    /// Starts a property query on `operation`; its result is what
+    /// [`properties`](Self::properties) returns.
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::optional(query)?;
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
@@ -494,7 +514,8 @@ impl ComputeSystem {
         })
     }
 
-    /// Changes the running compute system with a `ModifySettingRequest`
+    /// Changes the running compute system with a
+    /// [`ModifySettingRequest`](crate::schema::requests::system::ModifySettingRequest)
     /// document. Blocks until the change is made.
     pub fn modify(&self, configuration: &str) -> Result<()> {
         let operation = Operation::new()?;
@@ -528,9 +549,10 @@ impl ComputeSystem {
     }
 
     /// Waits for the compute system to stop, forever if `timeout` is
-    /// `None`, and returns its `SystemExitStatus` document. It fails with
-    /// `HCS_E_OPERATION_TIMEOUT` if the timeout passes first. Added in
-    /// Windows Server 2022.
+    /// `None`, and returns its
+    /// [`SystemExitStatus`](crate::schema::responses::system::SystemExitStatus)
+    /// document. It fails with `HCS_E_OPERATION_TIMEOUT` if the timeout passes
+    /// first. Added in Windows Server 2022.
     pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS
@@ -541,13 +563,15 @@ impl ComputeSystem {
         waited(check_with_document(hresult, &document))
     }
 
-    /// Resolves when the compute system stops, to its `SystemExitStatus`
+    /// Resolves when the compute system stops, to its
+    /// [`SystemExitStatus`](crate::schema::responses::system::SystemExitStatus)
     /// document. Works on every supported Windows. Any number of tasks can
     /// wait, before or after the exit.
     ///
     /// On Windows Server 2019, if the system stopped before the first wait
-    /// on this value, the result is its `Properties` document instead, or
-    /// empty if it doesn't have that any more.
+    /// on this value, the result is its
+    /// [`Properties`](crate::schema::responses::system::Properties) document
+    /// instead, or empty if it doesn't have that any more.
     ///
     /// To also use [`set_callback`](Self::set_callback) with options, call
     /// that first.
@@ -598,7 +622,8 @@ impl ComputeSystem {
             })
     }
 
-    /// Starts a process in the compute system from a `ProcessParameters`
+    /// Starts a process in the compute system from a
+    /// [`ProcessParameters`](crate::schema::process::ProcessParameters)
     /// document, and waits until it has started.
     pub fn create_process(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
         let operation = Operation::new()?;

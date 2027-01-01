@@ -16,19 +16,27 @@
 //!
 //! Reading a document gives fields that it leaves out their default value.
 //! Names that this version of the crate doesn't know are kept in the `Other`
-//! variant of an enum, which also writes them.
+//! variant of an enum, which also writes them. Fields that it doesn't know are
+//! lost. To change a document and keep them, read it as a
+//! [`serde_json::Value`].
 //!
-//! End structs with `..Default::default()`, as below: new versions of the
-//! schema add fields.
+//! A new version of the crate can add fields, and variants for names that were
+//! `Other` before. So end structs with `..Default::default()`, and patterns
+//! with `..`, even if they have all the fields that there are today. Clippy
+//! warns about such a struct unless you allow it, as this example does:
 //!
 //! ```
 //! use hcs_rs::schema::{ComputeSystem, Container, GuestOs, Version};
 //!
+//! #[allow(clippy::needless_update, reason = "GuestOs can get more fields")]
 //! let system = ComputeSystem {
 //!     owner: "example".to_owned(),
 //!     schema_version: Version::schema_version_rs5(),
 //!     container: Some(Container {
-//!         guest_os: GuestOs { hostname: "web".to_owned() },
+//!         guest_os: GuestOs {
+//!             hostname: "web".to_owned(),
+//!             ..GuestOs::default()
+//!         },
 //!         ..Container::default()
 //!     }),
 //!     should_terminate_on_last_handle_closed: true,
@@ -61,8 +69,11 @@ use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-/// A schema version. A minor version has everything that the smaller ones
-/// have. Major versions don't mix.
+/// A schema version. A minor version has everything that the smaller ones have.
+/// Major versions don't mix.
+///
+/// [`VirtualMachine::version`] has this type too, but is the version of the
+/// VM's virtual hardware. The default, 2.1, only makes sense for a schema.
 #[derive(Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Version {
     /// The major version.
@@ -167,8 +178,8 @@ pub struct Container {
     #[serde(rename = "AssignedDevices", skip_serializing_if = "is_default")]
     pub assigned_devices: Vec<device_assignment::Device>,
 
-    /// Optional list of container device extensions to use during device
-    /// assignment scenarios.
+    /// Extensions for its `assigned_devices`: what else of the host the
+    /// container needs to use them.
     /// Added in schema 2.3.
     #[serde(
         rename = "AdditionalDeviceNamespace",
@@ -224,16 +235,15 @@ pub struct VirtualMachine {
     #[serde(rename = "GuestConnection", skip_serializing_if = "is_default")]
     pub guest_connection: Option<virtual_machines::GuestConnection>,
 
-    /// The virtual machine's version that defines which virtual device's
-    /// features and which virtual machine features the virtual machine
-    /// supports. If a version isn't specified, the latest version will be
-    /// used.
+    /// The version of the VM's virtual hardware, such as 12.0, which decides
+    /// which features it has. Without one, the VM gets the newest that the host
+    /// has. Set both numbers: the default of [`Version`] is the version of a
+    /// schema.
     /// Added in schema 2.5.
     #[serde(rename = "Version", skip_serializing_if = "is_default")]
     pub version: Option<Version>,
 
-    /// An object that configures the different guest services the virtual
-    /// machine will support. Most of these are Windows specific.
+    /// The integration services of the VM. Most of them need a Windows guest.
     /// Added in schema 2.5.
     #[serde(rename = "Services", skip_serializing_if = "is_default")]
     pub services: Option<virtual_machines::services::Services>,
@@ -248,7 +258,7 @@ pub struct VirtualMachine {
     #[serde(rename = "SecuritySettings", skip_serializing_if = "is_default")]
     pub security_settings: Option<virtual_machines::SecuritySettings>,
 
-    /// Not in Microsoft's reference.
+    /// How to find problems of the VM. Not in Microsoft's reference.
     #[serde(rename = "DebugOptions", skip_serializing_if = "is_default")]
     pub debug_options: Option<virtual_machines::DebugOptions>,
 
@@ -259,8 +269,8 @@ pub struct VirtualMachine {
     pub resource_partition_id: Option<Guid>,
 }
 
-/// A new compute system: one of `container`, `virtual_machine` and
-/// `hosted_system`.
+/// A new compute system, for `computecore::ComputeSystem::create`: one of
+/// `container`, `virtual_machine` and `hosted_system`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ComputeSystem {

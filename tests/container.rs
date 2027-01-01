@@ -109,8 +109,8 @@ fn runs_commands() {
 
     let statistics = container.statistics().unwrap();
     println!("{statistics:#?}");
-    assert!(statistics.processor.total_runtime100ns > 0);
-    assert!(statistics.memory.memory_usage_commit_bytes > 0);
+    assert!(statistics.processor.unwrap().total_runtime100ns > 0);
+    assert!(statistics.memory.unwrap().memory_usage_commit_bytes > 0);
     let processes = container.processes().unwrap();
     println!("{processes:#?}");
     let started = |name: &str| {

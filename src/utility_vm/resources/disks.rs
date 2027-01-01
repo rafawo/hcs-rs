@@ -9,7 +9,7 @@
 //! Disks on a VM's SCSI controllers, layers in its virtual persistent memory,
 //! and the file systems of containers, which are made of them.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
@@ -75,7 +75,7 @@ pub(super) struct Disks {
 }
 
 impl Disks {
-    pub(super) fn new(scsi: &HashMap<String, Scsi>) -> Self {
+    pub(super) fn new(scsi: &BTreeMap<String, Scsi>) -> Self {
         let mut disks = Self {
             controllers: Vec::new(),
             used: BTreeSet::new(),
@@ -489,10 +489,10 @@ mod tests {
     #[test]
     fn disks_go_where_they_are_asked_to() {
         let own_disk = Scsi {
-            attachments: HashMap::from([(0, Attachment::default())]),
+            attachments: BTreeMap::from([(0, Attachment::default())]),
             ..Scsi::default()
         };
-        let mut disks = Disks::new(&HashMap::from([
+        let mut disks = Disks::new(&BTreeMap::from([
             (SCSI_CONTROLLERS[0].to_owned(), own_disk),
             (SCSI_CONTROLLERS[1].to_owned(), Scsi::default()),
         ]));
@@ -510,7 +510,7 @@ mod tests {
 
     #[test]
     fn places_are_used_again_last() {
-        let scsi = HashMap::from([(SCSI_CONTROLLERS[0].to_owned(), Scsi::default())]);
+        let scsi = BTreeMap::from([(SCSI_CONTROLLERS[0].to_owned(), Scsi::default())]);
         let mut disks = Disks::new(&scsi);
         assert_eq!(disks.take(None, None).unwrap(), slot(0, 0));
         disks.free(slot(0, 0));

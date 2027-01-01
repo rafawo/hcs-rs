@@ -52,7 +52,7 @@ impl fmt::Debug for Process {
 
 impl Process {
     options_call!(
-        /// Stops the process at once.
+        /// Stops the process at once. The schema has no options for this.
         terminate,
         terminate_with,
         terminate_async,
@@ -60,8 +60,10 @@ impl Process {
         handle
     );
     options_call!(
-        /// Sends the process a signal. `options` is a `SignalProcessOptions`
-        /// document, such as `{"Signal": "CtrlC"}`.
+        /// Sends the process a signal. `options` is a
+        /// [`SignalProcessOptions`](crate::schema::options::SignalProcessOptions)
+        /// document, such as `{"Signal": "CtrlC"}`. A process in a Linux guest
+        /// takes the signal's number instead: `{"Signal": 15}`.
         ///
         /// In a process-isolated container, signals only reach a process without
         /// a console. For one with a console, this does nothing and succeeds.
@@ -100,8 +102,9 @@ impl Process {
         operation.run(|operation| unsafe { ffi::HcsGetProcessInfo(self.handle, operation) })
     }
 
-    /// The process's properties, as a `ProcessStatus` document. `query` is a
-    /// `ProcessPropertyQuery` document, if any.
+    /// The process's properties, as a
+    /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
+    /// document. The schema has no document for `query`.
     pub fn properties(&self, query: Option<&str>) -> Result<String> {
         let operation = Operation::new()?;
         self.properties_with(&operation, query)?;
@@ -113,8 +116,8 @@ impl Process {
         OperationFuture::start(|operation| self.properties_with(operation, query))?.await
     }
 
-    /// Starts a property query on `operation`; its result is the
-    /// `ProcessStatus` document.
+    /// Starts a property query on `operation`; its result is what
+    /// [`properties`](Self::properties) returns.
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
         let query = WideArg::optional(query)?;
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
@@ -123,8 +126,9 @@ impl Process {
         })
     }
 
-    /// Changes the process with a `ProcessModifyRequest` document, for
-    /// example to resize its console or close its standard input.
+    /// Changes the process with a
+    /// [`ProcessModifyRequest`](crate::schema::process::ProcessModifyRequest)
+    /// document, for example to resize its console or close its standard input.
     pub fn modify(&self, settings: &str) -> Result<()> {
         let operation = Operation::new()?;
         self.modify_with(&operation, settings)?;
@@ -162,9 +166,10 @@ impl Process {
     }
 
     /// Waits for the process to exit, forever if `timeout` is `None`, and
-    /// returns its `ProcessStatus` document. It fails with
-    /// `HCS_E_OPERATION_TIMEOUT` if the timeout passes first. Added in Windows
-    /// Server 2022.
+    /// returns its
+    /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
+    /// document. It fails with `HCS_E_OPERATION_TIMEOUT` if the timeout passes
+    /// first. Added in Windows Server 2022.
     pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS
@@ -175,9 +180,10 @@ impl Process {
         waited(check_with_document(hresult, &document))
     }
 
-    /// Resolves when the process exits, to its `ProcessStatus` document.
-    /// Works on every supported Windows. Any number of tasks can wait,
-    /// before or after the exit.
+    /// Resolves when the process exits, to its
+    /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
+    /// document. Works on every supported Windows. Any number of tasks can
+    /// wait, before or after the exit.
     ///
     /// To also use [`set_callback`](Self::set_callback) with options, call
     /// that first.

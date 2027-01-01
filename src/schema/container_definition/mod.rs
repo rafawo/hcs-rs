@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 
 /// `ContainersDef_Container` in Microsoft's reference.
 /// Added in schema 2.3.
+#[doc(alias = "ContainersDef_Container")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ContainerDefinition {
@@ -25,6 +26,7 @@ pub struct ContainerDefinition {
 
 /// `ContainersDef_BatchedBinding` in Microsoft's reference.
 /// Added in schema 2.3.
+#[doc(alias = "ContainersDef_BatchedBinding")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct BatchedBinding {
@@ -37,6 +39,7 @@ pub struct BatchedBinding {
 
 /// `ContainersDef_Device` in Microsoft's reference.
 /// Added in schema 2.3.
+#[doc(alias = "ContainersDef_Device")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct DeviceDefinition {
@@ -380,8 +383,7 @@ pub struct RegistryHiveStack {
     pub delkey: Vec<RegistryDeleteKey>,
 }
 
-/// Added in schema 2.3. `fileaccesstoken` is left out: HCS uses it only in
-/// memory.
+/// `fileaccesstoken` is left out: HCS uses it only in memory.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct RegistryLayer {
@@ -453,6 +455,7 @@ pub struct RegistryMakeValue {
     #[serde(rename = "data_string", skip_serializing_if = "is_default")]
     pub data_string: Option<String>,
 
+    /// Written as base64. **Not tested**: HCS may expect another form.
     #[serde(
         rename = "data_binary",
         skip_serializing_if = "is_default",
@@ -544,20 +547,19 @@ pub struct InterfaceClass {
     pub recurse: Option<bool>,
 }
 
+/// How to use an interface class. If two classes with the same identifier are
+/// merged, the later one of these types counts.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum InterfaceClassType {
-    /// Used only in the namespace portion of a device extension (i.e., an
-    /// interface class that is added to the container definition when a given
-    /// interface class is specified). This placeholder value will be replaced
-    /// with the same type as the interface class that caused the device
-    /// extension to be merged in.
+    /// Only in the namespace of a [`DeviceExtension`]: the type of the
+    /// interface class that brought the extension in.
     #[default]
     Inherit,
-    /// Represents a single device instance.
+    /// One device.
     DeviceInstance,
-    /// Represents all device interfaces of this class GUID on the system.
+    /// All devices with an interface of this class.
     ClassGuid,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]

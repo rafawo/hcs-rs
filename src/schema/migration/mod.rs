@@ -12,105 +12,110 @@
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-/// A set of options for the migration workflow.
+/// How to prepare a live migration: for
+/// `ComputeSystem::initialize_live_migration_on_source` on the source, and in
+/// [`VirtualMachine::migration_options`](crate::schema::VirtualMachine::migration_options)
+/// on the destination.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationInitializeOptions {
-    /// The side of migration the workflow is performed on.
+    /// Which side this is.
     #[serde(rename = "Origin", skip_serializing_if = "is_default")]
     pub origin: Option<MigrationOrigin>,
 
-    /// Specifies the settings for memory transfer during migration. On source,
-    /// this setting is required when migration is started. On destination, this
-    /// setting is required when migration is initiated.
+    /// How the memory is sent. Both sides need it.
     #[serde(rename = "MemoryTransport", skip_serializing_if = "is_default")]
     pub memory_transport: Option<MigrationMemoryTransport>,
 
-    /// Specifies settings for throttling during memory transfer.
+    /// How to slow the VM down while its memory is sent.
     #[serde(
         rename = "MemoryTransferThrottleParams",
         skip_serializing_if = "is_default"
     )]
     pub memory_transfer_throttle_params: Option<MemoryMigrationTransferThrottleParams>,
 
-    /// Specifies additional settings when compression is enabled.
+    /// How to compress the memory that is sent.
     #[serde(rename = "CompressionSettings", skip_serializing_if = "is_default")]
     pub compression_settings: Option<MigrationCompressionSettings>,
 
-    /// Enables memory checksum verification.
+    /// Whether checksums verify the memory that was sent.
     #[serde(rename = "ChecksumVerification", skip_serializing_if = "is_default")]
     pub checksum_verification: Option<bool>,
 
-    /// Enables performance tracing during migration.
+    /// Whether to trace how the migration performs.
     #[serde(rename = "PerfTracingEnabled", skip_serializing_if = "is_default")]
     pub perf_tracing_enabled: Option<bool>,
 
-    /// Cancels the operation if the blackout threshold is exceeded.
+    /// Whether to cancel the migration if the VM would be paused for longer
+    /// than
+    /// [`blackout_time_threshold_for_cancelling_migration`](MemoryMigrationTransferThrottleParams::blackout_time_threshold_for_cancelling_migration).
     #[serde(
         rename = "CancelIfBlackoutThresholdExceeds",
         skip_serializing_if = "is_default"
     )]
     pub cancel_if_blackout_threshold_exceeds: Option<bool>,
 
-    /// Extends timeout for cross-version live migration.
+    /// Whether to wait longer, for hosts with different versions of Windows.
     #[serde(
         rename = "PrepareMemoryTransferMode",
         skip_serializing_if = "is_default"
     )]
     pub prepare_memory_transfer_mode: Option<bool>,
 
-    /// The compatibility information required for the destination VM.
+    /// For the destination: what the VM needs of its host, as the source tells
+    /// it.
     #[serde(rename = "CompatibilityData", skip_serializing_if = "is_default")]
     pub compatibility_data: Option<CompatibilityInfo>,
 }
 
-/// A set of additional options used for HcsLiveMigrationFinalization.
+/// How to end a live migration, for `ComputeSystem::finalize_live_migration`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationFinalizedOptions {
-    /// The side of migration the workflow is performed on.
+    /// Which side this is.
     #[serde(rename = "Origin", skip_serializing_if = "is_default")]
     pub origin: Option<MigrationOrigin>,
 
-    /// The final state transition for the VM as part of concluding the LM
-    /// workflow.
+    /// What happens to the VM on this side.
     #[serde(rename = "FinalizedOperation", skip_serializing_if = "is_default")]
     pub finalized_operation: Option<MigrationFinalOperation>,
 }
 
-/// Specifies options for starting a migration.
+/// How to start a live migration: for
+/// `ComputeSystem::start_live_migration_on_source` on the source, and in
+/// [`StartOptions`] on the destination.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationStartOptions {
-    /// Specifies network settings for the socket provided.
+    /// Settings of the connection to the other host.
     #[serde(rename = "NetworkSettings", skip_serializing_if = "is_default")]
     pub network_settings: Option<MigrationNetworkSettings>,
 }
 
-/// Specifies options for the migration transfer phase.
+/// How to transfer the VM's memory, for
+/// `ComputeSystem::start_live_migration_transfer`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationTransferOptions {
-    /// The side of migration the workflow is performed on.
+    /// Which side this is.
     #[serde(rename = "Origin", skip_serializing_if = "is_default")]
     pub origin: Option<MigrationOrigin>,
 }
 
-/// A set of options used to cancel a live migration.
+/// How to cancel a live migration, for `ComputeSystem::cancel_live_migration`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationCancelOptions {
-    /// The side of migration the workflow is performed on.
+    /// Which side this is.
     #[serde(rename = "Origin", skip_serializing_if = "is_default")]
     pub origin: Option<MigrationOrigin>,
 }
 
-/// Specifies options for starting a compute system.
+/// How to start a compute system, for `ComputeSystem::start`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct StartOptions {
-    /// Specifies settings to use when starting a migration on the destination
-    /// side.
+    /// For the destination of a live migration.
     #[serde(
         rename = "DestinationMigrationOptions",
         skip_serializing_if = "is_default"
@@ -118,25 +123,25 @@ pub struct StartOptions {
     pub destination_migration_options: Option<MigrationStartOptions>,
 }
 
-/// Where migration is initiated from.
+/// A side of a live migration.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MigrationOrigin {
-    /// The source side of migration.
+    /// The host that has the VM.
     #[default]
     Source,
-    /// The destination side of migration.
+    /// The host that gets it.
     Destination,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
-/// The transport protocol used for memory transfer during migration.
+/// How memory is sent.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MigrationMemoryTransport {
-    /// The VM memory is copied over a TCP/IP connection.
+    /// Over a TCP connection.
     #[default]
     TCP,
     /// A name that this version of the crate doesn't know.
@@ -144,54 +149,58 @@ pub enum MigrationMemoryTransport {
     Other(String),
 }
 
-/// Specifies settings for migration memory transfer throttling.
+/// How to slow a VM down while its memory is sent. The memory goes over in
+/// several passes while the VM runs (the brownout), and in a last one while it
+/// is paused (the blackout).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MemoryMigrationTransferThrottleParams {
-    /// Whether throttling should be skipped.
+    /// Whether to never slow it down.
     #[serde(rename = "SkipThrottling", skip_serializing_if = "is_default")]
     pub skip_throttling: Option<bool>,
 
-    /// The scale of the throttling as a percentage (1-100).
+    /// How much to slow it down, from 1 to 100 percent.
     #[serde(rename = "ThrottlingScale", skip_serializing_if = "is_default")]
     pub throttling_scale: Option<f64>,
 
-    /// The minimum percentage to which memory transfer can be throttled.
+    /// The least that the transfer can be throttled to, in percent.
     #[serde(
         rename = "MinimumThrottlePercentage",
         skip_serializing_if = "is_default"
     )]
     pub minimum_throttle_percentage: Option<u8>,
 
-    /// The number of passes targeted before the VM enters blackout.
+    /// How many passes to aim for before the VM is paused.
     #[serde(
         rename = "TargetNumberOfBrownoutTransferPasses",
         skip_serializing_if = "is_default"
     )]
     pub target_number_of_brownout_transfer_passes: Option<u32>,
 
-    /// The transfer pass where throttling begins.
+    /// The pass from which on the VM is slowed down.
     #[serde(
         rename = "StartingBrownoutPassNumberForThrottling",
         skip_serializing_if = "is_default"
     )]
     pub starting_brownout_pass_number_for_throttling: Option<u32>,
 
-    /// The maximum number of passes before forcing blackout.
+    /// The most passes. After them, the VM is paused in any case.
     #[serde(
         rename = "MaximumNumberOfBrownoutTransferPasses",
         skip_serializing_if = "is_default"
     )]
     pub maximum_number_of_brownout_transfer_passes: Option<u32>,
 
-    /// The expected duration for blackout transfer time.
+    /// How long the last pass should take. Microsoft doesn't give the unit.
     #[serde(
         rename = "TargetBlackoutTransferTime",
         skip_serializing_if = "is_default"
     )]
     pub target_blackout_transfer_time: Option<u32>,
 
-    /// The blackout duration threshold for cancelling migration.
+    /// How long the VM can be paused before the migration is cancelled, with
+    /// [`cancel_if_blackout_threshold_exceeds`](MigrationInitializeOptions::cancel_if_blackout_threshold_exceeds).
+    /// Microsoft doesn't give the unit.
     #[serde(
         rename = "BlackoutTimeThresholdForCancellingMigration",
         skip_serializing_if = "is_default"
@@ -199,22 +208,21 @@ pub struct MemoryMigrationTransferThrottleParams {
     pub blackout_time_threshold_for_cancelling_migration: Option<u32>,
 }
 
-/// Specifies compression settings for migration.
+/// How memory is compressed.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationCompressionSettings {
-    /// The compression or decompression thread count. Values higher than what
-    /// the host and VM configuration can support will be adjusted. The value
-    /// should be non-zero.
+    /// How many threads compress or decompress, at least 1. HCS lowers a number
+    /// that is too high for the host or the VM.
     #[serde(rename = "ThrottleWorkerCount", skip_serializing_if = "is_default")]
     pub throttle_worker_count: Option<u32>,
 }
 
-/// Opaque VM compatibility data, primarily used in migration.
+/// What a VM needs of its host, in a form that only HCS reads.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CompatibilityInfo {
-    /// The raw compatibility information.
+    /// The information.
     #[serde(
         rename = "Data",
         skip_serializing_if = "is_default",
@@ -223,124 +231,116 @@ pub struct CompatibilityInfo {
     pub data: Option<Vec<u8>>,
 }
 
-/// The final operation performed on the compute system to finalize the live
-/// migration workflow.
+/// What happens to a VM at the end of a live migration.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MigrationFinalOperation {
-    /// Resumes the VM.
+    /// It runs on.
     #[default]
     Resume,
-    /// Stops the VM.
+    /// It stops.
     Stop,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
-/// Specifies the transport protocol for network connection provided by client.
+/// Settings of the connection between the hosts.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MigrationNetworkSettings {
-    /// The session ID associated with the socket connection between source and
-    /// destination.
+    /// A number for the connection, the same on both sides.
     #[serde(rename = "SessionId", skip_serializing_if = "is_default")]
     pub session_id: Option<u32>,
 }
 
-/// A notification payload describing the current state of an in-progress live
-/// migration operation. It is emitted by HCS over the migration notification
-/// channel as the workflow progresses.
+/// What happened in a live migration. It comes with the event `LiveMigration`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct OperationSystemMigrationNotificationInfo {
-    /// Which side of the live migration this notification pertains to (source
-    /// or destination).
+    /// The side that it happened on.
     #[serde(rename = "Origin", skip_serializing_if = "is_default")]
     pub origin: Option<MigrationOrigin>,
 
-    /// The type of live migration event being reported.
+    /// What happened.
     #[serde(rename = "Event", skip_serializing_if = "is_default")]
     pub event: Option<MigrationEvent>,
 
-    /// An optional outcome accompanying the event. It is typically populated
-    /// for terminal events.
+    /// How the migration ended, if it did.
     #[serde(rename = "Result", skip_serializing_if = "is_default")]
     pub result: Option<MigrationResult>,
 
-    /// Carries extra event-specific information whose schema depends on the
-    /// event being reported. HCS models this as the schema `Any` type; we keep
-    /// it as raw JSON so callers can decode it into the concrete event-specific
-    /// struct (e.g. BlackoutExitedEventDetails for
-    /// MigrationEventBlackoutExited) once they have inspected Event.
+    /// More about the event. For
+    /// [`BlackoutExited`](MigrationEvent::BlackoutExited), this is a
+    /// [`BlackoutExitedEventDetails`].
     #[serde(rename = "AdditionalDetails", skip_serializing_if = "is_default")]
-    pub additional_details: Option<serde_json::Value>,
+    pub additional_details: serde_json::Value,
 }
 
-/// Carries additional details reported alongside MigrationEventBlackoutExited,
-/// describing the blackout that just ended. Mirrors the HCS
-/// MigrationBlackoutExitedEventDetails schema.
+/// How long the VM stood still, the
+/// [`additional_details`](OperationSystemMigrationNotificationInfo::additional_details)
+/// of [`MigrationEvent::BlackoutExited`].
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct BlackoutExitedEventDetails {
-    /// The duration of the blackout phase, in milliseconds.
+    /// How long the VM was paused, in milliseconds.
     #[serde(
         rename = "BlackoutDurationMilliseconds",
         skip_serializing_if = "is_default"
     )]
     pub blackout_duration_milliseconds: Option<u64>,
 
-    /// The timestamp at which the blackout phase ended.
+    /// When the VM ran again.
     #[serde(rename = "BlackoutStopTimestamp", skip_serializing_if = "is_default")]
     pub blackout_stop_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// Describes a live migration event reported by HCS.
+/// What happens in a live migration.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MigrationEvent {
-    /// An unspecified or unrecognized event.
+    /// Not known.
     #[default]
     Unknown,
-    /// Migration has completed.
+    /// The migration is complete.
     MigrationDone,
-    /// The VM has entered the blackout phase.
+    /// The VM is paused, and the rest of its memory is sent.
     BlackoutStarted,
-    /// Taking the VM offline has completed.
+    /// The VM is offline.
     OfflineDone,
-    /// The VM has successfully started again after the blackout phase.
+    /// The VM runs again.
     BlackoutExited,
-    /// The live migration setup has completed.
+    /// The migration is set up.
     SetupDone,
-    /// The VM is still transferring memory and other necessary state.
+    /// Memory is being sent.
     TransferInProgress,
-    /// Migration recovery has been performed.
+    /// The VM was recovered after a failure.
     MigrationRecoveryDone,
-    /// Migration failed.
+    /// The migration failed.
     MigrationFailed,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
-/// Describes the possible result of a migration operation.
+/// How a live migration ended.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum MigrationResult {
-    /// An invalid or unspecified result.
+    /// Not known.
     #[default]
     Invalid,
-    /// The migration operation succeeded.
+    /// It succeeded.
     Success,
-    /// The migration was cancelled.
+    /// It was cancelled.
     MigrationCancelled,
-    /// The guest initiated the cancellation.
+    /// The guest cancelled it.
     GuestInitiatedCancellation,
-    /// The migration failed on the source side.
+    /// It failed on the source.
     SourceMigrationFailed,
-    /// The migration failed on the destination side.
+    /// It failed on the destination.
     DestinationMigrationFailed,
-    /// The migration recovery failed.
+    /// It failed, and so did recovering the VM.
     MigrationRecoveryFailed,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -381,7 +381,7 @@ mod tests {
         let result = MigrationResult::Other("SomethingNew".to_owned());
         assert_eq!(event.result, Some(result));
         let details: BlackoutExitedEventDetails =
-            serde_json::from_value(event.additional_details.unwrap()).unwrap();
+            serde_json::from_value(event.additional_details).unwrap();
         assert_eq!(details.blackout_duration_milliseconds, Some(12));
     }
 }

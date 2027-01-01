@@ -23,6 +23,8 @@ use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
 use crate::json::to_json;
 use crate::schema;
+use crate::schema::requests::ModifyRequestType;
+use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::responses::system::{ProcessDetails, SystemExitStatus};
 use crate::utility_vm::{AssignedDevice, Guest, Resources, UtilityVm, oci_device};
 
@@ -571,12 +573,12 @@ impl LinuxContainer {
     /// Changes the limits as [`set_limits`](Self::set_limits) does.
     pub async fn set_limits_async(&self, resources: Value) -> Result<()> {
         // HCS passes the request to the guest as it is.
-        let request = json!({
-            "ResourceType": "ContainerConstraints",
-            "RequestType": "Update",
-            "Settings": { "Linux": resources },
-        });
-        self.system().modify_async(&request.to_string()).await
+        let request = GuestModifySettingRequest {
+            resource_type: ModifyResourceType::ContainerConstraints,
+            request_type: ModifyRequestType::Update,
+            settings: json!({ "Linux": resources }),
+        };
+        self.system().modify_async(&to_json(&request)).await
     }
 
     /// Sends SIGTERM to the container's first process, so that it can

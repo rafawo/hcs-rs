@@ -29,8 +29,8 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 - **Windows never gets a pointer to a callback.** It gets a key of a `sync::Registry`, so a call that comes late, after the callback was removed, does nothing.
 - **Things that stop or undo on drop** also have a method that does it and returns errors, such as `close`.
 - **What the crate picks, the caller can pick.** Every automatic choice, such as the place of a disk in a VM, has a method or parameter to make it.
-- **Schema fields** are named after Microsoft's reference, with `#[serde(rename)]`. Their documentation says which version added them. New ones are `Option`, because HCS tells a zero from nothing. There is no cargo feature for a version of Windows: the host's build is only known at run time.
-- **Reading a schema document** works with any version of HCS. Every struct has `#[serde(default)]`, so any field can be missing, and every enum ends with `#[serde(untagged)] Other(String)`, which keeps a name that the crate doesn't know. `tests/schema_reference.rs` checks both.
+- **Schema fields** are named after Microsoft's reference, with `#[serde(rename)]`. What a version after 2.1 added says so in its documentation, and what the reference lacks says that. Newer flags and numbers are `Option`s, because HCS tells a zero from nothing. So is what an answer can lack, if a default value would be a lie. There is no cargo feature for a version of Windows: the host's build is only known at run time.
+- **Reading a schema document** works with any version of HCS. Every struct has `#[serde(default)]`, so any field can be missing, and every enum ends with `#[serde(untagged)] Other(String)`, which keeps a name that the crate doesn't know. Only requests that are an enum of operations with their details refuse one. What the crate reads itself goes through `json::from_json`, for which a `null` is a missing field, as in Go. `tests/schema_reference.rs` checks the types.
 - **Untested code says so**, in the item's documentation and in the README's "What is tested".
 
 ## Hard-won facts
@@ -55,7 +55,7 @@ The code has comments where Windows is surprising. These concern more than one p
 | Where | What | Runs on |
 | --- | --- | --- |
 | `src/**` | Unit tests: the documents that builders write, parsers, ext4, callbacks | any OS, if the code does |
-| `tests/schema_reference.rs` | Every type, field and name of the schema, against `tests/schema_reference.json`, which comes from Microsoft's reference | any OS |
+| `tests/schema_reference.rs` | Every type, field, name and version of the schema, in the source and in JSON, against `tests/schema_reference.json`: Microsoft's reference, and what hcsshim and real answers have beyond it | any OS |
 | `tests/*.rs` | The rest, against the real Windows: containers, VMs, networks, layers, images from registries | Windows, as an administrator |
 
 Each `dll_functions!` has a unit test that compares what the documentation says about versions of Windows with the DLL that is there.

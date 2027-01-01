@@ -8,15 +8,13 @@
 
 //! [`CpuGroup`].
 
-use serde::Serialize;
 use winerror_rs::Result;
 
 use crate::Guid;
 use crate::container::service;
-use crate::json::to_value;
 use crate::schema::processors::{
     CpuGroupConfig, CpuGroupConfigurations, CreateGroupOperation, DeleteGroupOperation,
-    HostProcessorModificationRequest, ModifyServiceOperation, SetPropertyOperation,
+    HostProcessorModificationRequest, SetPropertyOperation,
 };
 use crate::schema::requests::service::PropertyType;
 
@@ -42,12 +40,8 @@ pub struct CpuGroup {
     id: Guid,
 }
 
-fn modify(operation: ModifyServiceOperation, details: &impl Serialize) -> Result<()> {
-    let request = HostProcessorModificationRequest {
-        operation: Some(operation),
-        operation_details: Some(to_value(details)),
-    };
-    service::modify(PropertyType::CpuGroup, &request)
+fn modify(request: &HostProcessorModificationRequest) -> Result<()> {
+    service::modify(PropertyType::CpuGroup, request)
 }
 
 impl CpuGroup {
@@ -60,12 +54,12 @@ impl CpuGroup {
     /// Creates a group as [`create`](Self::create) does, with an ID that the
     /// caller chose.
     pub fn create_with_id(id: Guid, processors: &[u32]) -> Result<Self> {
-        let details = CreateGroupOperation {
+        let group = CreateGroupOperation {
             group_id: Some(id),
             logical_processor_count: Some(processors.len() as u32),
             logical_processors: processors.to_vec(),
         };
-        modify(ModifyServiceOperation::CreateGroup, &details)?;
+        modify(&HostProcessorModificationRequest::CreateGroup(group))?;
         Ok(Self { id })
     }
 
@@ -86,12 +80,12 @@ impl CpuGroup {
     }
 
     fn set_property(&self, code: u32, value: u32) -> Result<()> {
-        let details = SetPropertyOperation {
+        let property = SetPropertyOperation {
             group_id: Some(self.id),
             property_code: Some(code),
             property_value: Some(value.into()),
         };
-        modify(ModifyServiceOperation::SetProperty, &details)
+        modify(&HostProcessorModificationRequest::SetProperty(property))
     }
 
     /// Limits the group's VMs, together, to a share of the time of its
@@ -116,9 +110,9 @@ impl CpuGroup {
 
     /// Deletes the group. It fails while a VM is in it, even a stopped one.
     pub fn delete(self) -> Result<()> {
-        let details = DeleteGroupOperation {
+        let group = DeleteGroupOperation {
             group_id: Some(self.id),
         };
-        modify(ModifyServiceOperation::DeleteGroup, &details)
+        modify(&HostProcessorModificationRequest::DeleteGroup(group))
     }
 }
