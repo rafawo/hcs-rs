@@ -28,7 +28,8 @@ const LAYER_NAMESPACE: Guid = Guid::from_fields(
 );
 
 /// The ID HCS gives the layer at `path`: a version 5 (SHA-1) GUID of its
-/// folder name. The same folder name always gives the same ID.
+/// folder name. The same folder name always gives the same ID, so don't rename
+/// the folder of a layer that others, or sandboxes, are built on.
 pub fn layer_id(path: &Path) -> Result<Guid> {
     let name = path.file_name().and_then(|name| name.to_str());
     let name =
@@ -56,8 +57,9 @@ pub fn layer_id(path: &Path) -> Result<Guid> {
 }
 
 /// Describes `layers` for HCS, from the topmost down to the base layer, such
-/// as to mount a [`Sandbox`](crate::storage::Sandbox) on them. Each gets its
-/// [`layer_id`], the same one [`import_layer`](super::import_layer) uses.
+/// as to mount a [`Sandbox`](super::Sandbox) on them. Each gets its
+/// [`layer_id`], the same one that
+/// [`layers::import_layer`](crate::layers::import_layer) uses.
 pub fn layer_data<P: AsRef<Path>>(layers: &[P]) -> Result<LayerData> {
     let layers = layers
         .iter()

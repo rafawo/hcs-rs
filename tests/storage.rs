@@ -13,12 +13,15 @@
 
 #![cfg(all(windows, feature = "storage"))]
 
+use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::Duration;
 
 use hcs_rs::computecore;
 use hcs_rs::schema::layer_management::LayerData;
 use hcs_rs::storage::{self, Sandbox, VmAccess};
+use virtdisk_rs::{AttachFlags, VirtualDisk, Volume};
 
 fn temp_dir(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("hcs-rs-storage-{name}-{}", std::process::id()));
@@ -27,12 +30,23 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Attaches the VHD without the crate.
+fn attach(vhd: &Path) -> VirtualDisk {
+    let disk = VirtualDisk::open(vhd).open().unwrap();
+    let options = disk.attach().flags(AttachFlags::NO_DRIVE_LETTER);
+    options.attach().unwrap();
+    disk
+}
+
+/// Whether the VHD is attached. Windows lists the long path, and that of the
+/// temporary folder can be short, so this only compares the last two names.
 fn attached(vhd: &Path) -> bool {
-    let vhd = vhd.to_string_lossy().to_lowercase();
-    virtdisk_rs::attached_virtual_disks()
-        .unwrap()
-        .iter()
-        .any(|path| path.to_string_lossy().to_lowercase().ends_with(&vhd[2..]))
+    let end = |path: &Path| {
+        let mut names = path.iter().rev().map(|name| name.to_ascii_lowercase());
+        (names.next(), names.next())
+    };
+    let attached = virtdisk_rs::attached_virtual_disks().unwrap();
+    attached.iter().any(|path| end(path) == end(vhd))
 }
 
 /// The DACL of `path` as icacls prints it.
@@ -56,6 +70,18 @@ fn grant_and_revoke_vm_group_access() {
         let revoked = icacls(path);
         assert!(!revoked.contains("Virtual Machines:"), "{revoked}");
     }
+
+    // Granting less than VMs have takes nothing away, and a file keeps what it
+    // has from its folder.
+    storage::grant_vm_group_access(&dir, VmAccess::ReadWrite).unwrap();
+    let inherited = icacls(&file);
+    assert!(inherited.contains("Virtual Machines:"), "{inherited}");
+    storage::grant_vm_group_access(&dir, VmAccess::Read).unwrap();
+    storage::revoke_vm_group_access(&file).unwrap();
+    assert_eq!(icacls(&file), inherited);
+    storage::revoke_vm_group_access(&dir).unwrap();
+    let revoked = icacls(&file);
+    assert!(!revoked.contains("Virtual Machines:"), "{revoked}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -109,7 +135,11 @@ fn blank_sandbox_mount_leaves_nothing_attached() {
     let dir = temp_dir("sandbox");
     let vhd = dir.join("sandbox.vhdx");
     let sandbox = Sandbox::create_blank(&vhd, 1 << 30).unwrap();
-    assert!(vhd.is_file());
+    let disk = attach(&vhd);
+    assert!(attached(&vhd));
+    disk.detach().unwrap();
+    drop(disk);
+    assert!(!attached(&vhd));
 
     // With no parent layers HCS may refuse to initialize the writable
     // layer. Either way, nothing may stay attached.
@@ -117,13 +147,61 @@ fn blank_sandbox_mount_leaves_nothing_attached() {
         Ok(mounted) => {
             println!("mounted at {}", mounted.path().display());
             assert!(mounted.path().to_string_lossy().starts_with(r"\\?\Volume{"));
+            std::fs::read_dir(mounted.path()).unwrap();
             assert!(attached(&vhd));
             mounted.unmount().unwrap();
         }
         Err(error) => println!("mount with no layers failed: {error}"),
     }
     assert!(!attached(&vhd));
+
+    let missing = storage::layer_data(&[dir.join("missing")]).unwrap();
+    let error = sandbox.mount(&missing).unwrap_err();
+    println!("mount with a missing layer failed: {error:#}");
+    assert!(!attached(&vhd));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without that, its image decides how large it can get.
+#[test]
+fn a_sandbox_can_be_expanded() {
+    let dir = temp_dir("expand");
+    Sandbox::create_blank(&dir.join(storage::CONTAINER_BASE_VHD), 1 << 30).unwrap();
+    let sandbox = Sandbox::create(&dir.join("sandbox.vhdx"), &dir).unwrap();
+    // The second time, it's large enough already.
+    for size in [3 << 30, 2 << 30] {
+        sandbox.expand(size).unwrap();
+    }
+
+    let vhd = attach(sandbox.vhd());
+    assert_eq!(vhd.size().unwrap().virtual_size, 3 << 30);
+    let timeout = Duration::from_secs(30);
+    let volume = vhd.disk().unwrap().bring_volume_online(timeout).unwrap();
+    let ntfs = Volume::open(volume).unwrap().ntfs_info().unwrap();
+    assert!(ntfs.total_sectors * u64::from(ntfs.bytes_per_sector) > 2 << 30);
+    vhd.detach().unwrap();
+    drop(vhd);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Windows only says "The system cannot find the file specified." and such.
+#[test]
+fn errors_name_the_files() {
+    let dir = temp_dir("errors");
+    let vhd = dir.join("sandbox.vhdx");
+    let check = |error: hcs_rs::Error, names: &[&str]| {
+        let detail = error.detail().unwrap();
+        assert!(names.iter().all(|name| detail.contains(name)), "{error:?}");
+    };
+
+    let no_image = Sandbox::create(&vhd, &dir).unwrap_err();
+    check(no_image, &["sandbox.vhdx", storage::CONTAINER_BASE_VHD]);
+    let no_sandbox = Sandbox::open(&dir.join("missing.vhdx"));
+    let no_sandbox = no_sandbox.mount(&LayerData::default()).unwrap_err();
+    check(no_sandbox, &["missing.vhdx"]);
+    let other_format = Sandbox::create_blank(&dir.join("sandbox.vhd"), 1 << 30);
+    check(other_format.unwrap_err(), &["sandbox.vhd", ".vhdx"]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -133,8 +211,52 @@ fn preparing_a_folder_that_is_no_base_layer_fails_cleanly() {
     println!("{error:?}");
     assert!(!dir.join(storage::CONTAINER_BASE_VHD).exists());
     assert!(!dir.join(storage::CONTAINER_SCRATCH_VHD).exists());
-    assert!(!storage::is_base_layer(&dir));
+
+    let error = storage::prepare_utility_vm_image(&dir, 1 << 30).unwrap_err();
+    assert!(error.detail().unwrap().contains("BCD"), "{error:?}");
+    assert!(!dir.join(storage::UTILITY_VM_BASE_VHD).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A mounted sandbox needs the VHD of its base image, and a running container
+/// the registry.
+#[test]
+fn an_image_in_use_is_not_replaced() {
+    let dir = temp_dir("in-use");
+    let files = [
+        storage::CONTAINER_BASE_VHD,
+        storage::CONTAINER_SCRATCH_VHD,
+        r"Hives\Software_Base",
+        "Layout",
+    ]
+    .map(|name| dir.join(name));
+    Sandbox::create_blank(&files[0], 1 << 30).unwrap();
+    std::fs::create_dir(dir.join("Hives")).unwrap();
+    for file in &files[1..] {
+        std::fs::write(file, "").unwrap();
+    }
+    let check_refused = || {
+        let error = storage::prepare_container_base_image(&dir, 1 << 30).unwrap_err();
+        println!("{error:?}");
+        assert!(files.iter().all(|file| file.is_file()));
+    };
+
+    let sandbox = Sandbox::create(&dir.join("sandbox.vhdx"), &dir).unwrap();
+    let disk = attach(sandbox.vhd());
+    check_refused();
+    disk.detach().unwrap();
+    drop(disk);
+
+    let mut open = std::fs::OpenOptions::new();
+    let hive = open.read(true).share_mode(0).open(&files[2]).unwrap();
+    check_refused();
+    drop(hive);
+
+    // Now only Windows refuses it, since this is no base layer.
+    let error = storage::prepare_container_base_image(&dir, 1 << 30).unwrap_err();
+    let detail = error.detail().unwrap();
+    assert!(detail.contains("set up the container image"), "{error:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -143,7 +265,6 @@ fn remove_image_deletes_the_folder() {
     let layer = dir.join("layer");
     std::fs::create_dir_all(layer.join(r"Files\Windows")).unwrap();
     std::fs::write(layer.join(r"Files\Windows\file.txt"), b"x").unwrap();
-    assert!(storage::is_base_layer(&layer));
     storage::remove_image(&layer).unwrap();
     assert!(!layer.exists());
     let _ = std::fs::remove_dir_all(&dir);

@@ -587,7 +587,6 @@ fn imports_nanoserver() {
     assert!(layer.join(r"Files\Windows\System32\ntdll.dll").is_file());
     assert!(layer.join(hcs_rs::storage::CONTAINER_BASE_VHD).is_file());
     assert!(layer.join(hcs_rs::storage::CONTAINER_SCRATCH_VHD).is_file());
-    assert!(hcs_rs::storage::is_base_layer(&layer));
 
     layers_on_a_parent(&dir, &layer);
 

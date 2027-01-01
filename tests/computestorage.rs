@@ -39,6 +39,7 @@ fn format_writable_layer_vhd_and_find_its_volume() {
         "{}",
         volume.display()
     );
+    std::fs::read_dir(&volume).unwrap();
 
     disk.detach().unwrap();
     drop(disk);
@@ -54,15 +55,33 @@ fn mount_path_of_a_plain_file_fails() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+const NO_PARENTS: &str = r#"{"SchemaVersion":{"Major":2,"Minor":1},"Layers":[]}"#;
+
 #[test]
 fn import_from_a_missing_folder_fails() {
     let dir = temp_dir("import");
-    let error = computestorage::import_layer(
-        &dir.join("layer"),
-        &dir.join("no-such-source"),
-        r#"{"SchemaVersion":{"Major":2,"Minor":1},"Layers":[]}"#,
-    )
-    .unwrap_err();
+    let error =
+        computestorage::import_layer(&dir.join("layer"), &dir.join("no-such-source"), NO_PARENTS)
+            .unwrap_err();
     println!("{error:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows doesn't check the pointer to the options, so without any the
+/// program would crash here.
+#[test]
+fn options_can_be_left_out() {
+    let dir = temp_dir("options");
+    // Neither folder exists.
+    let (layer, other) = (&dir.join("layer"), &dir.join("other"));
+    let results = [
+        computestorage::export_layer(layer, other, NO_PARENTS, None),
+        computestorage::setup_base_os_layer(layer, None, None),
+        computestorage::setup_base_os_volume(layer, other, None),
+        computestorage::initialize_writable_layer(layer, NO_PARENTS, None),
+        computestorage::initialize_legacy_writable_layer(layer, other, NO_PARENTS, None),
+    ];
+    println!("{results:?}");
+    assert!(results.iter().all(|result| result.is_err()));
     let _ = std::fs::remove_dir_all(&dir);
 }

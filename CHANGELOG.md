@@ -22,7 +22,7 @@ Breaking changes:
   | `wrap_handle` | `from_raw`, or `borrow_raw` for a handle that someone else owns |
 
 - `computenetwork` has the owned types `Network`, `Endpoint`, `Namespace`, `LoadBalancer`, `SdnRoute` and `GuestNetworkService`. IDs are `Guid`.
-- `computestorage` takes `&Path` and `BorrowedHandle`. `get_layer_vhd_mount_path` is `layer_vhd_mount_path`.
+- `computestorage` takes `&Path` and `BorrowedHandle`, and options can be left out. `get_layer_vhd_mount_path` is `layer_vhd_mount_path`, and the path ends with a backslash.
 - `hypervdevicevirtualization` has a safe `PciDevice` trait to implement, a `DeviceHost` that tears itself down, and a `DeviceInstance` that reads and writes guest memory as bytes. `register_doorbell` and `unregister_doorbell` replace two functions that Windows doesn't export.
 - Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `VirtualPMemDevice`'s `ReadOnly`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
 - IDs in the schema are `hcs_rs::Guid`. `GuidSerde` and the rest of `schema::utils` are gone.

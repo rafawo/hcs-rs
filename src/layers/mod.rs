@@ -80,8 +80,6 @@ mod format;
 #[cfg(any(windows, feature = "pull"))]
 mod hash;
 #[cfg(windows)]
-mod id;
-#[cfg(windows)]
 mod import;
 pub mod linux;
 #[cfg(windows)]
@@ -102,10 +100,11 @@ pub use dkreg;
 #[cfg(windows)]
 pub use self::{
     export::{ExportedLayer, export_layer, export_sandbox},
-    id::{layer_data, layer_id},
     import::{BaseLayerImport, ImportedLayer, import_base_layer, import_layer},
     store::{LayerStore, StoredLayer, chain_id},
 };
+#[cfg(windows)]
+pub use crate::storage::{layer_data, layer_id};
 
 /// Wraps `archive` in a gzip decoder if it starts with the gzip magic.
 fn decompressed<'a>(mut archive: impl Read + 'a) -> io::Result<Box<dyn Read + 'a>> {

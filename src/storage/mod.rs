@@ -16,22 +16,24 @@
 //!   containers or Hyper-V isolated ones can use it.
 //! - [`Sandbox`] creates a container's writable layer, and
 //!   [`Sandbox::mount`] attaches it with its parent layers merged in, until
-//!   the returned [`MountedSandbox`] is dropped.
+//!   the returned [`MountedSandbox`] is dropped. [`layer_data`] describes the
+//!   layers.
 //! - [`remove_image`] deletes a layer, and [`grant_vm_group_access`] lets
 //!   every VM open a file or folder.
 //!
 //! These calls need administrator rights and the Containers feature. They
 //! follow the order of steps hcsshim uses, and Microsoft's
 //! [computestorage reference](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview#layer-storage-apis).
+//! **Not tested** on Windows Server 2019, where some steps differ.
+//!
+//! They block, and preparing an image can take minutes. In an async program,
+//! call them on a thread that may block, such as with tokio's `spawn_blocking`.
 //!
 //! ```no_run
 //! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //!
-//! use hcs_rs::schema::common::resources::{Layer, PathType};
-//! use hcs_rs::schema::layer_management::LayerData;
 //! use hcs_rs::storage::{self, Sandbox};
-//! use hcs_rs::Guid;
 //!
 //! // Once, after importing a base layer.
 //! let base = Path::new(r"C:\layers\nanoserver");
@@ -39,16 +41,7 @@
 //!
 //! // For each container.
 //! let sandbox = Sandbox::create(Path::new(r"C:\containers\web\sandbox.vhdx"), base)?;
-//! let layers = LayerData {
-//!     layers: vec![Layer {
-//!         id: Guid::new()?,
-//!         path: base.display().to_string(),
-//!         path_type: PathType::AbsolutePath,
-//!         cache: None,
-//!     }],
-//!     ..LayerData::default()
-//! };
-//! let mounted = sandbox.mount(&layers)?;
+//! let mounted = sandbox.mount(&storage::layer_data(&[base])?)?;
 //! println!("container root: {}", mounted.path().display());
 //! mounted.unmount()?;
 //! # Ok(())
@@ -56,26 +49,36 @@
 //! ```
 
 mod acl;
+mod id;
 
+use std::fmt::Display;
 use std::fs;
 use std::io;
+use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::AsHandle;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use virtdisk_rs::{AttachFlags, OpenFlags, VirtualDisk};
-use winerror_rs::{Result, codes};
+use virtdisk_rs::{
+    AttachFlags, CreateOptions, Disk, DiskFormat, OpenFlags, ResizeFlags, VirtualDisk,
+};
+use windows_sys::Win32::Foundation::ERROR_DEVICE_NOT_CONNECTED;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
+use winerror_rs::{HResult, Result, codes};
 
 use crate::computestorage;
-use crate::error::io_error;
+use crate::dll::windows_build;
+use crate::error::{invalid, io_error};
 use crate::json::{host_path, to_json};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 use crate::schema::options::{OsLayerOptions, OsLayerType};
 
 pub use acl::{VmAccess, grant_vm_group_access, revoke_vm_group_access};
+pub use id::{layer_data, layer_id};
 
 /// The size [`prepare_container_base_image`] is usually given: 20 GiB, the
-/// most a container's sandbox can grow to.
+/// most a container's sandbox can grow to unless it is
+/// [expanded](Sandbox::expand).
 pub const CONTAINER_BASE_VHD_SIZE: u64 = 20 << 30;
 
 /// The size [`prepare_utility_vm_image`] is usually given: 10 GiB.
@@ -83,32 +86,67 @@ pub const UTILITY_VM_BASE_VHD_SIZE: u64 = 10 << 30;
 
 /// The base VHD of a container base image, in the layer folder.
 pub const CONTAINER_BASE_VHD: &str = "blank-base.vhdx";
-/// The empty differencing VHD on top of [`CONTAINER_BASE_VHD`].
+/// An empty differencing VHD on top of [`CONTAINER_BASE_VHD`]. Other tools copy
+/// it to make a sandbox, so don't attach it.
 pub const CONTAINER_SCRATCH_VHD: &str = "blank.vhdx";
 /// The folder of a base layer that holds the utility VM image.
 pub const UTILITY_VM_FOLDER: &str = "UtilityVM";
 /// The base VHD of a utility VM image, in [`UTILITY_VM_FOLDER`].
 pub const UTILITY_VM_BASE_VHD: &str = "SystemTemplateBase.vhdx";
-/// The empty differencing VHD on top of [`UTILITY_VM_BASE_VHD`].
+/// An empty differencing VHD on top of [`UTILITY_VM_BASE_VHD`]. Other tools copy
+/// it to make a VM's disk, so don't attach it.
 pub const UTILITY_VM_SCRATCH_VHD: &str = "SystemTemplate.vhdx";
 
 /// Block size of every VHD made here: 1 MiB, as HCS's own tools use.
 const BLOCK_SIZE: u32 = 1 << 20;
 
+/// The first build after Windows Server 2019.
+const WINDOWS_10_1903: u32 = 18362;
+
+/// How long to wait for the volume of a disk, which is as long as HCS does.
+const VOLUME_TIMEOUT: Duration = Duration::from_secs(60);
+
 /// Says what failed.
-fn during<T>(what: &str, result: Result<T>) -> Result<T> {
+fn during<T>(what: impl Display, result: Result<T>) -> Result<T> {
     result.map_err(|error| error.context(format_args!("could not {what}")))
 }
 
+/// Calls `work`, and again after each of `pauses` while it fails with one of
+/// `codes`.
+fn retry<T>(
+    codes: &[HResult],
+    pauses: impl IntoIterator<Item = Duration>,
+    mut work: impl FnMut() -> Result<T>,
+) -> Result<T> {
+    for pause in pauses {
+        match work() {
+            Err(error) if codes.contains(&error.code()) => std::thread::sleep(pause),
+            result => return result,
+        }
+    }
+    work()
+}
+
+/// Fails if something uses the file `path`, or a file in the folder `path`, so
+/// that it can't be removed.
+fn check_unused(path: &Path) -> io::Result<()> {
+    if path.is_dir() {
+        return fs::read_dir(path)?.try_for_each(|entry| check_unused(&entry?.path()));
+    }
+    match fs::OpenOptions::new().access_mode(DELETE).open(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        opened => opened.map(drop),
+    }
+}
+
 /// Removes `path`, a file or a folder, if it exists.
-fn remove_if_present(path: &Path) -> Result<()> {
-    let result = match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
         Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
-    };
-    result.map_err(|error| io_error(error, format!("could not remove {}", path.display())))
+    }
 }
 
 fn os_layer_options(layer_type: OsLayerType) -> String {
@@ -119,22 +157,70 @@ fn os_layer_options(layer_type: OsLayerType) -> String {
     to_json(&options)
 }
 
+/// Starts to create a VHD at `path`.
+fn new_vhd(path: &Path) -> Result<CreateOptions> {
+    // The name decides about the format, and others can't have such blocks.
+    if DiskFormat::from_extension(path) != DiskFormat::Vhdx {
+        return Err(invalid(format!("{} must end in .vhdx", path.display())));
+    }
+    Ok(VirtualDisk::create(path).block_size(BLOCK_SIZE))
+}
+
 /// Creates an empty VHD at `path` of up to `size` bytes.
 fn create_vhd(path: &Path, size: u64) -> Result<VirtualDisk> {
-    VirtualDisk::create(path)
-        .size(size)
-        .block_size(BLOCK_SIZE)
-        .create()
+    let created = new_vhd(path)?.size(size).create();
+    during(format_args!("create {}", path.display()), created)
 }
 
 /// Creates an empty differencing VHD at `path` on top of `parent`.
 fn create_child_vhd(path: &Path, parent: &Path) -> Result<()> {
-    VirtualDisk::create(path)
-        .parent(parent)
-        .block_size(BLOCK_SIZE)
-        .open_flags(OpenFlags::CACHED_IO)
-        .create()
-        .map(drop)
+    let options = new_vhd(path)?.parent(parent);
+    let created = options.open_flags(OpenFlags::CACHED_IO).create();
+    let (path, parent) = (path.display(), parent.display());
+    during(
+        format_args!("create {path} on top of {parent}"),
+        created.map(drop),
+    )
+}
+
+/// Attaches `vhd` without a drive letter and brings its disk online.
+fn attach(vhd: &VirtualDisk) -> Result<Disk> {
+    let flags = AttachFlags::NO_DRIVE_LETTER
+        | AttachFlags::NO_SECURITY_DESCRIPTOR
+        | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY;
+    during("attach the VHD", vhd.attach().flags(flags).attach())?;
+    let disk = vhd.disk().and_then(|disk| disk.set_online().map(|()| disk));
+    if disk.is_err() {
+        let _ = vhd.detach();
+    }
+    during("bring the VHD's disk online", disk)
+}
+
+/// Runs `work` while `vhd` is attached.
+fn while_attached<T>(vhd: &VirtualDisk, work: impl FnOnce(&Disk) -> Result<T>) -> Result<T> {
+    let result = work(&attach(vhd)?);
+    let detached = during("detach the VHD", vhd.detach());
+    result.and_then(|value| detached.map(|()| value))
+}
+
+/// The volume of the layer on `vhd`, which is attached as `disk`.
+fn volume_path(vhd: &VirtualDisk, disk: &Disk) -> Result<PathBuf> {
+    // HCS only waits for a volume. This also brings back one that Windows Server
+    // 2022 lost because other sandboxes were attached or detached meanwhile.
+    let found = disk
+        .bring_volume_online(VOLUME_TIMEOUT)
+        .and_then(|_| computestorage::layer_vhd_mount_path(vhd.as_handle()));
+    during("find the volume of the VHD", found)
+}
+
+/// Formats `vhd`, which isn't attached, as a writable layer.
+fn format_layer(vhd: &VirtualDisk) -> Result<()> {
+    if windows_build()? >= WINDOWS_10_1903 {
+        return computestorage::format_writable_layer_vhd(vhd.as_handle());
+    }
+    while_attached(vhd, |disk| {
+        computestorage::format_writable_layer_vhd(disk.as_handle())
+    })
 }
 
 /// Deletes `paths` if `result` is an error. Keeps `result`.
@@ -150,7 +236,8 @@ fn clean_up_on_error<T>(result: Result<T>, paths: &[&Path]) -> Result<T> {
 /// Creates the two VHDs of the image in `folder`: `base`, of up to `size`
 /// bytes, which `set_up` fills, and the empty `scratch` on top of it. VMs may
 /// read both. What an earlier setup left is removed first, since setup fails
-/// if it exists, and the new VHDs are removed again on failure.
+/// if it exists, but nothing of it if something uses the image. The new VHDs
+/// are removed again on failure.
 fn set_up_image(
     folder: &Path,
     base: &str,
@@ -159,37 +246,41 @@ fn set_up_image(
     set_up: impl FnOnce(VirtualDisk) -> Result<()>,
 ) -> Result<()> {
     let (base, scratch) = (folder.join(base), folder.join(scratch));
-    for stale in [
-        &folder.join("Hives"),
-        &folder.join("Layout"),
+    let stale = [
         &base,
         &scratch,
-    ] {
-        remove_if_present(stale)?;
+        &folder.join("Hives"),
+        &folder.join("Layout"),
+    ];
+    for work in [check_unused, remove_if_present] {
+        for path in stale {
+            work(path).map_err(|error| {
+                io_error(error, format!("could not replace {}", path.display()))
+            })?;
+        }
     }
     let result = (|| {
-        set_up(during("create the image's VHD", create_vhd(&base, size))?)?;
-        let created = create_child_vhd(&scratch, &base)
-            .and_then(|()| grant_vm_group_access(&base, VmAccess::Read))
-            .and_then(|()| grant_vm_group_access(&scratch, VmAccess::Read));
-        during("create the image's empty VHD", created)
+        set_up(create_vhd(&base, size)?)?;
+        create_child_vhd(&scratch, &base)?;
+        grant_vm_group_access(&base, VmAccess::Read)?;
+        grant_vm_group_access(&scratch, VmAccess::Read)
     })();
     clean_up_on_error(result, &[&scratch, &base])
 }
 
 /// Sets up an imported base layer for process-isolated containers.
 ///
-/// Creates the layer's base VHD ([`CONTAINER_BASE_VHD`], up to `size`
+/// Creates the base VHD of all sandboxes ([`CONTAINER_BASE_VHD`], up to `size`
 /// bytes, formatted as a writable layer), runs `HcsSetupBaseOSLayer` on the
-/// layer, and creates the empty differencing VHD ([`CONTAINER_SCRATCH_VHD`])
-/// that container sandboxes start from. Any VHDs, `Hives` folder or
-/// `Layout` file left by an earlier setup are removed first, and the new VHDs
-/// again on failure.
+/// layer, and creates the [`CONTAINER_SCRATCH_VHD`] for other tools. The new
+/// VHDs are removed again on failure.
+///
+/// An image that was set up before gets new VHDs. If something uses it, such as
+/// a mounted sandbox, this fails and changes nothing. **Sandboxes that were made
+/// from the image before can't be mounted any more.**
 pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
     let set_up = |disk: VirtualDisk| {
-        // The VHD is formatted while it isn't attached.
-        let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
-        during("format the container image's VHD", formatted)?;
+        during("format the container image's VHD", format_layer(&disk))?;
         drop(disk);
         // A container layer is set up without a VHD handle.
         let options = os_layer_options(OsLayerType::Container);
@@ -208,84 +299,72 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
 /// Sets up the utility VM image of an imported base layer, for Hyper-V
 /// isolated containers. `utility_vm` is the layer's [`UTILITY_VM_FOLDER`].
 ///
-/// Creates the image's base VHD ([`UTILITY_VM_BASE_VHD`], up to `size`
+/// Creates the base VHD of all VMs' disks ([`UTILITY_VM_BASE_VHD`], up to `size`
 /// bytes), attaches it while `HcsSetupBaseOSLayer` writes the utility VM's
-/// system volume to it, and creates the empty differencing VHD
-/// ([`UTILITY_VM_SCRATCH_VHD`]) each utility VM boots from. Leftovers of an
-/// earlier setup are removed first, and the new VHDs again on failure.
+/// system volume to it, and creates the [`UTILITY_VM_SCRATCH_VHD`] for other
+/// tools. The new VHDs are removed again on failure.
+///
+/// An image that was set up before gets new VHDs. If a VM uses it, this fails
+/// and changes nothing. **The disks that VMs got from the image before don't
+/// work any more.**
 ///
 /// Windows can fail with `ERROR_INVALID_FUNCTION` while another image is set
-/// up, also by another program. This then tries again, for a few seconds.
+/// up, also by another program. This then tries again, up to five times.
+///
+/// A VM boots with the files `BCD` and `bootmgfw.efi` in
+/// `Files\EFI\Microsoft\Boot`. If one isn't there, this fails and changes
+/// nothing.
 pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
-    let busy = codes::ERROR_INVALID_FUNCTION;
-    let mut delay = Duration::from_millis(500);
-    loop {
-        match set_up_utility_vm_image(utility_vm, size) {
-            Err(error) if error.code() == busy && delay < Duration::from_secs(10) => {
-                std::thread::sleep(delay);
-                delay *= 2;
-            }
-            result => return result,
-        }
+    for name in ["BCD", "bootmgfw.efi"] {
+        let path = utility_vm.join(r"Files\EFI\Microsoft\Boot").join(name);
+        path.metadata()
+            .map_err(|error| io_error(error, format!("a VM needs {} to boot", path.display())))?;
     }
-}
-
-fn set_up_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
-    let set_up = |disk: VirtualDisk| {
-        let attached = disk
-            .attach()
-            .flags(AttachFlags::NO_DRIVE_LETTER | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY)
-            .attach();
-        during("attach the utility VM's VHD", attached)?;
-        let online = disk.disk().and_then(|device| device.set_online());
-        let done = during("bring the utility VM's disk online", online).and_then(|()| {
-            let options = os_layer_options(OsLayerType::Vm);
-            let handle = Some(disk.as_handle());
-            let done = computestorage::setup_base_os_layer(utility_vm, handle, Some(&options));
-            during("set up the utility VM's image", done)
+    let set_up = |vhd: VirtualDisk| {
+        let options = os_layer_options(OsLayerType::Vm);
+        let done = while_attached(&vhd, |_| {
+            computestorage::setup_base_os_layer(utility_vm, Some(vhd.as_handle()), Some(&options))
         });
-        let detached = disk.detach();
-        done?;
-        during("detach the utility VM's VHD", detached)
+        during("set up the utility VM's image", done)
     };
-    set_up_image(
-        utility_vm,
-        UTILITY_VM_BASE_VHD,
-        UTILITY_VM_SCRATCH_VHD,
-        size,
-        set_up,
-    )
+    let pauses = (0..5).map(|n| Duration::from_millis(500 << n));
+    retry(&[codes::ERROR_INVALID_FUNCTION], pauses, || {
+        set_up_image(
+            utility_vm,
+            UTILITY_VM_BASE_VHD,
+            UTILITY_VM_SCRATCH_VHD,
+            size,
+            set_up,
+        )
+    })
 }
 
 /// Creates the disk a utility VM boots with, at `vhd`: an empty
 /// differencing VHD on top of the image in `utility_vm`, which
-/// [`prepare_utility_vm_image`] set up. Each VM needs its own.
+/// [`prepare_utility_vm_image`] set up. Each VM needs its own. It works for as
+/// long as the image isn't set up again. Its name must end in `.vhdx`.
 pub fn create_utility_vm_scratch(vhd: &Path, utility_vm: &Path) -> Result<()> {
     create_child_vhd(vhd, &utility_vm.join(UTILITY_VM_BASE_VHD))
 }
 
 /// Creates the disk that a Linux container writes to, at `vhd`: an empty VHD
 /// of up to `size` bytes, which the VM formats. Each container needs its own.
+/// Its name must end in `.vhdx`.
 pub fn create_linux_scratch(vhd: &Path, size: u64) -> Result<()> {
     create_vhd(vhd, size).map(drop)
 }
 
 /// Deletes the layer or image at `path` and everything in it
 /// (`HcsDestroyLayer`), including files that only the backup and restore
-/// privileges can remove.
+/// privileges can remove. If something uses it, this fails, and some of its
+/// files may be gone.
 pub fn remove_image(path: &Path) -> Result<()> {
     computestorage::destroy_layer(path)
 }
 
-/// Whether `layer` looks like a base layer: it has a `Files` folder, or a
-/// [`UTILITY_VM_FOLDER`] with a Windows folder in its files. This checks the
-/// layout only, not that the layer is complete.
-pub fn is_base_layer(layer: &Path) -> bool {
-    layer.join("Files").is_dir() || layer.join(r"UtilityVM\Files\Windows").is_dir()
-}
-
-/// A container's writable layer: a VHD on top of a base image. Create one
-/// with [`Sandbox::create`] and mount it with [`Sandbox::mount`].
+/// A container's writable layer: a VHD on top of a base image, in a file whose
+/// name ends in `.vhdx`. Create one with [`Sandbox::create`] and mount it with
+/// [`Sandbox::mount`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sandbox {
     vhd: PathBuf,
@@ -295,7 +374,8 @@ impl Sandbox {
     /// Creates a sandbox VHD at `vhd`: an empty differencing disk on top of
     /// the [`CONTAINER_BASE_VHD`] of `base_image`, which
     /// [`prepare_container_base_image`] set up. The sandbox can grow to that
-    /// VHD's size.
+    /// VHD's size, and further once it is [expanded](Self::expand). It works for
+    /// as long as the image isn't set up again.
     pub fn create(vhd: &Path, base_image: &Path) -> Result<Self> {
         create_child_vhd(vhd, &base_image.join(CONTAINER_BASE_VHD))?;
         Ok(Self::open(vhd))
@@ -305,7 +385,10 @@ impl Sandbox {
     /// `size` bytes, formatted as a writable layer.
     pub fn create_blank(vhd: &Path, size: u64) -> Result<Self> {
         let disk = create_vhd(vhd, size)?;
-        let formatted = computestorage::format_writable_layer_vhd(disk.as_handle());
+        let formatted = during(
+            format_args!("format {}", vhd.display()),
+            format_layer(&disk),
+        );
         drop(disk);
         clean_up_on_error(formatted, &[vhd])?;
         Ok(Self::open(vhd))
@@ -323,41 +406,62 @@ impl Sandbox {
         &self.vhd
     }
 
-    /// Attaches the sandbox and merges the read-only `layers` under it.
+    /// Lets the sandbox grow to at least `size` bytes. It must not be mounted.
+    pub fn expand(&self, size: u64) -> Result<()> {
+        let expanded = (|| {
+            let vhd = self.open_vhd()?;
+            if vhd.size()?.virtual_size < size {
+                vhd.resize(size, ResizeFlags::empty())?;
+            }
+            while_attached(&vhd, |disk| {
+                disk.bring_volume_online(VOLUME_TIMEOUT)?;
+                disk.expand_volume().map(drop)
+            })
+        })();
+        during(format_args!("expand {}", self.vhd.display()), expanded)
+    }
+
+    /// Attaches the sandbox and merges the read-only `layers` under it, from
+    /// the topmost parent down to the base layer. [`layer_data`] makes them
+    /// from the layers' folders.
+    ///
+    /// Use the same layers with the same IDs whenever the sandbox is mounted:
+    /// it refers to its layers by their IDs.
     ///
     /// The VHD is attached without a drive letter and brought online. Then
     /// its volume is initialized as the writable layer on top of `layers`
     /// (`HcsInitializeWritableLayer`), and the storage filter is attached
     /// (`HcsAttachLayerStorageFilter`). The container's file system is then
-    /// at [`MountedSandbox::path`]. List `layers` from the topmost parent
-    /// down to the base layer.
+    /// at [`MountedSandbox::path`].
     ///
     /// With the `UnionFS` filter type, `layers` is one mounted CimFS image,
     /// and `HcsAttachOverlayFilter` joins it instead.
     pub fn mount(&self, layers: &LayerData) -> Result<MountedSandbox> {
-        let layer_data = to_json(layers);
-        let disk = self.attach()?;
-        let mounted = (|| {
-            let path = computestorage::layer_vhd_mount_path(disk.as_handle())?;
-            if layers.filter_type == Some(FileSystemFilterType::UnionFS) {
-                computestorage::attach_overlay_filter(&path, &union_layer_data(layers))?;
-            } else {
-                computestorage::initialize_writable_layer(&path, &layer_data, None)?;
-                computestorage::attach_layer_storage_filter(&path, &layer_data)?;
-            }
-            Ok(path)
-        })();
-        match mounted {
-            Ok(path) => Ok(MountedSandbox {
-                disk: Some(disk),
-                path,
-                layers: layers.clone(),
-            }),
-            Err(error) => {
-                let _ = disk.detach();
-                Err(error)
-            }
+        // On Windows Server 2019, a disk that was just attached can be missing
+        // for a moment when many are attached at once.
+        let missing = [
+            codes::ERROR_NOT_READY,
+            HResult::from_win32(ERROR_DEVICE_NOT_CONNECTED),
+        ];
+        let pauses = [Duration::from_millis(100); 5];
+        let mounted = retry(&missing, pauses, || self.mount_once(layers));
+        during(format_args!("mount {}", self.vhd.display()), mounted)
+    }
+
+    fn mount_once(&self, layers: &LayerData) -> Result<MountedSandbox> {
+        let vhd = self.open_vhd()?;
+        let disk = attach(&vhd)?;
+        let path =
+            volume_path(&vhd, &disk).and_then(|path| attach_filter(&path, layers).map(|()| path));
+        drop(disk);
+        if path.is_err() {
+            let _ = vhd.detach();
         }
+        Ok(MountedSandbox {
+            vhd: Some(vhd),
+            path: path?,
+            layers: layers.clone(),
+        })
     }
 
     /// Runs `work` on the sandbox's volume with the VHD attached, but not
@@ -365,57 +469,66 @@ impl Sandbox {
     /// itself.
     #[cfg(feature = "layers")]
     pub(crate) fn with_volume<T>(&self, work: impl FnOnce(&Path) -> Result<T>) -> Result<T> {
-        let disk = self.attach()?;
-        let result =
-            computestorage::layer_vhd_mount_path(disk.as_handle()).and_then(|volume| work(&volume));
-        let detached = disk.detach();
-        let result = result?;
-        detached?;
-        Ok(result)
+        let vhd = during(format_args!("open {}", self.vhd.display()), self.open_vhd())?;
+        while_attached(&vhd, |disk| work(&volume_path(&vhd, disk)?))
     }
 
-    /// Attaches the VHD without a drive letter and brings it online.
-    fn attach(&self) -> Result<VirtualDisk> {
-        let disk = VirtualDisk::open(&self.vhd)
+    fn open_vhd(&self) -> Result<VirtualDisk> {
+        VirtualDisk::open(&self.vhd)
             .flags(OpenFlags::PARENT_CACHED_IO | OpenFlags::IGNORE_RELATIVE_PARENT_LOCATOR)
-            .open()?;
-        disk.attach()
-            .flags(
-                AttachFlags::NO_DRIVE_LETTER
-                    | AttachFlags::NO_SECURITY_DESCRIPTOR
-                    | AttachFlags::BYPASS_DEFAULT_ENCRYPTION_POLICY,
-            )
-            .attach()?;
-        if let Err(error) = disk.disk().and_then(|disk| disk.set_online()) {
-            let _ = disk.detach();
-            return Err(error);
-        }
-        Ok(disk)
+            .open()
     }
 }
 
-/// `layers` for the union file system, which joins only their `Files`.
-fn union_layer_data(layers: &LayerData) -> String {
-    let mut layers = layers.clone();
-    for layer in &mut layers.layers {
-        layer.path = host_path(&Path::new(&layer.path).join("Files"));
+fn is_union(layers: &LayerData) -> bool {
+    layers.filter_type == Some(FileSystemFilterType::UnionFS)
+}
+
+/// Merges `layers` into the sandbox at `volume`.
+fn attach_filter(volume: &Path, layers: &LayerData) -> Result<()> {
+    if is_union(layers) {
+        // The union file system joins only the layers' files.
+        let mut layers = layers.clone();
+        for layer in &mut layers.layers {
+            layer.path = host_path(&Path::new(&layer.path).join("Files"));
+        }
+        let attached = computestorage::attach_overlay_filter(volume, &to_json(&layers));
+        return during("attach the overlay filter", attached);
     }
-    to_json(&layers)
+    let layers = to_json(layers);
+    let initialized = computestorage::initialize_writable_layer(volume, &layers, None);
+    during("initialize the writable layer", initialized)?;
+    let attached = computestorage::attach_layer_storage_filter(volume, &layers);
+    during("attach the storage filter", attached)
+}
+
+/// Undoes [`attach_filter`].
+fn detach_filter(volume: &Path, layers: &LayerData) -> Result<()> {
+    let detached = if is_union(layers) {
+        computestorage::detach_overlay_filter(volume, r#"{"FilterType":"UnionFS"}"#)
+    } else {
+        computestorage::detach_layer_storage_filter(volume)
+    };
+    during("detach the storage filter", detached)
 }
 
 /// A mounted [`Sandbox`]. Dropping it unmounts the sandbox, ignoring
 /// errors; call [`unmount`](Self::unmount) to see them.
+///
+/// It ends with the program: Windows then detaches the VHD, also from a
+/// container that still runs. For a container that should go on, attach the VHD
+/// with virtdisk-rs and `AttachFlags::PERMANENT_LIFETIME`, and use the functions
+/// of [`computestorage`] on it.
 #[derive(Debug)]
 pub struct MountedSandbox {
-    disk: Option<VirtualDisk>,
+    vhd: Option<VirtualDisk>,
     path: PathBuf,
     layers: LayerData,
 }
 
 impl MountedSandbox {
-    /// The sandbox's volume, such as `\\?\Volume{...}`, which has the
-    /// container's merged file system. To list its root, end the path with a
-    /// backslash.
+    /// The sandbox's volume, `\\?\Volume{...}\`, which has the container's
+    /// merged file system.
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -431,16 +544,15 @@ impl MountedSandbox {
     }
 
     fn unmount_inner(&mut self) -> Result<()> {
-        let Some(disk) = self.disk.take() else {
+        let Some(vhd) = self.vhd.take() else {
             return Ok(());
         };
-        let filter = if self.layers.filter_type == Some(FileSystemFilterType::UnionFS) {
-            computestorage::detach_overlay_filter(&self.path, r#"{"FilterType":"UnionFS"}"#)
-        } else {
-            computestorage::detach_layer_storage_filter(&self.path)
-        };
-        let detached = disk.detach();
-        filter.and(detached)
+        let filter = detach_filter(&self.path, &self.layers);
+        let detached = during("detach the VHD", vhd.detach());
+        during(
+            format_args!("unmount {}", self.path.display()),
+            filter.and(detached),
+        )
     }
 }
 

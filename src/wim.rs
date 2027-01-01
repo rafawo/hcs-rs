@@ -10,20 +10,24 @@
 //! installation media: reading, applying and capturing them with
 //! wimgapi.dll, without Dism.exe.
 //!
-//! A WIM file has one or more images, numbered from 1. To boot a utility VM
-//! from one:
+//! A WIM file has one or more images, numbered from 1. This puts the utility VM
+//! of a base layer into one, and then makes it bootable on another host:
 //!
 //! ```no_run
 //! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //!
 //! use hcs_rs::storage;
-//! use hcs_rs::wim::WimFile;
+//! use hcs_rs::wim::{Compression, WimFile};
 //!
-//! let wim = WimFile::open(Path::new(r"D:\sources\install.wim"))?;
+//! let path = Path::new(r"C:\images\vm.wim");
+//! let wim = WimFile::create(path, Compression::Lzx)?;
+//! wim.capture(Path::new(r"C:\layers\nanoserver\UtilityVM\Files"))?;
+//! wim.close()?;
+//!
+//! let wim = WimFile::open(path)?;
 //! println!("{} images: {}", wim.image_count()?, wim.information()?);
-//!
-//! let image = Path::new(r"C:\images\server");
+//! let image = Path::new(r"C:\images\vm");
 //! wim.install(1, image)?;
 //! let scratch = Path::new(r"C:\vm\scratch.vhdx");
 //! storage::create_utility_vm_scratch(scratch, image)?;
@@ -34,22 +38,24 @@
 //! Applying and capturing need administrator rights.
 
 use core::ffi::c_void;
+use core::marker::PhantomData;
 use std::any::Any;
 use std::ops::ControlFlow;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, LocalFree};
 use windows_sys::Win32::Storage::FileSystem::{CREATE_NEW, OPEN_EXISTING};
 use windows_sys::core::{BOOL, PCWSTR};
 use winerror_rs::{Error, Result};
+use winutils_rs::wide::from_wide_ptr_lossy;
 
 use crate::dll::{Dll, dll_functions};
-use crate::error::invalid;
+use crate::error::{invalid, io_error};
 use crate::ffi::{WideArg, check_bool};
 use crate::storage;
-use crate::sync::lock;
+use crate::sync::{Registration, Registry, lock};
 
 static WIMGAPI: Dll = Dll::new("wimgapi.dll", "Windows");
 
@@ -72,12 +78,15 @@ dll_functions! {
 
 /// `WIM_MSG_PROGRESS`, with the percentage done.
 const MESSAGE_PROGRESS: u32 = 0x9478;
+/// `WIM_MSG_ERROR`, with the path of the file that failed.
+const MESSAGE_ERROR: u32 = 0x947f;
 const MESSAGE_SUCCESS: u32 = 0;
 const MESSAGE_ABORT: u32 = u32::MAX;
 const INVALID_CALLBACK: u32 = u32::MAX;
 
 /// How a new WIM file is compressed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
 pub enum Compression {
     /// Not at all.
     None,
@@ -86,6 +95,28 @@ pub enum Compression {
     Xpress,
     /// LZX, which is smaller.
     Lzx,
+}
+
+bitflags::bitflags! {
+    /// How an image is applied or captured: the `WIM_FLAG_*` constants of
+    /// wimgapi.h. [`from_bits_retain`](Self::from_bits_retain) takes its others.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct WimFlags: u32 {
+        /// Compare the applied files with the image, or captured ones that
+        /// look the same with each other.
+        const VERIFY = 0x2;
+        /// Leave out the access lists and owners of directories.
+        const NO_DIRACL = 0x10;
+        /// Leave out the access lists and owners of files.
+        const NO_FILEACL = 0x20;
+        /// Leave the targets of links and junctions as they are. Without this,
+        /// Windows changes those that point into the captured folder with a
+        /// full path: they then point into the folder that the image is applied
+        /// to.
+        const NO_RP_FIX = 0x100;
+        /// Don't leave out extended attributes. **Not tested.**
+        const SUPPORT_EA = 0x8000;
+    }
 }
 
 /// A WIM file or an image in one. The image must close first.
@@ -117,43 +148,113 @@ impl WimHandle {
             .trim_end_matches('\0')
             .to_owned())
     }
+
+    fn close(&mut self) -> Result<()> {
+        let handle = core::mem::replace(&mut self.0, core::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the handle is open, and nothing uses it after this.
+        check_bool(unsafe { WIMCloseHandle(handle) }?)
+    }
 }
 
 impl Drop for WimHandle {
     fn drop(&mut self) {
-        // SAFETY: the handle is open, and nothing uses it after this.
-        let _ = unsafe { WIMCloseHandle(self.0) };
+        let _ = self.close();
     }
 }
 
 type Progress<'a> = dyn FnMut(u32) -> ControlFlow<()> + Send + 'a;
 
+static CALLS: Registry<Mutex<Messages>> = Registry::new();
+
 /// What the message callback uses. Messages can come from any thread.
-struct Messages<'a> {
-    progress: &'a mut Progress<'a>,
+struct Messages {
+    /// `None` after the call, as the closure doesn't live longer.
+    progress: Option<&'static mut Progress<'static>>,
     panic: Option<Box<dyn Any + Send>>,
     stopped: bool,
+    /// The first file that failed.
+    failed: Option<String>,
 }
 
+/// A call whose messages go to a closure.
+struct Call<'a> {
+    messages: Registration<Mutex<Messages>>,
+    progress: PhantomData<&'a mut Progress<'a>>,
+}
+
+impl<'a> Call<'a> {
+    fn new(progress: &'a mut Progress<'a>) -> Self {
+        // SAFETY: `end` takes it out of the registry before `'a` is over, at
+        // the latest when `self` is dropped.
+        let progress: &'static mut Progress<'static> = unsafe { core::mem::transmute(progress) };
+        let messages = CALLS.register(Mutex::new(Messages {
+            progress: Some(progress),
+            panic: None,
+            stopped: false,
+            failed: None,
+        }));
+        Self {
+            messages,
+            progress: PhantomData,
+        }
+    }
+
+    /// Takes the closure away from the callback, once it isn't running. If it
+    /// panicked, this panics in the same way. Returns the file that failed.
+    fn end(self) -> Option<String> {
+        let (panic, failed) = self.take();
+        if let Some(panic) = panic {
+            resume_unwind(panic);
+        }
+        failed
+    }
+
+    fn take(&self) -> (Option<Box<dyn Any + Send>>, Option<String>) {
+        let Some(messages) = CALLS.get(self.messages.context()) else {
+            return (None, None);
+        };
+        let mut messages = lock(&messages);
+        messages.progress = None;
+        (messages.panic.take(), messages.failed.take())
+    }
+}
+
+impl Drop for Call<'_> {
+    fn drop(&mut self) {
+        drop(self.take());
+    }
+}
+
+/// # Safety
+///
+/// The `wparam` of [`MESSAGE_ERROR`] is a NUL-terminated string.
 unsafe extern "system" fn on_message(
     message: u32,
     wparam: usize,
     _: isize,
     context: *mut c_void,
 ) -> u32 {
-    // SAFETY: the context is the `Mutex<Messages>` that `with_progress` keeps
-    // alive until the callback is unregistered.
-    let messages = unsafe { &*context.cast::<Mutex<Messages<'_>>>() };
-    let mut messages = lock(messages);
+    let Some(messages) = CALLS.get(context) else {
+        return MESSAGE_SUCCESS;
+    };
+    let messages = &mut *lock(&messages);
     if message == MESSAGE_PROGRESS && !messages.stopped {
-        let progress = &mut messages.progress;
-        match catch_unwind(AssertUnwindSafe(|| progress(wparam as u32))) {
-            Ok(flow) => messages.stopped = flow.is_break(),
-            Err(panic) => {
-                messages.panic = Some(panic);
-                messages.stopped = true;
+        if let Some(progress) = &mut messages.progress {
+            match catch_unwind(AssertUnwindSafe(|| progress(wparam as u32))) {
+                Ok(flow) => messages.stopped = flow.is_break(),
+                Err(panic) => {
+                    messages.panic = Some(panic);
+                    messages.stopped = true;
+                }
             }
         }
+    }
+    if message == MESSAGE_ERROR && messages.failed.is_none() {
+        // SAFETY: as the caller promises.
+        messages.failed = Some(unsafe { from_wide_ptr_lossy(wparam as *const u16) });
     }
     // Not every message can stop it, so all of them try.
     if messages.stopped {
@@ -163,7 +264,8 @@ unsafe extern "system" fn on_message(
     }
 }
 
-/// An open WIM file.
+/// An open WIM file. Dropping it closes the file and ignores errors: call
+/// [`close`](Self::close) to see them.
 #[derive(Debug)]
 pub struct WimFile {
     wim: WimHandle,
@@ -189,10 +291,9 @@ impl WimFile {
                 path.display()
             ))
         })?;
-        let temporary = WideArg::path(&std::env::temp_dir())?;
-        // SAFETY: the file is open and the path lives across the call.
-        check_bool(unsafe { WIMSetTemporaryPath(wim.0, temporary.as_ptr()) }?)?;
-        Ok(Self { wim })
+        let wim = Self { wim };
+        wim.set_temporary_folder(&std::env::temp_dir())?;
+        Ok(wim)
     }
 
     /// Opens a WIM file to read its images.
@@ -213,6 +314,23 @@ impl WimFile {
             Compression::Lzx => 2,
         };
         Self::open_with(path, GENERIC_READ | GENERIC_WRITE, CREATE_NEW, compression)
+    }
+
+    /// Has Windows write the temporary files for applying and capturing to
+    /// `folder`. The default is [`std::env::temp_dir`].
+    pub fn set_temporary_folder(&self, folder: &Path) -> Result<()> {
+        let path = WideArg::path(folder)?;
+        // SAFETY: the file is open and the path lives across the call.
+        let set = unsafe { WIMSetTemporaryPath(self.wim.0, path.as_ptr()) }.and_then(check_bool);
+        set.map_err(|error| {
+            let folder = folder.display();
+            error.context(format_args!("could not use {folder} for temporary files"))
+        })
+    }
+
+    /// Closes the file. An image that was added may only be complete then.
+    pub fn close(mut self) -> Result<()> {
+        self.wim.close()
     }
 
     /// How many images the file has.
@@ -245,52 +363,50 @@ impl WimFile {
         progress: &mut Progress<'_>,
         work: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let messages = Mutex::new(Messages {
-            progress,
-            panic: None,
-            stopped: false,
-        });
-        let context = (&raw const messages).cast_mut().cast();
-        // SAFETY: the file is open, and `messages` lives until the callback
-        // is unregistered below.
+        let call = Call::new(progress);
+        let context = call.messages.context().cast_mut();
+        // SAFETY: the file is open, and the context is only a key.
         let registered = unsafe { WIMRegisterMessageCallback(self.wim.0, on_message, context) }?;
         if registered == INVALID_CALLBACK {
             return Err(Error::from_last_error());
         }
         let result = work();
-        // SAFETY: the callback was registered above.
-        let removed = unsafe { WIMUnregisterMessageCallback(self.wim.0, on_message) };
-        let messages = messages
-            .into_inner()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(panic) = messages.panic {
-            resume_unwind(panic);
-        }
-        let result = result?;
-        removed.and_then(check_bool)?;
-        Ok(result)
+        // SAFETY: the callback was registered above. If this fails, its later
+        // messages find nothing.
+        let _ = unsafe { WIMUnregisterMessageCallback(self.wim.0, on_message) };
+        let failed = call.end();
+        result.map_err(|error| match failed {
+            Some(file) => error.context(file),
+            None => error,
+        })
     }
 
     /// Writes the files of the image `index`, from 1, to the folder `target`,
-    /// which must exist.
+    /// which is created if needed. Links keep their targets
+    /// ([`WimFlags::NO_RP_FIX`]).
     pub fn apply(&self, index: u32, target: &Path) -> Result<()> {
-        self.apply_with(index, target, |_| ControlFlow::Continue(()))
+        let go_on = |_| ControlFlow::Continue(());
+        self.apply_with(index, target, WimFlags::NO_RP_FIX, go_on)
     }
 
-    /// Applies an image as [`apply`](Self::apply) does, and calls `progress`
-    /// with the percentage done. Return [`ControlFlow::Break`] to stop, which
-    /// leaves the files written so far and returns an error.
+    /// Applies an image as [`apply`](Self::apply) does, but with `flags`, and
+    /// calls `progress` with the percentage done. Return
+    /// [`ControlFlow::Break`] to stop, which leaves the files written so far and
+    /// returns an error.
     pub fn apply_with(
         &self,
         index: u32,
         target: &Path,
+        flags: WimFlags,
         mut progress: impl FnMut(u32) -> ControlFlow<()> + Send,
     ) -> Result<()> {
         let image = self.load(index)?;
+        std::fs::create_dir_all(target)
+            .map_err(|error| io_error(error, format!("could not create {}", target.display())))?;
         let target_arg = WideArg::path(target)?;
         self.with_progress(&mut progress, || {
             // SAFETY: the image is open and the path lives across the call.
-            check_bool(unsafe { WIMApplyImage(image.0, target_arg.as_ptr(), 0) }?)
+            check_bool(unsafe { WIMApplyImage(image.0, target_arg.as_ptr(), flags.bits()) }?)
         })
         .map_err(|error| {
             error.context(format_args!(
@@ -300,31 +416,38 @@ impl WimFile {
         })
     }
 
-    /// Adds an image with everything in the folder `source`.
+    /// Adds an image with everything in the folder `source`, except for extended
+    /// attributes. Links keep their targets ([`WimFlags::NO_RP_FIX`]).
     pub fn capture(&self, source: &Path) -> Result<()> {
-        self.capture_with(source, |_| ControlFlow::Continue(()))
+        self.capture_with(source, WimFlags::NO_RP_FIX, |_| ControlFlow::Continue(()))
     }
 
-    /// Captures an image as [`capture`](Self::capture) does, and calls
-    /// `progress` with the percentage done. Return [`ControlFlow::Break`] to
-    /// stop, which returns an error.
+    /// Captures an image as [`capture`](Self::capture) does, but with `flags`,
+    /// and calls `progress` with the percentage done. Return
+    /// [`ControlFlow::Break`] to stop, which returns an error.
     pub fn capture_with(
         &self,
         source: &Path,
+        flags: WimFlags,
         mut progress: impl FnMut(u32) -> ControlFlow<()> + Send,
     ) -> Result<()> {
         let source_arg = WideArg::path(source)?;
         self.with_progress(&mut progress, || {
             // SAFETY: the file is open and the path lives across the call.
-            let image = unsafe { WIMCaptureImage(self.wim.0, source_arg.as_ptr(), 0) }?;
-            WimHandle::new(image).map(drop)
+            let image = unsafe { WIMCaptureImage(self.wim.0, source_arg.as_ptr(), flags.bits()) }?;
+            WimHandle::new(image)?.close()
         })
         .map_err(|error| error.context(format_args!("could not capture {}", source.display())))
     }
 
-    /// Makes the image `index`, from 1, of a Windows installation bootable as
-    /// a utility VM: applies it to `Files` in the folder `target`, and sets
-    /// `target` up with [`storage::prepare_utility_vm_image`].
+    /// Makes the image `index`, from 1, bootable as a utility VM: applies it to
+    /// `Files` in the folder `target`, and sets `target` up with
+    /// [`storage::prepare_utility_vm_image`]. For another size of the VMs' disks,
+    /// or to see the progress, do both yourself.
+    ///
+    /// The image must be one of a utility VM, such as `UtilityVM\Files` of a base
+    /// layer. Those on installation media aren't: they have no boot files, which
+    /// this only finds out after applying the image.
     ///
     /// `target` is created if needed, and can't have `Files` yet. If this
     /// fails, delete it with [`storage::remove_image`].
@@ -333,7 +456,6 @@ impl WimFile {
         if files.exists() {
             return Err(invalid(format!("{} already exists", files.display())));
         }
-        std::fs::create_dir_all(&files)?;
         self.apply(index, &files)?;
         storage::prepare_utility_vm_image(target, storage::UTILITY_VM_BASE_VHD_SIZE)
     }
@@ -346,5 +468,25 @@ mod tests {
     #[test]
     fn versions_are_as_documented() {
         WIMGAPI.check_versions(&[UNDECLARED], &[]);
+    }
+
+    #[test]
+    fn messages_after_the_call_are_ignored() {
+        let mut reports = Vec::new();
+        let mut progress = |percent| {
+            reports.push(percent);
+            ControlFlow::Break(())
+        };
+        let call = Call::new(&mut progress);
+        let context = call.messages.context().cast_mut();
+        // SAFETY: this message has no string.
+        let send = |percent| unsafe { on_message(MESSAGE_PROGRESS, percent, 0, context) };
+        assert_eq!(send(1), MESSAGE_ABORT);
+        assert_eq!(send(2), MESSAGE_ABORT);
+        call.take();
+        assert_eq!(send(3), MESSAGE_ABORT);
+        drop(call);
+        assert_eq!(send(4), MESSAGE_SUCCESS);
+        assert_eq!(reports, [1]);
     }
 }

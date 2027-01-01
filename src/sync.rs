@@ -34,6 +34,14 @@ pub(crate) fn lock_access_lists() -> MutexGuard<'static, ()> {
     lock(&CHANGES)
 }
 
+/// Keeps other threads from attaching the storage filter of a layer meanwhile.
+/// Windows sometimes times out if several do at once, which is why hcsshim lets
+/// only one do it too.
+pub(crate) fn lock_layer_filters() -> MutexGuard<'static, ()> {
+    static ATTACHING: Mutex<()> = Mutex::new(());
+    lock(&ATTACHING)
+}
+
 /// The live callbacks of one kind. Windows gets the key of a callback as its
 /// context, never a pointer, so a call that arrives after the callback was
 /// removed finds nothing and is ignored.

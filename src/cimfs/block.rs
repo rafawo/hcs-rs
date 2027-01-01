@@ -31,20 +31,102 @@ const MERGE_VERIFIED: u32 = 0x4;
 const MOUNT_DEVICE: u32 = 0x10;
 const MOUNT_FILE: u32 = 0x20;
 
-/// The hash that a verified image's contents are checked against.
+/// The hash that a verified image's contents are checked against, a SHA-256.
 pub type RootHash = [u8; 32];
 
-/// How to mount a [`BlockImage`].
-#[derive(Debug, Clone, Copy, Default)]
-pub struct MountOptions<'a> {
+/// Room for the largest hash that CimFS has, a SHA-512. It writes the hash of
+/// an image without asking for how much room there is.
+const LARGEST_HASH: usize = 64;
+
+/// How to mount a [`BlockImage`]. [`BlockImage::mount`] uses the defaults.
+#[derive(Debug, Clone, Default)]
+#[must_use = "options do nothing until `mount` is called"]
+pub struct MountOptions {
+    sources: Vec<BlockImage>,
+    hash: Option<RootHash>,
+    volume: Option<Guid>,
+}
+
+impl MountOptions {
+    /// The defaults: an image that is neither merged nor verified, as a
+    /// volume with a new ID.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
     /// What the image was [merged](BlockImage::merge) from, in the same
-    /// order. Empty for one that wasn't merged.
-    pub sources: &'a [BlockImage],
-    /// The image's own [hash](BlockImage::root_hash). Reading contents that
-    /// don't match it fails.
-    pub hash: Option<&'a RootHash>,
-    /// The ID that the volume gets, instead of a new one.
-    pub volume: Option<Guid>,
+    /// order.
+    pub fn sources(mut self, sources: &[BlockImage]) -> Self {
+        self.sources = sources.to_vec();
+        self
+    }
+
+    /// The image's own [hash](BlockImage::root_hash), for one that is
+    /// verified. Reading contents that don't match it fails.
+    pub fn hash(mut self, hash: RootHash) -> Self {
+        self.hash = Some(hash);
+        self
+    }
+
+    /// The ID that the volume gets.
+    pub fn volume(mut self, id: Guid) -> Self {
+        self.volume = Some(id);
+        self
+    }
+
+    /// Mounts `image`.
+    pub fn mount(&self, image: &BlockImage) -> Result<MountedImage> {
+        let merged = !self.sources.is_empty();
+        if merged {
+            image.check_sources(&self.sources)?;
+        }
+        let volume = self.volume.map_or_else(Guid::new, Ok)?;
+        // A merged image comes before those it was merged from.
+        let strings: Vec<_> = std::iter::once(image)
+            .chain(&self.sources)
+            .map(|image| Ok((WideArg::path(&image.path)?, WideArg::new(&image.name)?)))
+            .collect::<Result<_>>()?;
+        let paths: Vec<_> = strings
+            .iter()
+            .map(|(folder, name)| CimfsImagePath {
+                folder: folder.as_ptr(),
+                name: name.as_ptr(),
+            })
+            .collect();
+        let (first, count) = (&paths[0], paths.len() as u32);
+        let flags = match image.storage {
+            Storage::File => MOUNT_FILE,
+            Storage::Device => MOUNT_DEVICE,
+        };
+        let id = raw_guid(&volume);
+        const HASH_SIZE: u16 = size_of::<RootHash>() as u16;
+        // SAFETY: `paths` has `count` entries, whose strings live across the
+        // call, as do the ID and the hash, of the size given.
+        let mounted = unsafe {
+            match (merged, &self.hash) {
+                (false, None) => CimMountImage(first.folder, first.name, flags, id),
+                (false, Some(hash)) => CimMountVerifiedImage(
+                    first.folder,
+                    first.name,
+                    flags,
+                    id,
+                    HASH_SIZE,
+                    hash.as_ptr(),
+                ),
+                (true, None) => CimMergeMountImage(count, paths.as_ptr(), flags, id),
+                (true, Some(hash)) => CimMergeMountVerifiedImage(
+                    count,
+                    paths.as_ptr(),
+                    flags,
+                    id,
+                    HASH_SIZE,
+                    hash.as_ptr(),
+                ),
+            }
+        };
+        mounted.and_then(check).map_err(image.error("mount"))?;
+        Ok(MountedImage::from_volume_id(volume))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,10 +164,7 @@ enum Storage {
 /// let merged = BlockImage::file(r"C:\images\merged.bcim", "merged.cim");
 /// let sources = [top, base];
 /// merged.merge(&sources)?;
-/// let mounted = merged.mount_with(&MountOptions {
-///     sources: &sources,
-///     ..MountOptions::default()
-/// })?;
+/// let mounted = MountOptions::new().sources(&sources).mount(&merged)?;
 /// # Ok(())
 /// # }
 /// ```
@@ -103,7 +182,7 @@ impl BlockImage {
     }
 
     /// The image `name`, such as `layer.cim`, on the disk or volume `path`,
-    /// which has no other file system.
+    /// such as `\\.\PhysicalDrive3`, which has no other file system.
     pub fn device(path: impl Into<PathBuf>, name: &str) -> Self {
         Self::new(Storage::Device, path.into(), name)
     }
@@ -129,6 +208,11 @@ impl BlockImage {
     /// The image's name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// Whether the image is in a file, and not on a disk.
+    pub(crate) fn is_in_file(&self) -> bool {
+        self.storage == Storage::File
     }
 
     fn error(&self, what: &str) -> impl FnOnce(Error) -> Error {
@@ -171,8 +255,8 @@ impl BlockImage {
         Ok(writer)
     }
 
-    /// Creates the image, empty. The same contents always give the same
-    /// image.
+    /// Creates the image, empty. The same contents with the same
+    /// [metadata](super::FileMetadata) always give the same image.
     pub fn create(&self) -> Result<ImageWriter> {
         self.create_with(0)
     }
@@ -189,7 +273,13 @@ impl BlockImage {
         if sources.len() < 2 {
             return Err(invalid("merging takes two images or more"));
         }
-        match sources.iter().find(|image| image.storage != self.storage) {
+        self.check_storage(sources)
+    }
+
+    /// Checks that `others` are in files if this image is, or on disks if it
+    /// is on one, without which they can't be merged.
+    pub(crate) fn check_storage(&self, others: &[Self]) -> Result<()> {
+        match others.iter().find(|image| image.storage != self.storage) {
             Some(image) => Err(invalid(format!(
                 "{} and {} must both be files or both be disks",
                 image.path.display(),
@@ -218,7 +308,8 @@ impl BlockImage {
 
     /// Creates the image from two or more others, the topmost first: what is
     /// in one hides what the ones after it have there. Only their metadata is
-    /// copied, so [mounting](MountOptions::sources) it needs them too.
+    /// copied, so [mounting](MountOptions::sources) it needs them too. If this
+    /// fails, delete the image's file.
     pub fn merge(&self, sources: &[Self]) -> Result<()> {
         self.merge_with(sources, 0, 0)
     }
@@ -230,63 +321,10 @@ impl BlockImage {
         self.merge_with(sources, CREATE_VERIFIED, MERGE_VERIFIED)
     }
 
-    /// Mounts the image, which isn't a merged one, without verifying it.
+    /// Mounts the image. One that is merged or verified needs
+    /// [`MountOptions`].
     pub fn mount(&self) -> Result<MountedImage> {
-        self.mount_with(&MountOptions::default())
-    }
-
-    /// Mounts the image as `options` say.
-    pub fn mount_with(&self, options: &MountOptions<'_>) -> Result<MountedImage> {
-        let merged = !options.sources.is_empty();
-        if merged {
-            self.check_sources(options.sources)?;
-        }
-        let volume = options.volume.map_or_else(Guid::new, Ok)?;
-        // A merged image comes before those it was merged from.
-        let strings: Vec<_> = std::iter::once(self)
-            .chain(options.sources)
-            .map(|image| Ok((WideArg::path(&image.path)?, WideArg::new(&image.name)?)))
-            .collect::<Result<_>>()?;
-        let paths: Vec<_> = strings
-            .iter()
-            .map(|(folder, name)| CimfsImagePath {
-                folder: folder.as_ptr(),
-                name: name.as_ptr(),
-            })
-            .collect();
-        let (first, count) = (&paths[0], paths.len() as u32);
-        let flags = match self.storage {
-            Storage::File => MOUNT_FILE,
-            Storage::Device => MOUNT_DEVICE,
-        };
-        let id = raw_guid(&volume);
-        const HASH_SIZE: u16 = size_of::<RootHash>() as u16;
-        // SAFETY: `paths` has `count` entries, whose strings live across the
-        // call, as do the ID and the hash, of the size given.
-        let mounted = unsafe {
-            match (merged, options.hash) {
-                (false, None) => CimMountImage(first.folder, first.name, flags, id),
-                (false, Some(hash)) => CimMountVerifiedImage(
-                    first.folder,
-                    first.name,
-                    flags,
-                    id,
-                    HASH_SIZE,
-                    hash.as_ptr(),
-                ),
-                (true, None) => CimMergeMountImage(count, paths.as_ptr(), flags, id),
-                (true, Some(hash)) => CimMergeMountVerifiedImage(
-                    count,
-                    paths.as_ptr(),
-                    flags,
-                    id,
-                    HASH_SIZE,
-                    hash.as_ptr(),
-                ),
-            }
-        };
-        mounted.and_then(check).map_err(self.error("mount"))?;
-        Ok(MountedImage::from_volume_id(volume))
+        MountOptions::new().mount(self)
     }
 
     /// The root hash of an image from
@@ -294,12 +332,11 @@ impl BlockImage {
     /// [`merge_verified`](Self::merge_verified).
     pub fn root_hash(&self) -> Result<RootHash> {
         let path = WideArg::path(&self.path)?;
-        let mut hash = RootHash::default();
+        let mut hash = [0; LARGEST_HASH];
         let (mut sealed, mut hash_size) = (0, 0);
         let (mut signature_size, mut header_size) = (0, 0);
-        // SAFETY: the path lives across the call, and the outputs are valid.
-        // CimFS's hashes are SHA-256, which `hash` has room for. A null
-        // signature isn't written.
+        // SAFETY: the path lives across the call, and the outputs are valid,
+        // with room for any hash. A null signature isn't written.
         let read = unsafe {
             CimGetVerificationInformation(
                 path.as_ptr(),
@@ -313,30 +350,26 @@ impl BlockImage {
         };
         read.and_then(check)
             .map_err(self.error("get the hash of"))?;
-        check_hash_size(hash_size)?;
         if sealed == 0 {
             return Err(invalid(format!("{} isn't sealed", self.path.display())));
         }
-        Ok(hash)
+        if hash_size != size_of::<RootHash>() as u64 {
+            return Err(unexpected(format!(
+                "the hash of {} has {hash_size} bytes instead of 32",
+                self.path.display()
+            )));
+        }
+        Ok(*hash.first_chunk().expect("32 of 64 bytes"))
     }
-}
-
-fn check_hash_size(size: u64) -> Result<()> {
-    if size == size_of::<RootHash>() as u64 {
-        return Ok(());
-    }
-    Err(unexpected(format!(
-        "the hash has {size} bytes instead of 32"
-    )))
 }
 
 /// Ends the changes to the verified images in `path`, and writes their hash.
 pub(super) fn seal(path: &Path) -> Result<()> {
     let path_arg = WideArg::path(path)?;
-    let mut hash = RootHash::default();
+    let mut hash = [0; LARGEST_HASH];
     let (mut hash_size, mut header_size) = (0, 0);
-    // SAFETY: the path lives across the call, and the outputs are valid.
-    // CimFS's hashes are SHA-256, which `hash` has room for.
+    // SAFETY: the path lives across the call, and the outputs are valid, with
+    // room for any hash.
     check(unsafe {
         CimSealImage(
             path_arg.as_ptr(),
@@ -345,6 +378,5 @@ pub(super) fn seal(path: &Path) -> Result<()> {
             hash.as_mut_ptr(),
         )
     }?)
-    .map_err(|error| error.context(format_args!("could not seal {}", path.display())))?;
-    check_hash_size(hash_size)
+    .map_err(|error| error.context(format_args!("could not seal {}", path.display())))
 }

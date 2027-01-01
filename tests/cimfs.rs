@@ -14,16 +14,18 @@ mod common;
 
 use std::fs::File;
 use std::io::Write;
-use std::os::windows::fs::OpenOptionsExt;
+use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{nanoserver, temp_dir};
+use common::{nanoserver, temp_dir, windows_build};
 use hcs_rs::cimfs::{
     BlockImage, FileMetadata, ImageWriter, MountOptions, MountedImage, remove_image,
 };
+use hcs_rs::codes;
 use hcs_rs::container::Container;
 use hcs_rs::layers::{self, LayerStore, cim};
+use hcs_rs::schema::layer_management::LayerData;
 use hcs_rs::storage::Sandbox;
 use winutils_rs::guid::Guid;
 
@@ -58,15 +60,20 @@ fn writes_forks_and_mounts_images() {
     image.add_hard_link("docs/old.txt", "same.txt").unwrap();
     image.add_file("empty.txt", 0, &plain).unwrap();
     image.commit().unwrap();
+    let error = ImageWriter::create(&folder, "base.cim").unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_FILE_EXISTS, "{error:#}");
 
     let mut image = ImageWriter::fork(&folder, "base.cim", "top.cim").unwrap();
     image.remove("docs/gone.txt").unwrap();
     println!("removed twice: {:?}", image.remove("docs/gone.txt"));
     add(&mut image, "docs/changed.txt", "after", &plain);
     image.add_hard_link("docs/old.txt", "link.txt").unwrap();
+    let error = image.write_all(b"1").unwrap_err();
+    assert!(error.to_string().contains("no file"), "{error}");
     // Too few and too many bytes.
     image.add_file("short.txt", 5, &plain).unwrap();
-    assert!(image.write_all(b"123456").is_err());
+    let error = image.write_all(b"123456").unwrap_err();
+    assert!(error.to_string().contains("short.txt"), "{error}");
     let error = image.add_directory("more", &plain).unwrap_err();
     assert!(format!("{error:?}").contains("short.txt"), "{error:?}");
     drop(image);
@@ -77,6 +84,8 @@ fn writes_forks_and_mounts_images() {
     add(&mut image, "docs/changed.txt", "after", &plain);
     image.add_hard_link("docs/old.txt", "link.txt").unwrap();
     image.commit().unwrap();
+    let error = ImageWriter::fork(&folder, "base.cim", "top.cim").unwrap_err();
+    assert_eq!(error.code(), codes::ERROR_FILE_EXISTS, "{error:#}");
 
     let volume = Guid::new().unwrap();
     let base = MountedImage::mount_with_id(&folder, "base.cim", volume).unwrap();
@@ -120,20 +129,38 @@ fn merges_and_verifies_block_images() {
     let folder = temp_dir("block-cims");
     let plain = FileMetadata::default();
     let image = |name: &str| BlockImage::file(folder.join(format!("{name}.bcim")), name);
-    let base = image("base.cim");
-    if let Err(error) = base.create() {
-        println!("skipped, Windows can't write block images: {error:?}");
+
+    // Importing a layer checks its images before it writes anything.
+    let disk = BlockImage::device(r"\\.\PhysicalDrive99", "disk.cim");
+    let import = |image: &BlockImage, parent: &BlockImage| {
+        let parents = std::slice::from_ref(parent);
+        let error = cim::import_block_layer(image, parents, std::io::empty()).unwrap_err();
+        format!("{error:#}")
+    };
+    let error = import(&disk, &disk);
+    assert!(error.contains("PhysicalDrive99 is a disk"), "{error}");
+    let error = import(&image("file.cim"), &disk);
+    assert!(error.contains("must both be files"), "{error}");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+
+    let build = windows_build();
+    if build < 27766 {
+        println!("skipped, build {build} has no block images");
+        let base = image("base.cim");
+        let error = base.create().unwrap_err();
+        println!("{error:#}");
         let sources = [image("top.cim"), base.clone()];
-        let merged = MountOptions {
-            sources: &sources,
-            ..MountOptions::default()
-        };
-        assert!(base.mount_with(&merged).is_err());
+        let options = MountOptions::new().sources(&sources);
+        assert!(options.mount(&base).is_err());
         assert!(base.merge(&sources[..1]).is_err());
         std::fs::remove_dir_all(&folder).unwrap();
         return;
     }
     for verified in [false, true] {
+        if verified && build < 27800 {
+            println!("skipped, build {build} has no verified images");
+            break;
+        }
         let image = |name: &str| image(&format!("{name}-{verified}.cim"));
         let create = |image: &BlockImage| match verified {
             false => image.create().unwrap(),
@@ -152,29 +179,30 @@ fn merges_and_verifies_block_images() {
         top.commit().unwrap();
 
         let merged = image("merged");
-        let hash = if verified {
+        let volume = Guid::new().unwrap();
+        let mut options = MountOptions::new().sources(&sources).volume(volume);
+        if verified {
             merged.merge_verified(&sources).unwrap();
             let hash = sources[1].root_hash().unwrap();
             assert_ne!(hash, merged.root_hash().unwrap());
-            let base = MountOptions {
-                hash: Some(&hash),
-                ..MountOptions::default()
-            };
-            let base = sources[1].mount_with(&base).unwrap();
+            let base = MountOptions::new().hash(hash).mount(&sources[1]).unwrap();
             let kept = std::fs::read(base.path().join("kept.txt")).unwrap();
             assert_eq!(kept, b"kept");
-            Some(merged.root_hash().unwrap())
+            options = options.hash(merged.root_hash().unwrap());
+
+            // The same layer always gives the same image.
+            let hashes = ["once", "twice"].map(|name| {
+                let image = image(name);
+                let archive = small_layer();
+                cim::import_verified_block_layer(&image, &[], archive.as_slice()).unwrap();
+                image.root_hash().unwrap()
+            });
+            assert_eq!(hashes[0], hashes[1]);
         } else {
             merged.merge(&sources).unwrap();
-            None
-        };
-        let volume = Guid::new().unwrap();
-        let options = MountOptions {
-            sources: &sources,
-            hash: hash.as_ref(),
-            volume: Some(volume),
-        };
-        let mounted = merged.mount_with(&options).unwrap();
+            println!("{:#}", merged.root_hash().unwrap_err());
+        }
+        let mounted = options.mount(&merged).unwrap();
         assert_eq!(mounted.volume_id(), volume);
         let read = |path: &str| std::fs::read_to_string(mounted.path().join(path));
         assert_eq!(read("kept.txt").unwrap(), "kept");
@@ -186,13 +214,10 @@ fn merges_and_verifies_block_images() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Runs `command` with cmd in a container from the image `name`.
-fn run(folder: &Path, name: &str, commands: &[&str]) -> Vec<String> {
-    let image = MountedImage::mount(folder, name).unwrap();
-    let vhd = folder.join(format!("{name}.vhdx"));
-    let sandbox = Sandbox::create_blank(&vhd, 20 << 30).unwrap();
-    let mounted = sandbox.mount(&cim::layer_data(&image)).unwrap();
-    let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+/// Runs `commands` with cmd in a container, and returns what they print.
+fn run(sandbox: &Sandbox, layers: &LayerData, commands: &[&str]) -> Vec<String> {
+    let id = format!("hcs-rs-test-{}", Guid::new().unwrap());
+    let mounted = sandbox.mount(layers).unwrap();
     let container = Container::builder(&id).create(mounted).unwrap();
     container.start().unwrap();
     let outputs = commands
@@ -208,14 +233,30 @@ fn run(folder: &Path, name: &str, commands: &[&str]) -> Vec<String> {
             String::from_utf8_lossy(&output.stdout).trim().to_owned()
         })
         .collect();
+    // This saves the registry.
+    container.shutdown().unwrap();
+    container.wait(Some(Duration::from_secs(60))).unwrap();
     container.close().unwrap();
-    image.dismount().unwrap();
-    wait_until_unused(folder);
     outputs
 }
 
-/// Windows Server 2022 uses an image for a moment after it was dismounted, and
-/// can use it for good if it's mounted again meanwhile.
+/// Runs each of `rounds` in a container on the image `name`, all of them with
+/// the same sandbox.
+fn run_from_image(folder: &Path, name: &str, rounds: &[&[&str]]) -> Vec<String> {
+    let vhd = folder.join(format!("{name}.vhdx"));
+    let sandbox = Sandbox::create_blank(&vhd, 20 << 30).unwrap();
+    let volume = Guid::new().unwrap();
+    let mut outputs = Vec::new();
+    for commands in rounds {
+        let image = MountedImage::mount_with_id(folder, name, volume).unwrap();
+        outputs.extend(run(&sandbox, &cim::layer_data(&image), commands));
+        image.dismount().unwrap();
+        wait_until_unused(folder);
+    }
+    outputs
+}
+
+/// Windows Server 2022 can use an image for a moment after it was dismounted.
 fn wait_until_unused(images: &Path) {
     const DELETE: u32 = 0x10000;
     let in_use = |path: PathBuf| File::options().access_mode(DELETE).open(path).is_err();
@@ -231,7 +272,8 @@ fn wait_until_unused(images: &Path) {
     println!("unused after {:?}", start.elapsed());
 }
 
-/// Nano Server and a layer with changed files and registry, from images.
+/// Nano Server and a layer with changed files and registry, from images. Also,
+/// what a container changed is still there when its sandbox is mounted again.
 #[test]
 fn runs_containers_from_images() {
     let folder = temp_dir("cim-layers");
@@ -243,24 +285,26 @@ fn runs_containers_from_images() {
     assert!(layers.next().is_none(), "Nano Server has one layer");
     let diff_id = layer.diff_id().to_string();
     let base = store.import(&diff_id, None, layer.open().unwrap()).unwrap();
-    let sandbox = base.create_sandbox(&folder.join("sandbox.vhdx")).unwrap();
-    let mounted = sandbox.mount(&base.layer_data().unwrap()).unwrap();
-    let id = format!("hcs-rs-test-cim-change-{}", std::process::id());
-    let container = Container::builder(&id).create(mounted).unwrap();
-    container.start().unwrap();
-    for command in [
-        r"/c echo made in a container> C:\made.txt",
-        r"/c reg add HKLM\Software\hcs-rs /v Test /d changed",
-        r"/c del C:\License.txt",
-    ] {
-        let command = container.command("cmd").raw_arg(command);
-        let output = command.user("ContainerAdministrator").output().unwrap();
-        println!("{output:?}");
-        assert!(output.status.success());
-    }
-    container.shutdown().unwrap();
-    container.wait(Some(Duration::from_secs(60))).unwrap();
-    container.close().unwrap();
+    let vhd = folder.join("sandbox.vhdx");
+    let sandbox = base.create_sandbox(&vhd).unwrap();
+    let parents = base.layer_data().unwrap();
+    let make = [
+        r"echo made in a container> C:\made.txt",
+        r"reg add HKLM\Software\hcs-rs /v Test /d changed",
+        r"del C:\License.txt",
+    ];
+    run(&sandbox, &parents, &make);
+    let look = [
+        r"type C:\made.txt",
+        r"reg query HKLM\Software\hcs-rs /v Test",
+        r"if exist C:\License.txt echo there",
+    ];
+    let check_changed = |outputs: &[String]| {
+        assert_eq!(outputs[0], "made in a container");
+        assert!(outputs[1].contains("changed"));
+        assert_eq!(outputs[2], "");
+    };
+    check_changed(&run(&Sandbox::open(&vhd), &parents, &look));
     let mut change = Vec::new();
     layers::export_sandbox(&sandbox, &base.paths(), &mut change).unwrap();
 
@@ -273,25 +317,11 @@ fn runs_containers_from_images() {
     println!("{:?}", imported.unwrap());
     wait_until_unused(&images);
 
-    let commands = [
-        "ver",
-        r"type C:\made.txt",
-        r"reg query HKLM\Software\hcs-rs /v Test",
-        r"if exist C:\License.txt echo there",
-        r"echo written> C:\new.txt& type C:\new.txt",
-    ];
-    let outputs = run(&images, "base.cim", &commands);
-    assert!(outputs[0].contains("Microsoft Windows"));
-    assert_eq!(outputs[1], "");
-    assert_eq!(outputs[2], "");
-    assert_eq!(outputs[3], "there");
-    assert_eq!(outputs[4], "written");
-    let outputs = run(&images, "top.cim", &commands);
-    assert!(outputs[0].contains("Microsoft Windows"));
-    assert_eq!(outputs[1], "made in a container");
-    assert!(outputs[2].contains("changed"));
-    assert_eq!(outputs[3], "");
-    assert_eq!(outputs[4], "written");
+    check_changed(&run_from_image(&images, "top.cim", &[&look]));
+    // Without the change, until a container makes it again.
+    let outputs = run_from_image(&images, "base.cim", &[&look, &make, &look]);
+    assert_eq!(outputs[..3], ["", "", "there"]);
+    check_changed(&outputs[6..]);
 
     remove_image(&images, "top.cim").unwrap();
     remove_image(&images, "base.cim").unwrap();
@@ -299,9 +329,8 @@ fn runs_containers_from_images() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-#[test]
-fn a_failed_import_leaves_no_image() {
-    let folder = temp_dir("cimfs-failed");
+/// A base layer with a single file of four megabytes.
+fn small_layer() -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_ustar();
     header.set_path("Files/").unwrap();
@@ -315,7 +344,13 @@ fn a_failed_import_leaves_no_image() {
     header.set_size(content.len() as u64);
     header.set_cksum();
     tar.append(&header, content.as_slice()).unwrap();
-    let archive = tar.into_inner().unwrap();
+    tar.into_inner().unwrap()
+}
+
+#[test]
+fn a_failed_import_leaves_no_image() {
+    let folder = temp_dir("cimfs-failed");
+    let archive = small_layer();
 
     // It ends in the middle of the file.
     let half = &archive[..archive.len() / 2];
@@ -328,5 +363,14 @@ fn a_failed_import_leaves_no_image() {
 
     // Whatever is left isn't in the way.
     cim::import_layer(&folder, "layer.cim", None, archive.as_slice()).unwrap();
+
+    // What the import adds has no time, which would make the image differ.
+    let image = MountedImage::mount(&folder, "layer.cim").unwrap();
+    for added in ["Hives", "layout"] {
+        let metadata = std::fs::metadata(image.path().join(added)).unwrap();
+        let times = [metadata.creation_time(), metadata.last_write_time()];
+        assert_eq!(times, [0, 0], "{added}");
+    }
+    image.dismount().unwrap();
     remove_image(&folder, "layer.cim").unwrap();
 }

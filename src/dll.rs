@@ -115,7 +115,7 @@ impl Dll {
     pub(crate) fn check_versions(&self, names: &[&[&str]], newer: &[(&str, Option<u32>)]) {
         /// Windows Server 2022 and 2025.
         const IN_CI: [u32; 2] = [20348, 26100];
-        let build = windows_build();
+        let build = windows_build().unwrap();
         let mut wrong = Vec::new();
         for name in names.concat() {
             let found = self.exports(name).unwrap();
@@ -137,17 +137,6 @@ impl Dll {
             assert!(names.concat().contains(name), "{name} isn't called");
         }
     }
-}
-
-/// The build number of this Windows.
-#[cfg(test)]
-pub(crate) fn windows_build() -> u32 {
-    let version = std::process::Command::new("cmd")
-        .args(["/c", "ver"])
-        .output();
-    let version = String::from_utf8_lossy(&version.unwrap().stdout).into_owned();
-    let build = version.split("10.0.").nth(1).unwrap().split('.').next();
-    build.unwrap().parse().unwrap()
 }
 
 /// Declares crate-private wrappers that call DLL functions loaded at run time.
@@ -199,6 +188,41 @@ macro_rules! dll_functions {
 
 pub(crate) use dll_functions;
 
+#[cfg(any(test, feature = "storage"))]
+pub(crate) use version::windows_build;
+
+#[cfg(any(test, feature = "storage"))]
+mod version {
+    use windows_sys::Win32::Foundation::NTSTATUS;
+    use windows_sys::Win32::System::SystemInformation::OSVERSIONINFOW;
+
+    use super::{Dll, Result};
+    use crate::error::check_nt;
+
+    pub(super) static NTDLL: Dll = Dll::new("ntdll.dll", "Windows");
+
+    dll_functions! {
+        undeclared from NTDLL;
+
+        fn RtlGetVersion(version: *mut OSVERSIONINFOW) -> NTSTATUS;
+    }
+
+    /// The build number of this Windows, such as 20348. `GetVersionExW` only
+    /// gives the real one to programs that have a manifest.
+    pub(crate) fn windows_build() -> Result<u32> {
+        let mut version = OSVERSIONINFOW {
+            dwOSVersionInfoSize: size_of::<OSVERSIONINFOW>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: `version` is writable, and says how large it is.
+        let status = unsafe { RtlGetVersion(&mut version) }?;
+        check_nt(status, || {
+            "could not find out the version of Windows".into()
+        })?;
+        Ok(version.dwBuildNumber)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -224,6 +248,17 @@ mod tests {
             unsafe { DLL.function::<GetTickCount>(&CACHE, "HcsRsNoSuchFunction") }.unwrap_err();
         assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
         assert!(error.detail().unwrap().contains("HcsRsNoSuchFunction"));
+    }
+
+    #[test]
+    fn windows_build_is_that_of_ver() {
+        let ver = std::process::Command::new("cmd")
+            .args(["/c", "ver"])
+            .output();
+        let ver = String::from_utf8_lossy(&ver.unwrap().stdout).into_owned();
+        let build = format!("10.0.{}.", windows_build().unwrap());
+        assert!(ver.contains(&build), "{ver}: {build}");
+        version::NTDLL.check_versions(&[version::UNDECLARED], &[]);
     }
 
     #[test]
