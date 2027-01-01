@@ -25,11 +25,13 @@ use std::sync::{Arc, MutexGuard};
 use serde_json::Value;
 use winerror_rs::{Result, codes};
 
-use super::Machine;
+use super::{Machine, socket_service_path};
+use crate::Guid;
 use crate::computecore::{OperationFuture, block_on, grant_vm_access, revoke_vm_access};
 use crate::error::invalid;
 use crate::json::{to_json, to_value};
 use crate::schema;
+use crate::schema::hvsocket::HvSocketServiceConfig;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::requests::system::ModifySettingRequest;
@@ -197,6 +199,18 @@ impl Resources {
         let add = in_guest(ModifyRequestType::Add, resource.clone(), settings);
         let remove = in_guest(ModifyRequestType::Remove, resource, removal);
         self.change(&add, [remove]).await
+    }
+
+    /// Lets the guest use a Hyper-V socket service as `config` says.
+    pub(crate) async fn socket_service(
+        &mut self,
+        service: Guid,
+        config: &HvSocketServiceConfig,
+    ) -> Result<()> {
+        let path = socket_service_path(service);
+        let update = on_host(ModifyRequestType::Update, &path, to_value(config));
+        let remove = on_host(ModifyRequestType::Remove, &path, Value::Null);
+        self.change(&update, [remove]).await
     }
 
     /// Lets the VM open a file, until this is undone.

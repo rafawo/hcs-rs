@@ -46,7 +46,7 @@ containers = [
 images = ["storage"]
 # The protocol of the agent in a utility VM, without HCS in between. Windows
 # only; adds no dependency.
-guest = ["containers", "sockets"]
+guest = ["containers", "sockets", "windows-sys/Win32_System_Time"]
 # Confidential utility VMs (AMD SEV-SNP), and the security policy of their
 # agent. Windows only. Not tested on real hardware.
 confidential = ["guest"]

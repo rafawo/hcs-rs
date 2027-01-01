@@ -48,18 +48,25 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::Security::Cryptography::{
     BCRYPT_USE_SYSTEM_PREFERRED_RNG, BCryptGenRandom,
 };
+use windows_sys::Win32::System::Time::{
+    GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+};
 use winerror_rs::{Error, HResult, Result, codes};
 use winutils_rs::guid::Guid;
+use winutils_rs::wide;
 
 use self::bridge::{Bridge, Call, VM};
 use crate::computecore::{block_on, block_on_until};
 use crate::container::{Child, Command};
 use crate::error::unexpected;
-use crate::json::from_json;
+use crate::json::{from_json, to_json, to_value};
+use crate::schema::requests::system::{PropertyQuery, PropertyType};
 use crate::schema::responses::system::Properties;
+use crate::schema::virtual_machines::resources::{SystemTime, TimeZoneInformation};
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream};
 use crate::sync::Promise;
 #[cfg(feature = "confidential")]
@@ -106,6 +113,7 @@ pub struct GuestListener {
     entropy: Option<HvSocketListener>,
     log: Option<(HvSocketListener, Box<dyn io::Write + Send>)>,
     os: Guest,
+    time_zone: Option<TimeZoneInformation>,
 }
 
 impl fmt::Debug for GuestListener {
@@ -133,6 +141,34 @@ fn random(buffer: &mut [u8]) -> Result<()> {
         return Err(HResult::from_nt(status).into());
     }
     Ok(())
+}
+
+/// The host's time zone.
+fn host_time_zone() -> Result<TimeZoneInformation> {
+    let mut zone = TIME_ZONE_INFORMATION::default();
+    // SAFETY: `zone` is writable.
+    if unsafe { GetTimeZoneInformation(&mut zone) } == TIME_ZONE_ID_INVALID {
+        return Err(Error::from_last_error());
+    }
+    let date = |date: SYSTEMTIME| SystemTime {
+        year: date.wYear,
+        month: date.wMonth,
+        day_of_week: date.wDayOfWeek,
+        day: date.wDay,
+        hour: date.wHour,
+        minute: date.wMinute,
+        second: date.wSecond,
+        milliseconds: date.wMilliseconds,
+    };
+    Ok(TimeZoneInformation {
+        bias: zone.Bias,
+        standard_name: wide::from_wide_lossy(&zone.StandardName),
+        standard_date: date(zone.StandardDate),
+        standard_bias: zone.StandardBias,
+        daylight_name: wide::from_wide_lossy(&zone.DaylightName),
+        daylight_date: date(zone.DaylightDate),
+        daylight_bias: zone.DaylightBias,
+    })
 }
 
 impl GuestListener {
@@ -164,9 +200,7 @@ impl GuestListener {
     }
 
     fn listen(vm: &UtilityVm) -> Result<Self> {
-        let properties = vm.system().properties(None)?;
-        let properties: Properties = from_json(&properties, "the VM's properties")?;
-        let id = properties.runtime_id;
+        let id = vm.socket_id()?;
         let os = vm.machine.guest;
         let addr = match os {
             Guest::Linux => HvSocketAddr::vsock(id, LINUX_PORT),
@@ -181,7 +215,14 @@ impl GuestListener {
             entropy: None,
             log: None,
             os,
+            time_zone: None,
         })
+    }
+
+    /// Sets the time zone that a Windows guest gets, instead of the host's.
+    /// Call it before [`accept`](Self::accept). Linux guests stay in UTC.
+    pub fn set_time_zone(&mut self, time_zone: TimeZoneInformation) {
+        self.time_zone = Some(time_zone);
     }
 
     /// Waits for the VM to start and its agent to connect, forever if
@@ -213,7 +254,15 @@ impl GuestListener {
             }
         }
         let stream = self.listener.accept_async().await?;
-        GuestConnection::new(stream, self.os, true).await
+        let mut config = json!({ "SystemType": "Container" });
+        if self.os == Guest::Windows {
+            let time_zone = match &self.time_zone {
+                Some(time_zone) => time_zone.clone(),
+                None => host_time_zone()?,
+            };
+            config["TimeZoneInformation"] = to_value(&time_zone);
+        }
+        GuestConnection::new(stream, self.os, Some(config)).await
     }
 
     /// Waits as [`accept`](Self::accept) does, for the agent of a VM that
@@ -228,7 +277,7 @@ impl GuestListener {
     /// [`accept_again`](Self::accept_again) describes.
     pub async fn accept_again_async(&mut self) -> Result<GuestConnection> {
         let stream = self.listener.accept_async().await?;
-        GuestConnection::new(stream, self.os, false).await
+        GuestConnection::new(stream, self.os, None).await
     }
 }
 
@@ -289,7 +338,8 @@ impl fmt::Debug for GuestConnection {
 }
 
 impl GuestConnection {
-    async fn new(stream: HvSocketStream, os: Guest, first: bool) -> Result<Self> {
+    /// `config` is for an agent that wasn't connected before.
+    async fn new(stream: HvSocketStream, os: Guest, config: Option<Value>) -> Result<Self> {
         let vm_id = stream.peer_addr().vm_id;
         let (reader, writer) = stream.into_split();
         let bridge = Bridge::new(reader, writer)?;
@@ -299,9 +349,10 @@ impl GuestConnection {
                 let detail = format!("the guest's capabilities aren't valid: {error}");
                 unexpected(detail)
             })?;
-        if first && capabilities.send_host_create_message {
-            let config = json!({ "SystemType": "Container" }).to_string();
-            let request = json!({ "ContainerConfig": config });
+        let first = config.is_some();
+        let config = config.filter(|_| capabilities.send_host_create_message);
+        if let Some(config) = config {
+            let request = json!({ "ContainerConfig": config.to_string() });
             bridge.call(Call::Create, VM, request).await?;
             if capabilities.send_host_start_message {
                 bridge.call(Call::Start, VM, json!({})).await?;
@@ -524,23 +575,28 @@ impl GuestContainer {
         self.guest.inner.modify(&self.id, request).await
     }
 
-    /// The properties of the types in `types`, such as `Statistics`, as a
-    /// `Properties` document.
-    pub fn properties(&self, types: &[&str]) -> Result<Value> {
+    /// The container's properties that `types` names. With
+    /// [`PropertyType::Statistics`], what it used is in
+    /// [`lcow_metrics`](Properties::lcow_metrics) for a Linux container, and
+    /// in [`statistics`](Properties::statistics) for a Windows container.
+    pub fn properties(&self, types: &[PropertyType]) -> Result<Properties> {
         block_on(self.properties_async(types))
     }
 
     /// The properties, as [`properties`](Self::properties) returns.
-    pub async fn properties_async(&self, types: &[&str]) -> Result<Value> {
-        let query = json!({ "PropertyTypes": types }).to_string();
+    pub async fn properties_async(&self, types: &[PropertyType]) -> Result<Properties> {
+        let query = to_json(&PropertyQuery {
+            property_types: types.to_vec(),
+            ..PropertyQuery::default()
+        });
         let request = json!({ "Query": query });
         let bridge = &self.guest.inner.bridge;
-        let mut response = bridge.call(Call::Properties, &self.id, request).await?;
+        let response = bridge.call(Call::Properties, &self.id, request).await?;
         // A document in a string.
-        match response["Properties"].take() {
-            Value::String(text) => from_json(&text, "the guest's properties"),
-            properties => Ok(properties),
-        }
+        let Some(document) = response["Properties"].as_str() else {
+            return Err(unexpected("the guest returned no properties"));
+        };
+        from_json(document, "the guest's properties")
     }
 
     /// Asks the container to shut down. It may take a while, or never do it.

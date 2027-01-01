@@ -42,24 +42,30 @@
 //! A container like this one is process isolated: it shares the host's
 //! kernel, so the image's Windows build must match the host's. For Hyper-V
 //! isolation, which needs no match,
-//! [`create_in`](ContainerBuilder::create_in) puts it in a
-//! [`UtilityVm`]. Everything here needs
-//! administrator rights.
+//! [`create_in`](ContainerBuilder::create_in) puts it in a [`UtilityVm`].
+//! Everything here needs administrator rights.
 //!
-//! A [`LinuxContainer`] runs in a Linux VM.
+//! A [`LinuxContainer`] runs in a Linux VM. A [`HostProcessContainer`] runs
+//! an image's programs among those of the host, and
+//! [`host_process`](ContainerBuilder::host_process) runs them among those of
+//! a VM.
 //!
 //! Calls that wait have a blocking and an `*_async` form. The async ones
 //! work with any runtime.
 
 mod child;
 mod command;
+mod credentials;
 mod host_process;
 mod job;
 mod linux;
+pub(crate) mod service;
 pub(crate) mod system;
 
 use std::path::Path;
 use std::sync::Arc;
+#[cfg(feature = "sockets")]
+use std::sync::Mutex;
 use std::time::Duration;
 
 use winerror_rs::Result;
@@ -67,14 +73,26 @@ use winerror_rs::Result;
 use crate::Guid;
 use crate::computecore::{ComputeSystem, block_on};
 use crate::error::invalid;
+#[cfg(feature = "sockets")]
+use crate::error::unexpected;
 use crate::json::{host_path, to_json, to_value};
 use crate::schema;
 use crate::schema::common::resources::StorageQoS;
-use crate::schema::containers::resources::{MappedDirectory, MappedPipe, Memory, Processor};
+use crate::schema::containers::credential_guard::{CcgHvSocketServiceConfig, CcgTransport};
+use crate::schema::containers::resources::{
+    IsolationType, MappedDirectory, MappedPipe, Memory, Processor,
+};
 use crate::schema::layer_management::LayerData;
-use crate::schema::responses::system::{Statistics, SystemExitStatus};
+#[cfg(feature = "sockets")]
+use crate::schema::requests::system::PropertyType;
+use crate::schema::responses::system::{ProcessDetails, Statistics, SystemExitStatus};
+#[cfg(feature = "sockets")]
+use crate::sockets::ContainerAddress;
 use crate::storage::{MountedSandbox, Sandbox};
+#[cfg(feature = "sockets")]
+use crate::sync::lock;
 use crate::utility_vm::{Guest, Resources, UtilityVm};
+use credentials::CredentialGuard;
 
 pub use child::{Child, ExitStatus, Output};
 pub use command::{Command, Stdio};
@@ -90,6 +108,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(60);
 pub struct ContainerBuilder {
     id: String,
     owner: String,
+    credential_spec: Option<String>,
     container: schema::Container,
 }
 
@@ -186,6 +205,41 @@ impl ContainerBuilder {
         self
     }
 
+    /// Lets the container act on the network as a group managed service
+    /// account (gMSA): its programs that run as `NT AUTHORITY\SYSTEM` or
+    /// `NT AUTHORITY\NETWORK SERVICE` do. `spec` is the text of a
+    /// [credential specification], a JSON document that says which account
+    /// that is. The host gets the account's password, so it must be allowed
+    /// to.
+    ///
+    /// **Not fully tested:** the machines that run this crate's tests are in
+    /// no domain, so they only check that such a container runs, and not that
+    /// it can log on.
+    ///
+    /// [credential specification]: https://learn.microsoft.com/virtualization/windowscontainers/manage-containers/manage-serviceaccounts
+    pub fn credential_spec(mut self, spec: &str) -> Self {
+        self.credential_spec = Some(spec.to_owned());
+        self
+    }
+
+    /// Runs the container's programs among those of the VM that it is
+    /// [created in](Self::create_in): they see the VM's files, network and
+    /// devices, and can change them. The container's own files are in
+    /// `C:\hpc` there, or in the `privileged_container_root_path` that
+    /// [`configure`](Self::configure) sets in its storage. A program without a
+    /// path is one of the VM's.
+    ///
+    /// The container stops when the last of its processes ends, so keep one
+    /// running if others follow. The VM needs the files of an image of Windows
+    /// Server 2025: the agent in older ones refuses such a container.
+    ///
+    /// Kubernetes calls this a host process container. For one without a VM,
+    /// see [`HostProcessContainer`].
+    pub fn host_process(mut self) -> Self {
+        self.container.isolation_type = Some(IsolationType::HostProcess);
+        self
+    }
+
     /// Changes the container's document directly, for what the other methods
     /// don't cover. [`create`](Self::create) sets its layers and their path.
     pub fn configure(mut self, change: impl FnOnce(&mut schema::Container)) -> Self {
@@ -193,17 +247,18 @@ impl ContainerBuilder {
         self
     }
 
-    fn document(mut self, sandbox: &MountedSandbox) -> String {
-        let storage = &mut self.container.storage;
-        storage.layers = sandbox.layers().layers.clone();
-        storage.path = sandbox.path().display().to_string();
-        let system = schema::ComputeSystem {
-            owner: self.owner,
-            container: Some(self.container),
-            should_terminate_on_last_handle_closed: true,
-            ..schema::ComputeSystem::default()
+    /// Gets the credentials that the container needs, if any. A container in
+    /// a VM reaches them with the Hyper-V socket that this returns.
+    fn credentials(
+        &mut self,
+        transport: CcgTransport,
+    ) -> Result<(Option<CredentialGuard>, Option<CcgHvSocketServiceConfig>)> {
+        let Some(spec) = &self.credential_spec else {
+            return Ok((None, None));
         };
-        to_json(&system)
+        let (guard, instance) = CredentialGuard::add(&self.id, spec, transport)?;
+        self.container.container_credential_guard = Some(instance.credential_guard);
+        Ok((Some(guard), instance.hvsocket_config))
     }
 
     /// Creates the container on `sandbox`, which it unmounts when it is
@@ -213,14 +268,27 @@ impl ContainerBuilder {
     }
 
     /// Creates the container as [`create`](Self::create) does.
-    pub async fn create_async(self, sandbox: MountedSandbox) -> Result<Container> {
-        let id = self.id.clone();
-        let system = ComputeSystem::create_async(&id, &self.document(&sandbox)).await?;
-        Ok(Container {
-            id,
-            system: Some(system),
-            root: Some(Root::Host(sandbox)),
-        })
+    pub async fn create_async(mut self, sandbox: MountedSandbox) -> Result<Container> {
+        if self.container.isolation_type.is_some() {
+            return Err(invalid(
+                "without a VM, a host process container is a `HostProcessContainer`",
+            ));
+        }
+        let (credentials, _) = self.credentials(CcgTransport::LRPC)?;
+        let storage = &mut self.container.storage;
+        storage.layers = sandbox.layers().layers.clone();
+        storage.path = sandbox.path().display().to_string();
+        let system = schema::ComputeSystem {
+            owner: self.owner,
+            container: Some(self.container),
+            should_terminate_on_last_handle_closed: true,
+            ..schema::ComputeSystem::default()
+        };
+        let document = to_json(&system);
+        let system = ComputeSystem::create_async(&self.id, &document).await?;
+        let mut container = Container::new(self.id, system, Root::Host(sandbox));
+        container.credentials = credentials;
+        Ok(container)
     }
 
     /// Creates the container in `vm`, which must be running, on `sandbox`
@@ -258,6 +326,11 @@ impl ContainerBuilder {
         }
         // Removes what it added if something fails.
         let mut resources = Resources::new(Arc::clone(&vm.machine));
+        let (credentials, socket) = self.credentials(CcgTransport::HvSocket)?;
+        if let Some(socket) = socket {
+            let config = socket.service_config.unwrap_or_default();
+            resources.socket_service(socket.service_id, &config).await?;
+        }
         let (layers, path) = resources.windows_storage(sandbox, layers).await?;
         self.container.storage.layers = layers;
         self.container.storage.path = path;
@@ -266,6 +339,7 @@ impl ContainerBuilder {
         if !namespace.is_empty() {
             resources.network(namespace).await?;
         }
+        let host_process = self.container.isolation_type == Some(IsolationType::HostProcess);
         let hosted = schema::HostedSystem {
             schema_version: schema::Version::default(),
             container: self.container,
@@ -279,11 +353,10 @@ impl ContainerBuilder {
         };
         let document = to_json(&system);
         let system = ComputeSystem::create_async(&self.id, &document).await?;
-        Ok(Container {
-            id: self.id,
-            system: Some(system),
-            root: Some(Root::Vm(resources)),
-        })
+        let mut container = Container::new(self.id, system, Root::Vm(resources));
+        container.credentials = credentials;
+        container.host_process = host_process;
+        Ok(container)
     }
 }
 
@@ -305,15 +378,34 @@ pub struct Container {
     /// `None` once closed.
     system: Option<ComputeSystem>,
     root: Option<Root>,
+    credentials: Option<CredentialGuard>,
+    /// Whether its programs run among the VM's.
+    host_process: bool,
+    /// What [`socket_id`](Self::socket_id) told Windows.
+    #[cfg(feature = "sockets")]
+    address: Mutex<Option<ContainerAddress>>,
 }
 
 impl Container {
+    fn new(id: String, system: ComputeSystem, root: Root) -> Self {
+        Self {
+            id,
+            system: Some(system),
+            root: Some(root),
+            credentials: None,
+            host_process: false,
+            #[cfg(feature = "sockets")]
+            address: Mutex::default(),
+        }
+    }
+
     /// Describes a new container. No other compute system can have the same
     /// `id` at the same time.
     pub fn builder(id: &str) -> ContainerBuilder {
         ContainerBuilder {
             id: id.to_owned(),
             owner: "hcs-rs".to_owned(),
+            credential_spec: None,
             container: schema::Container::default(),
         }
     }
@@ -329,7 +421,9 @@ impl Container {
     }
 
     /// Starts the container. It runs until it is stopped, whether or not a
-    /// command runs in it.
+    /// command runs in it. Only a
+    /// [host process container](ContainerBuilder::host_process) stops with the
+    /// last of its commands.
     pub fn start(&self) -> Result<()> {
         self.system().start(None)
     }
@@ -339,9 +433,54 @@ impl Container {
         self.system().start_async(None).await
     }
 
-    /// Prepares to run `program` in the container.
+    /// Prepares to run `program` in the container. In a
+    /// [host process container](ContainerBuilder::host_process) it runs as
+    /// `NT AUTHORITY\SYSTEM`, unless [`Command::user`] says otherwise.
     pub fn command(&self, program: &str) -> Command<'_> {
-        Command::new(self.system(), program)
+        let command = Command::new(self.system(), program);
+        match self.host_process {
+            true => command.user(r"NT AUTHORITY\SYSTEM"),
+            false => command,
+        }
+    }
+
+    /// The processes in the container, also those that this program didn't
+    /// start.
+    pub fn processes(&self) -> Result<Vec<ProcessDetails>> {
+        block_on(self.processes_async())
+    }
+
+    /// The processes, as [`processes`](Self::processes) returns.
+    pub async fn processes_async(&self) -> Result<Vec<ProcessDetails>> {
+        system::processes(self.system()).await
+    }
+
+    /// The ID that the host's Hyper-V sockets have for the container, for
+    /// [`HvSocketAddr::vm_id`](crate::sockets::HvSocketAddr::vm_id). A program
+    /// on the host connects to one in the container with it.
+    ///
+    /// If the container is in a VM, Windows only knows the ID after this was
+    /// called, and until the container is closed.
+    #[cfg(feature = "sockets")]
+    pub fn socket_id(&self) -> Result<Guid> {
+        block_on(self.socket_id_async())
+    }
+
+    /// The ID, as [`socket_id`](Self::socket_id) returns.
+    #[cfg(feature = "sockets")]
+    pub async fn socket_id_async(&self) -> Result<Guid> {
+        let properties = system::properties(self.system(), Some(PropertyType::SystemGUID)).await?;
+        let id = properties
+            .system_guid
+            .ok_or_else(|| unexpected("Windows returned no ID for the container's sockets"))?;
+        if let Some(Root::Vm(resources)) = &self.root {
+            let vm = system::runtime_id(&resources.machine().system).await?;
+            let mut address = lock(&self.address);
+            if address.is_none() {
+                *address = Some(ContainerAddress::new(id, vm)?);
+            }
+        }
+        Ok(id)
     }
 
     /// The processor time, memory and storage the container used so far.
@@ -452,11 +591,16 @@ impl Container {
     /// The last step, since the container uses the sandbox until it stopped.
     async fn unmount(&mut self) -> Result<()> {
         self.system = None;
-        match self.root.take() {
+        let unmounted = match self.root.take() {
             Some(Root::Host(sandbox)) => sandbox.unmount(),
             Some(Root::Vm(mut resources)) => resources.release().await,
             None => Ok(()),
-        }
+        };
+        let removed = self
+            .credentials
+            .take()
+            .map_or(Ok(()), CredentialGuard::close);
+        unmounted.and(removed)
     }
 }
 

@@ -16,19 +16,24 @@
 ))]
 
 mod common;
+#[path = "common/nano.rs"]
+mod nano;
 #[path = "common/nat.rs"]
 mod nat;
+#[path = "common/socket.rs"]
+mod socket;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use common::{nanoserver, temp_dir};
+use common::temp_dir;
 use hcs_rs::computecore::ComputeSystem;
-use hcs_rs::container::{Container, LinuxContainer, Stdio};
+use hcs_rs::container::{Container, ContainerBuilder, LinuxContainer, Stdio};
 use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::schema::processors::ProcessorLimits;
+use hcs_rs::schema::responses::system::NotificationType;
 use hcs_rs::sockets::{NamedPipeListener, NamedPipeStream};
 use hcs_rs::storage;
 use hcs_rs::utility_vm::{CpuGroup, DiskSlot, UtilityVm};
@@ -91,14 +96,7 @@ fn limits_vms_to_a_cpu_group() {
 fn runs_a_hyper_v_isolated_container() {
     let dir = temp_dir("utility-vm");
     let store = LayerStore::open(&dir.join("layers")).unwrap();
-    let mut top = None;
-    for layer in nanoserver().layers() {
-        let diff_id = layer.diff_id().to_string();
-        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
-        top = Some(imported.unwrap());
-    }
-    let top = top.expect("Nano Server has layers");
-
+    let top = nano::import(&store);
     let files = top.utility_vm().expect("Nano Server has a utility VM");
     let scratch = dir.join("vm.vhdx");
     hcs_rs::storage::create_utility_vm_scratch(&scratch, &files).unwrap();
@@ -236,6 +234,75 @@ fn runs_a_hyper_v_isolated_container() {
     assert!(ComputeSystem::open(&id).is_err());
     store.remove(&layer).unwrap();
     store.remove(&top).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Containers in a Windows VM that aren't as separate from it, or from the
+/// host, as usual.
+#[test]
+fn runs_host_processes_and_sockets_in_a_vm() {
+    let dir = temp_dir("windows-vm");
+    let (_, top) = nano::image();
+    let scratch = dir.join("vm.vhdx");
+    storage::create_utility_vm_scratch(&scratch, &top.utility_vm().unwrap()).unwrap();
+    let id = format!("hcs-rs-test-wvm-{}", std::process::id());
+    let vm = UtilityVm::windows(&id, &top.utility_vm().unwrap(), &scratch);
+    let vm = vm.create().unwrap();
+    vm.start().unwrap();
+    let start = |name: &str, build: &dyn Fn(ContainerBuilder) -> ContainerBuilder| {
+        let sandbox = top.create_sandbox(&dir.join(name).with_extension("vhdx"));
+        let builder = build(Container::builder(&format!("{id}-{name}")));
+        let layers = top.layer_data().unwrap();
+        let container = builder.create_in(&vm, &sandbox.unwrap(), &layers).unwrap();
+        container.start().unwrap();
+        container
+    };
+
+    // The image's files are in a folder of the VM. The container runs for as
+    // long as this process does, which waits for its input. Without an output,
+    // it would end at once.
+    let host_process = start("host-process", &|builder| builder.host_process());
+    let first = host_process.command("cmd").stdin(Stdio::Piped);
+    let first = first.stdout(Stdio::Piped).stderr(Stdio::Piped);
+    let mut first = first.spawn().unwrap();
+    let run = |container: &Container, line: &str| {
+        let output = container.command("cmd").raw_arg(line).output().unwrap();
+        println!("{line}: {output:?}");
+        text(&output.stdout)
+    };
+    run(&host_process, r"/c echo from the container> C:\new.txt");
+    let output = vm.command("cmd").args(["/c", r"type C:\new.txt"]);
+    assert_eq!(text(&output.output().unwrap().stdout), "from the container");
+    let look = r"/c if exist C:\hpc\Windows\System32\cmd.exe echo files";
+    assert_eq!(run(&host_process, look), "files");
+    println!("{:?}", first.wait().unwrap());
+    let exit = host_process.wait(Some(TIMEOUT)).unwrap();
+    assert_eq!(exit.exit_type, NotificationType::GracefulExit);
+    host_process.close().unwrap();
+    let elsewhere = start("elsewhere", &|builder| {
+        builder.host_process().configure(|container| {
+            let root = &mut container.storage.privileged_container_root_path;
+            *root = Some(r"C:\files".to_owned());
+        })
+    });
+    let look = r"/c if exist C:\files\Windows\System32\cmd.exe echo files";
+    assert_eq!(run(&elsewhere, look), "files");
+    elsewhere.close().unwrap();
+
+    // A program on the host connects to one in the container.
+    let shared = dir.join("shared");
+    std::fs::create_dir(&shared).unwrap();
+    socket::copy_program(&shared);
+    vm.set_socket_service(socket::SERVICE, &socket::config())
+        .unwrap();
+    let listening = start("socket", &|builder| {
+        builder.map_directory(&shared, r"C:\test", true)
+    });
+    socket::check(&listening);
+    listening.close().unwrap();
+    vm.remove_socket_service(socket::SERVICE).unwrap();
+
+    vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -386,6 +453,9 @@ fn runs_linux_containers() {
     assert_eq!(text(&output.stdout), "30 100");
     one.set_memory_mb(128).unwrap();
     assert_eq!(run(&one, "cat /sys/fs/cgroup/memory.max"), "134217728");
+    let processes = one.processes().unwrap();
+    println!("{processes:?}");
+    assert!(processes.iter().any(|process| process.process_id > 1));
     nat.check_with(|url| run(&one, &format!("ip address; wget -T 20 -qO- {url}")));
 
     // What it changes becomes a layer.
@@ -599,8 +669,8 @@ fn attaches_linux_layers_as_memory() {
 #[cfg(feature = "guest")]
 #[test]
 fn talks_to_the_agent_without_hcs() {
-    use hcs_rs::container::Stdio;
     use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::requests::system::PropertyType;
 
     let Some(folder) = linux_guest() else { return };
     let id = format!("hcs-rs-test-agent-{}", std::process::id());
@@ -683,7 +753,7 @@ fn talks_to_the_agent_without_hcs() {
                     "root": { "path": "/run/root" },
                     "mounts": [{ "destination": "/proc", "type": "proc", "source": "proc" }],
                     "linux": {
-                        "resources": {},
+                        "resources": { "memory": { "limit": 64 << 20 } },
                         "namespaces": namespaces.map(|kind| serde_json::json!({ "type": kind })),
                     },
                     "windows": {
@@ -706,7 +776,15 @@ fn talks_to_the_agent_without_hcs() {
     assert_eq!(&line, b"init got this\n");
     let hostname = container.command("/bin/hostname").output().unwrap();
     assert_eq!(text(&hostname.stdout), "inside");
-    println!("{}", container.properties(&["Statistics"]).unwrap());
+    let used = container.properties(&[PropertyType::Statistics]).unwrap();
+    println!("{used:?}");
+    let used = used.lcow_metrics.unwrap();
+    assert_eq!(used.pids.current, 1);
+    assert!(used.cpu.usage.total > 0);
+    assert!(used.memory.usage.usage > 0);
+    assert_eq!(used.memory.usage.limit, 64 << 20);
+    let list = container.properties(&[PropertyType::ProcessList]).unwrap();
+    assert_eq!(list.process_list.len(), 1, "{list:?}");
     container.terminate().unwrap();
     // The agent waits until this is read to the end.
     let mut rest = Vec::new();
@@ -723,7 +801,7 @@ fn talks_to_the_agent_without_hcs() {
     let error = guest.command("no-such-program").spawn().unwrap_err();
     println!("{error:?}");
     let missing = guest.open_container("missing").unwrap();
-    let error = missing.properties(&["Statistics"]).unwrap_err();
+    let error = missing.properties(&[PropertyType::Statistics]).unwrap_err();
     println!("{error:?}");
     println!("{} bytes of stacks", guest.dump_stacks().unwrap().len());
 
@@ -740,16 +818,11 @@ fn talks_to_the_agent_without_hcs() {
 #[test]
 fn talks_to_a_windows_agent_without_hcs() {
     use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::virtual_machines::resources::TimeZoneInformation;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     let dir = temp_dir("agent-vm");
-    let store = LayerStore::open(&dir.join("layers")).unwrap();
-    let mut top = None;
-    for layer in nanoserver().layers() {
-        let diff_id = layer.diff_id().to_string();
-        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
-        top = Some(imported.unwrap());
-    }
-    let top = top.unwrap();
+    let (_, top) = nano::image();
     let files = top.utility_vm().unwrap();
     let scratch = dir.join("vm.vhdx");
     hcs_rs::storage::create_utility_vm_scratch(&scratch, &files).unwrap();
@@ -759,9 +832,29 @@ fn talks_to_a_windows_agent_without_hcs() {
         .create()
         .unwrap();
     let mut listener = GuestListener::bind(&vm).unwrap();
+    // The host is in UTC.
+    let behind = TimeZoneInformation {
+        bias: 5 * 60,
+        standard_name: "Five hours behind".to_owned(),
+        daylight_name: "Five hours behind".to_owned(),
+        ..TimeZoneInformation::default()
+    };
+    listener.set_time_zone(behind);
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("{guest:?}");
+    let output = guest.command("cmd").raw_arg("/c echo %TIME%").output();
+    let time = text(&output.unwrap().stdout);
+    let hour = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 3600
+        % 24;
+    println!("{time} in the guest, and hour {hour} here");
+    let guest_hour: u64 = time.split(':').next().unwrap().parse().unwrap();
+    // The next hour may have started in between.
+    assert!([5, 6].contains(&((hour + 24 - guest_hour) % 24)));
     let output = guest
         .command("cmd")
         .raw_arg("/c echo hello& echo oops 1>&2& exit 7")
@@ -772,7 +865,6 @@ fn talks_to_a_windows_agent_without_hcs() {
     assert_eq!(text(&output.stdout), "hello");
     assert_eq!(text(&output.stderr), "oops");
     vm.close().unwrap();
-    store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -990,14 +1082,7 @@ fn clones_a_linux_vm() {
 #[test]
 fn saves_and_restores_a_windows_vm() {
     let dir = temp_dir("saved-windows-vm");
-    let store = LayerStore::open(&dir.join("layers")).unwrap();
-    let mut top = None;
-    for layer in nanoserver().layers() {
-        let diff_id = layer.diff_id().to_string();
-        let imported = store.import(&diff_id, top.as_ref(), layer.open().unwrap());
-        top = Some(imported.unwrap());
-    }
-    let top = top.unwrap();
+    let (_, top) = nano::image();
     let files = top.utility_vm().unwrap();
     let scratch = dir.join("vm.vhdx");
     storage::create_utility_vm_scratch(&scratch, &files).unwrap();
@@ -1049,8 +1134,6 @@ fn saves_and_restores_a_windows_vm() {
     println!("a clone answered after {:?}", cloning.elapsed());
     clone.close().unwrap();
     drop(vm);
-
-    store.remove(&top).unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

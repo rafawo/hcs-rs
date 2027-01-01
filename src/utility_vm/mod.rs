@@ -69,7 +69,7 @@ use crate::computecore::{ComputeSystem, block_on, grant_vm_access};
 use crate::container::{Command, system};
 use crate::json::{host_path, to_json};
 use crate::schema;
-use crate::schema::hvsocket::HvSocketSystemConfig;
+use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
 use crate::schema::processors::{self, ProcessorLimits};
 use crate::schema::registry::{
     RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
@@ -329,6 +329,11 @@ fn enable_compartments(machine: &mut schema::VirtualMachine) {
     });
 }
 
+/// Where a VM's document has the settings of a Hyper-V socket service.
+fn socket_service_path(service: Guid) -> String {
+    format!("VirtualMachine/Devices/HvSocket/HvSocketConfig/ServiceTable/{service}")
+}
+
 fn default_sockets() -> HvSocket {
     HvSocket {
         hvsocket_config: HvSocketSystemConfig {
@@ -567,6 +572,50 @@ impl UtilityVm {
             system::update(self.system(), path, &group).await?;
         }
         Ok(())
+    }
+
+    /// The ID that the host's Hyper-V sockets have for the VM, for
+    /// [`HvSocketAddr::vm_id`](crate::sockets::HvSocketAddr::vm_id). A program
+    /// on the host connects to one in the VM with it, or listens for those
+    /// that connect from there.
+    #[cfg(feature = "sockets")]
+    pub fn socket_id(&self) -> Result<Guid> {
+        block_on(self.socket_id_async())
+    }
+
+    /// The ID, as [`socket_id`](Self::socket_id) returns.
+    #[cfg(feature = "sockets")]
+    pub async fn socket_id_async(&self) -> Result<Guid> {
+        system::runtime_id(self.system()).await
+    }
+
+    /// Changes who can use a Hyper-V socket service between the host and the
+    /// running VM. For a service that this wasn't called for, the settings
+    /// that the VM was created with count.
+    pub fn set_socket_service(&self, service: Guid, config: &HvSocketServiceConfig) -> Result<()> {
+        block_on(self.set_socket_service_async(service, config))
+    }
+
+    /// Changes a service as [`set_socket_service`](Self::set_socket_service)
+    /// does.
+    pub async fn set_socket_service_async(
+        &self,
+        service: Guid,
+        config: &HvSocketServiceConfig,
+    ) -> Result<()> {
+        system::update(self.system(), &socket_service_path(service), config).await
+    }
+
+    /// Removes the settings that a Hyper-V socket service has of its own, so
+    /// that the VM's defaults count for it.
+    pub fn remove_socket_service(&self, service: Guid) -> Result<()> {
+        block_on(self.remove_socket_service_async(service))
+    }
+
+    /// Removes the settings as
+    /// [`remove_socket_service`](Self::remove_socket_service) does.
+    pub async fn remove_socket_service_async(&self, service: Guid) -> Result<()> {
+        system::remove(self.system(), &socket_service_path(service)).await
     }
 
     /// Stops the VM at once, with everything in it.

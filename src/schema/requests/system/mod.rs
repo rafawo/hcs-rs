@@ -55,7 +55,7 @@ pub enum PropertyType {
     SharedMemoryRegion,
     /// The connection to the agent in a VM.
     GuestConnection,
-    /// The ID that Hyper-V sockets have for a Windows container in a VM. Not in
+    /// The ID that Hyper-V sockets have for a Windows container. Not in
     /// Microsoft's reference.
     SystemGUID,
     /// A name that this version of the crate doesn't know.

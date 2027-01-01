@@ -416,16 +416,16 @@ pub struct Properties {
     pub property_responses:
         std::collections::HashMap<String, crate::schema::responses::service::PropertyResponse>,
 
-    /// The ID that Hyper-V sockets have for a Windows container in a VM.
+    /// The ID that Hyper-V sockets have for a Windows container.
     /// Not in Microsoft's reference.
     #[serde(rename = "SystemGUID", skip_serializing_if = "is_default")]
     pub system_guid: Option<Guid>,
 
-    /// What a Linux container used: the numbers of its control group, in the
-    /// format of containerd's `cgroup1/stats`.
+    /// What a Linux container used. The agent in its VM says it, HCS doesn't
+    /// pass it on.
     /// Not in Microsoft's reference.
     #[serde(rename = "LCOWMetrics", skip_serializing_if = "is_default")]
-    pub lcow_metrics: Option<serde_json::Value>,
+    pub lcow_metrics: Option<super::control_group::Metrics>,
 }
 
 /// What an exit event says about a compute system.

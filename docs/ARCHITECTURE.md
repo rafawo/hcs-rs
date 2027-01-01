@@ -19,7 +19,7 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 - **The wrappers** have one Rust function for each C function, take documents as strings, and hold no opinion. The exception is `computenetwork`, which also takes the `netschema` types with the `schema` feature.
 - **Images and disks** and **running things** do what [hcsshim](https://github.com/microsoft/hcsshim) does in Go: the sequences of calls, and the documents, that make a container.
 
-`container`, `utility_vm` and `guest` refer to each other: a container can be in a VM, and a command can run in either, or through the guest's agent. What containers and VMs do in the same way is in `container::system`.
+`container`, `utility_vm` and `guest` refer to each other: a container can be in a VM, and a command can run in either, or through the guest's agent. What containers and VMs do in the same way is in `container::system`, and what they ask of the HCS service itself in `container::service`.
 
 ## Conventions
 
@@ -75,4 +75,4 @@ cargo test --all-features -- --nocapture
 
 - A fake HCS, to test programs that use this crate without Windows. The documents can be tested anywhere, and CI has the real HCS.
 - Checking a document against the schema version of the host. HCS refuses what it doesn't know, and says what it was.
-- hcsshim's containerd shims, `runhcs`, `ncproxy` and the policy engine for confidential containers.
+- hcsshim's containerd shims, `runhcs`, `ncproxy`, the policy engine for confidential containers, and the forwarding of a Windows VM's event log.
