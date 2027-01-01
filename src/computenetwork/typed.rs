@@ -11,12 +11,13 @@
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 
-use super::{Endpoint, LoadBalancer, Namespace, Network};
+use super::{Endpoint, LoadBalancer, Namespace, Network, SdnRoute};
 use crate::error::unexpected;
 use crate::json::{from_json, to_json};
 use crate::netschema::{
     EndpointPolicy, HostComputeEndpoint, HostComputeLoadBalancer, HostComputeNamespace,
-    HostComputeNetwork, HostComputeQuery, ModifyRequest, NetworkPolicy, RequestType,
+    HostComputeNetwork, HostComputeQuery, HostComputeRoute, ModifyRequest, NetworkPolicy,
+    RequestType,
 };
 
 const ANSWER: &str = "HCN's answer";
@@ -43,17 +44,18 @@ fn request(resource_type: &str, request_type: RequestType, settings: serde_json:
     })
 }
 
-/// Defines `list` and `document` for an HCN object.
+/// Defines `list`, `document` and `id` for an HCN object.
 macro_rules! typed {
     ($name:ident, $document:ident, $what:literal) => {
         impl $name {
-            #[doc = concat!("The ", $what, "s that match `query`.")]
+            #[doc = concat!("The ", $what, "s that match `query`, with the properties that")]
+            /// it asks for.
             pub fn list(query: &HostComputeQuery) -> Result<Vec<$document>> {
-                let query = to_json(query);
-                let ids: Vec<Guid> = from_json(&Self::enumerate(Some(&query))?, ANSWER)?;
+                let ids = Self::enumerate(Some(&to_json(query)))?;
+                let ids: Vec<Guid> = from_json(&ids, ANSWER)?;
                 let mut found = Vec::with_capacity(ids.len());
                 for id in ids {
-                    match Self::open(&id).and_then(|object| object.document()) {
+                    match Self::open(id).and_then(|object| object.document_with(query)) {
                         Ok(document) => found.push(document),
                         // It was deleted since it was listed.
                         Err(error) if is_not_found(&error) => {}
@@ -63,9 +65,14 @@ macro_rules! typed {
                 Ok(found)
             }
 
-            #[doc = concat!("The ", $what, "'s properties.")]
+            #[doc = concat!("The ", $what, "'s usual properties.")]
             pub fn document(&self) -> Result<$document> {
-                from_json(&self.properties(None)?, ANSWER)
+                self.document_with(&HostComputeQuery::all())
+            }
+
+            #[doc = concat!("The ", $what, "'s properties that `query` asks for.")]
+            pub fn document_with(&self, query: &HostComputeQuery) -> Result<$document> {
+                from_json(&self.properties(Some(&to_json(query)))?, ANSWER)
             }
 
             #[doc = concat!("The ", $what, "'s ID.")]
@@ -82,11 +89,12 @@ typed!(Network, HostComputeNetwork, "network");
 typed!(Endpoint, HostComputeEndpoint, "endpoint");
 typed!(Namespace, HostComputeNamespace, "namespace");
 typed!(LoadBalancer, HostComputeLoadBalancer, "load balancer");
+typed!(SdnRoute, HostComputeRoute, "route");
 
 impl Network {
     /// Creates a network. It gets a new ID if the document has none.
     pub fn create_from(network: &HostComputeNetwork) -> Result<Self> {
-        Self::create(&or_new(network.id)?, &to_json(network))
+        Self::create(or_new(network.id)?, &to_json(network))
     }
 
     /// The first network named `name`, if any.
@@ -101,10 +109,10 @@ impl Network {
     pub fn add_endpoint(&self, endpoint: &HostComputeEndpoint) -> Result<Endpoint> {
         let mut endpoint = endpoint.clone();
         endpoint.host_compute_network = Some(self.id()?);
-        self.create_endpoint(&or_new(endpoint.id)?, &to_json(&endpoint))
+        self.create_endpoint(or_new(endpoint.id)?, &to_json(&endpoint))
     }
 
-    /// Adds, updates or removes policies.
+    /// Adds, updates or removes policies. **Not tested.**
     pub fn change_policies(&self, change: RequestType, policies: &[NetworkPolicy]) -> Result<()> {
         let settings = serde_json::json!({ "Policies": policies });
         self.modify(&request("Policy", change, settings))
@@ -129,20 +137,22 @@ impl Endpoint {
 impl Namespace {
     /// Creates a namespace. It gets a new ID if the document has none.
     pub fn create_from(namespace: &HostComputeNamespace) -> Result<Self> {
-        Self::create(&or_new(namespace.id)?, &to_json(namespace))
+        Self::create(or_new(namespace.id)?, &to_json(namespace))
     }
 
-    /// Puts an endpoint in the namespace, for the containers in it to use.
-    pub fn add_endpoint(&self, endpoint: &Guid) -> Result<()> {
+    /// Puts an endpoint in the namespace, for the containers in it to use. A VM
+    /// that has the namespace already doesn't get the endpoint, and neither do
+    /// the containers in it.
+    pub fn add_endpoint(&self, endpoint: Guid) -> Result<()> {
         self.change_endpoint(RequestType::Add, endpoint)
     }
 
     /// Takes an endpoint out of the namespace.
-    pub fn remove_endpoint(&self, endpoint: &Guid) -> Result<()> {
+    pub fn remove_endpoint(&self, endpoint: Guid) -> Result<()> {
         self.change_endpoint(RequestType::Remove, endpoint)
     }
 
-    fn change_endpoint(&self, change: RequestType, endpoint: &Guid) -> Result<()> {
+    fn change_endpoint(&self, change: RequestType, endpoint: Guid) -> Result<()> {
         let settings = serde_json::json!({ "EndpointId": endpoint });
         self.modify(&request("Endpoint", change, settings))
     }
@@ -151,6 +161,19 @@ impl Namespace {
 impl LoadBalancer {
     /// Creates a load balancer. It gets a new ID if the document has none.
     pub fn create_from(load_balancer: &HostComputeLoadBalancer) -> Result<Self> {
-        Self::create(&or_new(load_balancer.id)?, &to_json(load_balancer))
+        Self::create(or_new(load_balancer.id)?, &to_json(load_balancer))
+    }
+
+    /// Replaces the load balancer's settings. Windows Server 2025 can do this.
+    /// On Windows Server 2022, delete the load balancer and create it again.
+    pub fn update(&self, load_balancer: &HostComputeLoadBalancer) -> Result<()> {
+        self.modify(&to_json(load_balancer))
+    }
+}
+
+impl SdnRoute {
+    /// Creates a route. It gets a new ID if the document has none.
+    pub fn create_from(route: &HostComputeRoute) -> Result<Self> {
+        Self::create(or_new(route.id)?, &to_json(route))
     }
 }

@@ -8,6 +8,8 @@
 
 //! A NAT network with a container on it, which talks to the host.
 
+#![allow(dead_code, reason = "not every test file uses all of it")]
+
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -31,9 +33,9 @@ fn text(bytes: &[u8]) -> String {
 
 /// A network with one endpoint, in a namespace for one container.
 pub struct Nat {
-    network: Guid,
+    pub network: Guid,
     pub endpoint: Guid,
-    address: String,
+    pub address: String,
     pub namespace: Guid,
     _rule: FirewallRule,
     _only: MutexGuard<'static, ()>,
@@ -44,23 +46,32 @@ static ONLY: Mutex<()> = Mutex::new(());
 
 impl Nat {
     pub fn new() -> Self {
+        Self::with(|_, _| ())
+    }
+
+    /// `change` can change the documents of the network and the endpoint.
+    pub fn with(change: impl FnOnce(&mut HostComputeNetwork, &mut HostComputeEndpoint)) -> Self {
         let only = ONLY.lock().unwrap_or_else(PoisonError::into_inner);
         let name = format!("hcs-rs-nat-{}", std::process::id());
-        let network = Network::create_from(&HostComputeNetwork::nat(&name, SUBNET, HOST))
-            .unwrap_or_else(|error| {
-                let others = Network::list(&HostComputeQuery::default());
-                panic!("{error:?}\nnetworks: {others:#?}")
-            });
-        let endpoint = network
-            .add_endpoint(&HostComputeEndpoint::new(&name))
-            .unwrap();
+        let mut network = HostComputeNetwork::nat(&name, SUBNET, HOST);
+        let mut endpoint = HostComputeEndpoint::new(&name);
+        change(&mut network, &mut endpoint);
+        let network = Network::create_from(&network).unwrap_or_else(|error| {
+            let others = Network::list(&HostComputeQuery::default());
+            panic!("{error:?}\nnetworks: {others:#?}")
+        });
+        let endpoint = network.add_endpoint(&endpoint).unwrap_or_else(|error| {
+            // So that the next test can use the subnet.
+            let _ = Network::delete(network.id().unwrap());
+            panic!("{error:?}")
+        });
         let document = endpoint.document().unwrap();
         println!("{document:#?}");
         let address = document.ip_configurations[0].ip_address.clone();
         assert!(address.starts_with("198.18.77."), "{address}");
         let namespace = Namespace::create_from(&HostComputeNamespace::default()).unwrap();
         let endpoint = document.id.unwrap();
-        namespace.add_endpoint(&endpoint).unwrap();
+        namespace.add_endpoint(endpoint).unwrap();
         Self {
             network: network.id().unwrap(),
             endpoint,
@@ -106,14 +117,11 @@ impl Nat {
 
     /// Blocks one port of the host with a rule for the endpoint. The
     /// container still reaches another port, and both once the rule is gone.
-    #[allow(
-        dead_code,
-        reason = "Windows has no such rules for VMs on NAT networks"
-    )]
+    /// Windows has no such rules for VMs on NAT networks.
     pub fn check_rules(&self, container: &Container) {
         let [open, blocked] = [(); 2].map(|()| serve());
         assert!(fetches(container, open) && fetches(container, blocked));
-        let endpoint = Endpoint::open(&self.endpoint).unwrap();
+        let endpoint = Endpoint::open(self.endpoint).unwrap();
         let rule = EndpointPolicy::Acl(AclPolicy {
             protocols: "6".to_owned(),
             action: Action::Block,
@@ -133,7 +141,7 @@ impl Nat {
         };
         let rules = [rule, allow(Direction::Out), allow(Direction::In)];
         endpoint.change_policies(RequestType::Add, &rules).unwrap();
-        println!("{:#?}", endpoint.document().unwrap().policies);
+        assert_eq!(endpoint.document().unwrap().policies, rules);
         let reached = [open, blocked].map(|port| fetches(container, port));
         assert_eq!(reached, [true, false]);
         endpoint
@@ -143,15 +151,14 @@ impl Nat {
     }
 
     /// The container, which has no network, doesn't reach the host.
-    #[allow(dead_code, reason = "not every test has such a container")]
     pub fn check_unreachable(&self, container: &Container) {
         assert!(!fetches(container, serve()));
     }
 
     pub fn delete(self) {
-        Namespace::delete(&self.namespace).unwrap();
-        Endpoint::delete(&self.endpoint).unwrap();
-        Network::delete(&self.network).unwrap();
+        Namespace::delete(self.namespace).unwrap();
+        Endpoint::delete(self.endpoint).unwrap();
+        Network::delete(self.network).unwrap();
     }
 }
 
@@ -159,9 +166,9 @@ impl Drop for Nat {
     /// After a failure, so that the next test can use the subnet.
     fn drop(&mut self) {
         if std::thread::panicking() {
-            let _ = Namespace::delete(&self.namespace);
-            let _ = Endpoint::delete(&self.endpoint);
-            let _ = Network::delete(&self.network);
+            let _ = Namespace::delete(self.namespace);
+            let _ = Endpoint::delete(self.endpoint);
+            let _ = Network::delete(self.network);
         }
     }
 }

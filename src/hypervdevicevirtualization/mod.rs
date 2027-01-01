@@ -10,29 +10,40 @@
 //! [Hyper-V device virtualization API](https://learn.microsoft.com/virtualization/api/hcs/reference/hdv/devicevirtualization)
 //! (vmdevicehost.dll).
 //!
-//! A program can emulate PCI devices for a virtual machine. It starts a
-//! [`DeviceHost`] for the VM's compute system after creating the system and
-//! before starting it, then adds devices to the host. Each device is a type
-//! that implements [`PciDevice`]: HDV calls it to read and write its PCI
+//! A program can emulate PCI devices for a virtual machine. Each device is a
+//! type that implements [`PciDevice`]: HDV calls it to read and write its PCI
 //! config space and the memory its BARs map, and to tell it the VM is
 //! starting or stopping. The device reaches back into the VM, to read and
 //! write guest memory or raise interrupts, through the [`DeviceInstance`] it
 //! is given in [`PciDevice::initialize`].
 //!
-//! The VM's configuration has to say that an external device host will be
-//! present. Otherwise the host can't be initialized, and if the host is
-//! missing when the VM starts, the start fails.
+//! The VM and its devices come and go in this order:
+//!
+//! 1. The program picks two IDs for the device, and the VM's document has
+//!    both. In `Devices::flexible_iov`, the name is the instance ID. The
+//!    `FlexibleIoDevice` has the class ID as its emulator, and `External` as
+//!    its hosting model.
+//! 2. After creating the VM, the program initializes a [`DeviceHost`] for it
+//!    and adds the device.
+//! 3. Then it starts the VM. That fails if the host isn't there.
+//! 4. When the VM has stopped, the program closes the host.
 //!
 //! ```no_run
+//! # #[cfg(feature = "containers")]
 //! # fn main() -> hcs_rs::Result<()> {
+//! use std::path::Path;
 //! use std::sync::OnceLock;
 //!
-//! use hcs_rs::computecore::ComputeSystem;
+//! use hcs_rs::Guid;
 //! use hcs_rs::hypervdevicevirtualization::{
 //!     DeviceHost, DeviceInstance, PciDetails, PciDevice, PciPnpId,
 //! };
-//! use hcs_rs::Guid;
+//! use hcs_rs::schema::virtual_machines::resources::vpci::{
+//!     FlexibleIoDevice, FlexibleIoDeviceHostingModel,
+//! };
+//! use hcs_rs::utility_vm::UtilityVm;
 //!
+//! /// A device without memory, interrupts or state.
 //! #[derive(Default)]
 //! struct Scratch {
 //!     instance: OnceLock<DeviceInstance>,
@@ -60,31 +71,49 @@
 //!     }
 //! }
 //!
-//! let system = ComputeSystem::create("vm-with-a-device", "{ ... }")?;
-//! let host = DeviceHost::initialize(&system)?;
-//! // The device's class and instance IDs, as the VM's configuration names them.
 //! let (class_id, instance_id) = (Guid::new()?, Guid::new()?);
-//! host.create_pci_device(&class_id, &instance_id, Scratch::default())?;
-//! system.start(None)?;
+//! let device = FlexibleIoDevice {
+//!     emulator_id: class_id,
+//!     hosting_model: FlexibleIoDeviceHostingModel::External,
+//!     ..FlexibleIoDevice::default()
+//! };
+//! let (kernel, initrd) = (Path::new(r"C:\linux\kernel"), Path::new(r"C:\linux\initrd.img"));
+//! let builder = UtilityVm::linux("vm-with-a-device", kernel, initrd).configure(|vm| {
+//!     vm.devices.flexible_iov.insert(instance_id.to_string(), device);
+//!     // By default, `UtilityVm` tells the kernel not to look for PCI devices.
+//!     if let Some(kernel) = &mut vm.chipset.linux_kernel_direct {
+//!         kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(" pci=off ", " ");
+//!     }
+//! });
+//!
+//! // Declared before the VM, so that it is dropped after the VM, also when one
+//! // of these calls fails.
+//! let host;
+//! let vm = builder.create()?;
+//! host = DeviceHost::initialize(vm.system())?;
+//! host.create_pci_device(class_id, instance_id, Scratch::default())?;
+//! vm.start()?;
 //! // ...
-//! system.terminate(None)?;
-//! drop(host); // tears the devices down
+//! vm.close()?;
+//! host.close()?;
 //! # Ok(())
 //! # }
+//! # #[cfg(not(feature = "containers"))]
+//! # fn main() {}
 //! ```
 //!
-//! vmdevicehost.dll is loaded on first use, as computecore.dll is. Its
-//! functions date from Windows Server 2016 and Windows 10 1607. Those the
-//! running Windows doesn't export fail with `ERROR_PROC_NOT_FOUND`.
+//! vmdevicehost.dll is loaded on first use, as computecore.dll is. Most of its
+//! functions date from Windows Server 2016 and Windows 10 1607, and the newer
+//! ones say so. Those the running Windows doesn't export fail with
+//! `ERROR_PROC_NOT_FOUND`.
 
 mod device;
 mod instance;
 
-use core::any::Any;
 use core::cell::RefCell;
 use core::ffi::c_void;
 use core::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::HostComputeSystem::HCS_SYSTEM;
@@ -100,6 +129,7 @@ use crate::computecore::ComputeSystem;
 use crate::dll::{Dll, dll_functions};
 use crate::ffi::{check, raw_guid};
 use crate::handle::{Borrowed, RawHcsHandle};
+use crate::sync::{Registration, lock};
 
 pub use device::{PciBar, PciDetails, PciDevice, PciPnpId};
 pub use instance::{DeviceInstance, DoorbellMatch, DoorbellSize, GuestMemoryAperture};
@@ -127,42 +157,11 @@ dll_functions! {
     fn HdvWriteGuestMemory(requestor: *const c_void, guestphysicaladdress: u64, bytecount: u32, buffer: *const u8) -> HRESULT;
 }
 
-/// The two proxy functions are documented by Microsoft but have no
-/// windows-sys declaration. These stand in for one, so the signatures in
-/// `dll_functions!` below are written down twice and checked against each
-/// other. They are never called. Older compilers don't count the check as a
-/// use, hence `dead_code`.
-#[allow(non_snake_case, dead_code)]
-mod proxy_declarations {
-    use super::*;
+dll_functions! {
+    undeclared from VMDEVICEHOST;
 
-    pub(super) unsafe extern "system" fn HdvInitializeDeviceHostForProxy(
-        _vm_id: *const GUID,
-        _proxy: *mut c_void,
-        _device_host: *mut *mut c_void,
-    ) -> HRESULT {
-        unreachable!()
-    }
-
-    pub(super) unsafe extern "system" fn HdvProxyDeviceHost(
-        _compute_system: HCS_SYSTEM,
-        _device_host: *mut c_void,
-        _target_process_id: u32,
-        _ipc_section_handle: *mut u64,
-    ) -> HRESULT {
-        unreachable!()
-    }
-}
-
-mod proxy {
-    use super::*;
-
-    dll_functions! {
-        VMDEVICEHOST from super::proxy_declarations;
-
-        fn HdvInitializeDeviceHostForProxy(vmid: *const GUID, proxy: *mut c_void, devicehost: *mut *mut c_void) -> HRESULT;
-        fn HdvProxyDeviceHost(computesystem: HCS_SYSTEM, devicehost: *mut c_void, targetprocessid: u32, ipcsectionhandle: *mut u64) -> HRESULT;
-    }
+    fn HdvInitializeDeviceHostForProxy(vm_id: *const GUID, proxy: *mut c_void, device_host: *mut *mut c_void) -> HRESULT;
+    fn HdvProxyDeviceHost(compute_system: HCS_SYSTEM, device_host: *mut c_void, target_process_id: u32, ipc_section_handle: *mut u64) -> HRESULT;
 }
 
 bitflags::bitflags! {
@@ -189,9 +188,14 @@ bitflags::bitflags! {
 
 /// A device emulator host for one compute system, in this process.
 ///
-/// Dropping it tears the host down (`HdvTeardownDeviceHost`), which stops
-/// every device in it, and then frees the devices. Tear it down after the
-/// compute system has stopped.
+/// Dropping it tears the host down, which stops every device in it, and then
+/// drops the devices. Errors are ignored; call [`close`](Self::close) to see
+/// them. Microsoft's rule is that the compute system has stopped before that.
+/// So declare the host before the system, as the [module's example](self)
+/// does: Rust drops what was declared last first.
+///
+/// Dropping it waits for the calls that run through a [`DeviceInstance`], so
+/// don't do it in a method of a device.
 ///
 /// A host is used on the thread that created it: Microsoft documents that
 /// the teardown must run on the thread that initialized the host, so
@@ -202,47 +206,58 @@ pub struct DeviceHost {
     /// Whether to tear the host down.
     owned: bool,
     state: Arc<instance::HostState>,
-    /// The devices' contexts. HDV calls into them until the host is torn
-    /// down, so they are freed only after that.
-    devices: RefCell<Vec<Arc<dyn Any>>>,
+    /// What HDV can call until the host is torn down.
+    devices: RefCell<Vec<Registration<device::Slot>>>,
     _same_thread: PhantomData<*const ()>,
 }
 
 impl DeviceHost {
     /// Starts a device host for `system` (`HdvInitializeDeviceHost`). Call
-    /// it after creating the system and before starting it.
+    /// it after creating the system and before starting it. A system takes only
+    /// one host in its life, so this fails after another one was closed.
     pub fn initialize(system: &ComputeSystem) -> Result<Self> {
-        let mut handle = core::ptr::null_mut();
-        // SAFETY: the system handle is open while `system` lives, and
-        // `handle` is a valid out pointer.
-        check(unsafe { HdvInitializeDeviceHost(system.as_raw(), &mut handle) }?)?;
-        Ok(Self::from_handle(handle, true))
+        Self::start(|handle| {
+            // SAFETY: the system handle is open while `system` lives, and
+            // `handle` is a valid out pointer.
+            unsafe { HdvInitializeDeviceHost(system.as_raw(), handle) }
+        })
     }
 
     /// [`initialize`](Self::initialize) with options
-    /// (`HdvInitializeDeviceHostEx`). Fails with `ERROR_PROC_NOT_FOUND` on
-    /// Windows versions without it.
+    /// (`HdvInitializeDeviceHostEx`). Windows Server 2025 has this, Windows
+    /// Server 2022 doesn't.
     pub fn initialize_with(system: &ComputeSystem, flags: DeviceHostFlags) -> Result<Self> {
-        let mut handle = core::ptr::null_mut();
-        // SAFETY: as in `initialize`.
-        check(unsafe { HdvInitializeDeviceHostEx(system.as_raw(), flags.bits(), &mut handle) }?)?;
-        Ok(Self::from_handle(handle, true))
+        Self::start(|handle| {
+            // SAFETY: as in `initialize`.
+            unsafe { HdvInitializeDeviceHostEx(system.as_raw(), flags.bits(), handle) }
+        })
     }
 
-    /// Starts a device host that a proxy in another process associates with
-    /// the compute system `vm_id` (`HdvInitializeDeviceHostForProxy`). The
-    /// proxy is the other half of [`proxy_device_host`].
+    /// Starts a device host for the compute system `vm_id` of another process
+    /// (`HdvInitializeDeviceHostForProxy`). `proxy` is a COM object of that
+    /// process. HDV asks it to register this host, and it does that with
+    /// [`proxy_device_host`]. **Not tested.**
     ///
     /// # Safety
     ///
-    /// `proxy` must be a valid `IUnknown` pointer for the proxy interface.
-    pub unsafe fn initialize_for_proxy(vm_id: &Guid, proxy: *mut c_void) -> Result<Self> {
+    /// `proxy` must be a valid pointer to the interface `IVmDeviceHostSupport`,
+    /// which Microsoft shows in the source of WSL, not in its documentation.
+    pub unsafe fn initialize_for_proxy(vm_id: Guid, proxy: *mut c_void) -> Result<Self> {
+        Self::start(|handle| {
+            // SAFETY: the caller guarantees `proxy`; the id and out pointer are
+            // valid for the call.
+            unsafe { HdvInitializeDeviceHostForProxy(raw_guid(&vm_id), proxy, handle) }
+        })
+    }
+
+    /// Calls `initialize`, which gets the place for the new host's handle.
+    fn start(initialize: impl FnOnce(&mut RawHcsHandle) -> Result<HRESULT>) -> Result<Self> {
+        // If two of these calls run at the same time, HDV refuses one of them,
+        // mostly with `E_ACCESSDENIED`.
+        static STARTING: Mutex<()> = Mutex::new(());
+        let _starting = lock(&STARTING);
         let mut handle = core::ptr::null_mut();
-        // SAFETY: the caller guarantees `proxy`; the id and out pointer are
-        // valid for the call.
-        check(unsafe {
-            proxy::HdvInitializeDeviceHostForProxy(raw_guid(vm_id), proxy, &mut handle)
-        }?)?;
+        check(initialize(&mut handle)?)?;
         Ok(Self::from_handle(handle, true))
     }
 
@@ -258,43 +273,65 @@ impl DeviceHost {
 
     /// Adds an emulated PCI device to the host (`HdvCreateDeviceInstance`).
     /// `class_id` and `instance_id` are the device's IDs in the VM's
-    /// configuration. HDV calls `device` from its own threads, possibly at
-    /// the same time, until the host is torn down; `device` is dropped
-    /// after that.
-    pub fn create_pci_device<D: PciDevice>(
+    /// document, see the [module's documentation](self).
+    ///
+    /// HDV calls `device` from its own threads, possibly at the same time,
+    /// until the host is torn down. Then `device` is dropped. If a call into it
+    /// still runs, that happens when the call returns, on HDV's thread.
+    pub fn create_pci_device(
         &self,
-        class_id: &Guid,
-        instance_id: &Guid,
-        device: D,
+        class_id: Guid,
+        instance_id: Guid,
+        device: impl PciDevice,
     ) -> Result<DeviceInstance> {
-        let slot = device::Slot::new(device);
+        let device = device::register(device);
         let mut handle = core::ptr::null_mut();
-        // SAFETY: the interface table and the context live in `slot`, which
-        // stays in place and is kept until after the host is torn down. The
-        // IDs and the out pointer are valid for the call.
+        // SAFETY: the callbacks are a static, and their context is a key that
+        // nothing follows. The IDs and the out pointer are valid for the call.
         check(unsafe {
             HdvCreateDeviceInstance(
                 self.handle,
                 HdvDeviceTypePCI,
-                raw_guid(class_id),
-                raw_guid(instance_id),
-                slot.interface(),
-                slot.context(),
+                raw_guid(&class_id),
+                raw_guid(&instance_id),
+                (&raw const device::INTERFACE).cast(),
+                device.context(),
                 &mut handle,
             )
         }?)?;
         let instance = DeviceInstance::new(handle, self.state.clone());
-        slot.set_instance(instance.clone());
-        self.devices.borrow_mut().push(slot);
+        device::set_instance(&device, instance.clone());
+        self.devices.borrow_mut().push(device);
         Ok(instance)
+    }
+
+    /// Tears the host down (`HdvTeardownDeviceHost`), as dropping it does.
+    pub fn close(mut self) -> Result<()> {
+        self.tear_down()
+    }
+
+    fn tear_down(&mut self) -> Result<()> {
+        self.owned = false;
+        // Calls through a `DeviceInstance` fail from here on, before the
+        // instance handles stop being valid.
+        let lent = self.state.close();
+        // SAFETY: `self` owned the host handle until now.
+        let result = unsafe { HdvTeardownDeviceHost(self.handle) }.and_then(check);
+        if result.is_err() {
+            // HDV may still use them.
+            core::mem::forget(lent);
+        }
+        // If HDV calls a device after this, it finds nothing.
+        drop(self.devices.take());
+        result
     }
 
     /// Gives up ownership of the host handle. Nothing tears it down; tear it
     /// down later with `HdvTeardownDeviceHost`, on this thread.
     ///
-    /// The devices created through `self` are never freed, since HDV can
+    /// The devices created through `self` are never dropped, since HDV can
     /// call them for as long as the host exists. Don't use their
-    /// [`DeviceInstance`]s once it is torn down.
+    /// [`DeviceInstance`]s and [`GuestMemoryAperture`]s once it is torn down.
     pub fn into_raw(mut self) -> RawHcsHandle {
         self.owned = false;
         self.handle
@@ -306,8 +343,8 @@ impl DeviceHost {
     ///
     /// `handle` must be an `HDV_HOST` that nobody else owns, initialized on
     /// this thread. It is torn down on drop. Devices created on it before
-    /// are not owned by the returned value, and a [`DeviceInstance`] of one
-    /// must not be used after the drop.
+    /// are not owned by the returned value, and a [`DeviceInstance`] or a
+    /// [`GuestMemoryAperture`] of one must not be used after the drop.
     pub unsafe fn from_raw(handle: RawHcsHandle) -> Self {
         Self::from_handle(handle, true)
     }
@@ -319,12 +356,13 @@ impl DeviceHost {
     }
 
     /// A view of a device host handle the caller doesn't own. Devices
-    /// created through the view are never freed.
+    /// created through the view are never dropped.
     ///
     /// # Safety
     ///
     /// `handle` must be an `HDV_HOST` that stays initialized for `'a`, and
-    /// for as long as a [`DeviceInstance`] from the view is used.
+    /// for as long as a [`DeviceInstance`] or a [`GuestMemoryAperture`] from
+    /// the view is used.
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
         Borrowed::new(Self::from_handle(handle, false))
     }
@@ -332,39 +370,33 @@ impl DeviceHost {
 
 impl core::fmt::Debug for DeviceHost {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let devices = self.devices.borrow().len();
         f.debug_struct("DeviceHost")
             .field("handle", &self.handle)
-            .field("devices", &self.devices.borrow().len())
+            .field("devices", &devices)
             .finish()
     }
 }
 
 impl Drop for DeviceHost {
     fn drop(&mut self) {
-        let mut torn_down = false;
         if self.owned {
-            // Calls through a `DeviceInstance` fail from here on, before the
-            // instance handles stop being valid.
-            self.state.close();
-            // SAFETY: the host handle is owned by `self`.
-            torn_down = unsafe { HdvTeardownDeviceHost(self.handle) }.is_ok_and(|hr| hr >= 0);
+            let _ = self.tear_down();
         }
-        if !torn_down {
-            // HDV may still call the devices: keep them alive.
-            self.devices.take().into_iter().for_each(core::mem::forget);
-        }
+        // Those of a host that someone else tears down.
+        self.devices.take().into_iter().for_each(Registration::keep);
     }
 }
 
-/// Registers a device host that runs in another process with `system`
-/// (`HdvProxyDeviceHost`). Returns the IPC section handle to give to the
-/// process `target_process_id`, which initializes its host with
-/// [`DeviceHost::initialize_for_proxy`].
+/// Registers a device host of another process with `system`
+/// (`HdvProxyDeviceHost`). The object that the other process gave to
+/// [`DeviceHost::initialize_for_proxy`] calls this when HDV asks it to register
+/// the host: HDV passes it `device_host` and `target_process_id`, and takes the
+/// returned section handle. **Not tested.**
 ///
 /// # Safety
 ///
-/// `device_host` must be a valid `IUnknown` pointer for the device host's
-/// interface.
+/// `device_host` must be the interface pointer that HDV passed.
 pub unsafe fn proxy_device_host(
     system: &ComputeSystem,
     device_host: *mut c_void,
@@ -374,7 +406,7 @@ pub unsafe fn proxy_device_host(
     // SAFETY: the caller guarantees `device_host`; the system handle is open
     // and the out pointer is valid for the call.
     check(unsafe {
-        proxy::HdvProxyDeviceHost(
+        HdvProxyDeviceHost(
             system.as_raw(),
             device_host,
             target_process_id,

@@ -10,7 +10,7 @@
 //! [Host Compute Network (HCN) API](https://learn.microsoft.com/windows-server/networking/technologies/hcn/hcn-top).
 //!
 //! HCN manages virtual networks, the endpoints that attach containers and
-//! VMs to them, network namespaces, load balancers and guest network
+//! VMs to them, network namespaces, load balancers, routes and guest network
 //! services. Each one is identified by a GUID and opened as an owned handle
 //! that closes on drop. Settings and queries are JSON documents from the
 //! [HCN schema](https://learn.microsoft.com/virtualization/api/hcn/hns_schema).
@@ -36,7 +36,7 @@
 //! let endpoint = network.add_endpoint(&endpoint)?;
 //!
 //! let namespace = Namespace::create_from(&HostComputeNamespace::default())?;
-//! namespace.add_endpoint(&endpoint.id()?)?;
+//! namespace.add_endpoint(endpoint.id()?)?;
 //! // Give `namespace.id()?` to the container's builder, as its
 //! // `network_namespace`. Everything stays until it is deleted.
 //! # Ok(())
@@ -45,7 +45,12 @@
 //! # fn main() {}
 //! ```
 //!
-//! Every error carries the HCN error record, if there is one, as its detail.
+//! Every call blocks until HCN has done it, which can take seconds for a new
+//! network, and none has an `*_async` form. In async code, make these calls on
+//! another thread.
+//!
+//! Every error carries the HCN error record, if there is one, as its detail. A
+//! call that returns a record has failed, even if HCN reports a success.
 //! computenetwork.dll is loaded on first use.
 
 mod guest_service;
@@ -59,7 +64,7 @@ use core::fmt;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::HostComputeNetwork::*;
 use windows_sys::core::{GUID, HRESULT, PCWSTR, PWSTR};
-use winerror_rs::Result;
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 
 use crate::dll::{Dll, dll_functions};
@@ -127,6 +132,18 @@ dll_functions! {
     fn HcnUnregisterServiceCallback(callbackhandle: *const c_void) -> HRESULT;
 }
 
+dll_functions! {
+    undeclared from COMPUTENETWORK;
+
+    fn HcnCloseSdnRoute(route: *const c_void) -> HRESULT;
+    fn HcnCreateSdnRoute(id: *const GUID, settings: PCWSTR, route: *mut *mut c_void, errorrecord: *mut PWSTR) -> HRESULT;
+    fn HcnDeleteSdnRoute(id: *const GUID, errorrecord: *mut PWSTR) -> HRESULT;
+    fn HcnEnumerateSdnRoutes(query: PCWSTR, routes: *mut PWSTR, errorrecord: *mut PWSTR) -> HRESULT;
+    fn HcnModifySdnRoute(route: *const c_void, settings: PCWSTR, errorrecord: *mut PWSTR) -> HRESULT;
+    fn HcnOpenSdnRoute(id: *const GUID, route: *mut *mut c_void, errorrecord: *mut PWSTR) -> HRESULT;
+    fn HcnQuerySdnRouteProperties(route: *const c_void, query: PCWSTR, properties: *mut PWSTR, errorrecord: *mut PWSTR) -> HRESULT;
+}
+
 /// The query used when the caller gives none: a `HostComputeQuery` for
 /// schema 2.0 with no filter.
 const DEFAULT_QUERY: &str = r#"{"SchemaVersion":{"Major":2,"Minor":0},"Flags":0}"#;
@@ -134,9 +151,7 @@ const DEFAULT_QUERY: &str = r#"{"SchemaVersion":{"Major":2,"Minor":0},"Flags":0}
 /// Calls an HCN function that fills a result string and an error record.
 fn query_string(call: impl FnOnce(*mut PWSTR, *mut PWSTR) -> Result<HRESULT>) -> Result<String> {
     let mut result = CoTaskString::new();
-    let mut error_record = CoTaskString::new();
-    let hresult = call(&mut result.0, &mut error_record.0)?;
-    check_with_detail(hresult, || error_record.take())?;
+    call_checked(|record| call(&mut result.0, record))?;
     Ok(result.take())
 }
 
@@ -144,15 +159,20 @@ fn query_string(call: impl FnOnce(*mut PWSTR, *mut PWSTR) -> Result<HRESULT>) ->
 fn call_checked(call: impl FnOnce(*mut PWSTR) -> Result<HRESULT>) -> Result<()> {
     let mut error_record = CoTaskString::new();
     let hresult = call(&mut error_record.0)?;
-    check_with_detail(hresult, || error_record.take())
+    check_with_detail(hresult, || error_record.take())?;
+    // As in hcsshim, a record is an error also if the HRESULT is a success.
+    match error_record.take() {
+        record if record.is_empty() => Ok(()),
+        record => Err(Error::with_detail(codes::E_FAIL, record)),
+    }
 }
 
 /// Defines an owned HCN handle type: modify, delete, close on drop, and the
-/// raw handle conversions.
+/// raw handle conversions. `settings` says what `modify` takes.
 macro_rules! hcn_handle {
     (
         $(#[$doc:meta])*
-        $name:ident, $what:literal,
+        $name:ident, $what:literal, settings: $settings:literal,
         close: $close:ident, modify: $modify:ident, delete: $delete:ident
     ) => {
         $(#[$doc])*
@@ -175,7 +195,7 @@ macro_rules! hcn_handle {
         }
 
         impl $name {
-            #[doc = concat!("Changes the ", $what, " with a settings document.")]
+            #[doc = concat!("Changes the ", $what, ". `settings` is ", $settings, ".")]
             pub fn modify(&self, settings: &str) -> Result<()> {
                 let settings = WideArg::new(settings)?;
                 // SAFETY: the handle is open, `settings` is NUL-terminated,
@@ -184,10 +204,10 @@ macro_rules! hcn_handle {
             }
 
             #[doc = concat!("Deletes the ", $what, " `id`. Open handles to it stop working.")]
-            pub fn delete(id: &Guid) -> Result<()> {
+            pub fn delete(id: Guid) -> Result<()> {
                 // SAFETY: `id` is a valid GUID and the error record is an
                 // output.
-                call_checked(|record| unsafe { $delete(raw_guid(id), record) })
+                call_checked(|record| unsafe { $delete(raw_guid(&id), record) })
             }
 
             /// Gives up ownership of the handle. Nothing closes it; close it
@@ -225,8 +245,10 @@ macro_rules! hcn_handle {
 
             fn opened(open: impl FnOnce(*mut *mut c_void, *mut PWSTR) -> Result<HRESULT>) -> Result<Self> {
                 let mut handle = core::ptr::null_mut();
-                call_checked(|record| open(&mut handle, record))?;
-                Ok(Self { handle, owned: true })
+                let result = call_checked(|record| open(&mut handle, record));
+                // Closes a handle that came with an error.
+                let object = Self { handle, owned: !handle.is_null() };
+                result.map(|()| object)
             }
         }
 
@@ -247,13 +269,14 @@ use hcn_handle;
 macro_rules! hcn_object {
     (
         $(#[$doc:meta])*
-        $name:ident, $what:literal,
+        $name:ident, $what:literal, settings: $settings:literal,
         open: $open:ident, enumerate: $enumerate:ident, close: $close:ident,
         modify: $modify:ident, query: $query:ident, delete: $delete:ident
     ) => {
         hcn_handle!(
             $(#[$doc])*
-            $name, $what, close: $close, modify: $modify, delete: $delete
+            $name, $what, settings: $settings,
+            close: $close, modify: $modify, delete: $delete
         );
 
         impl $name {
@@ -268,10 +291,10 @@ macro_rules! hcn_object {
             }
 
             #[doc = concat!("Opens the existing ", $what, " `id`.")]
-            pub fn open(id: &Guid) -> Result<Self> {
+            pub fn open(id: Guid) -> Result<Self> {
                 // SAFETY: `id` is a valid GUID, and the outputs receive the
                 // handle and the error record.
-                Self::opened(|handle, record| unsafe { $open(raw_guid(id), handle, record) })
+                Self::opened(|handle, record| unsafe { $open(raw_guid(&id), handle, record) })
             }
 
             #[doc = concat!("The IDs of the ", $what, "s that match `query`, a `HostComputeQuery`")]
@@ -291,12 +314,12 @@ macro_rules! hcn_create {
     ($name:ident, $what:literal, $create:ident) => {
         impl $name {
             #[doc = concat!("Creates the ", $what, " `id` from a settings document.")]
-            pub fn create(id: &Guid, settings: &str) -> Result<Self> {
+            pub fn create(id: Guid, settings: &str) -> Result<Self> {
                 let settings = WideArg::new(settings)?;
                 // SAFETY: `id` is a valid GUID, `settings` is NUL-terminated,
                 // and the outputs receive the handle and the error record.
                 Self::opened(|handle, record| unsafe {
-                    $create(raw_guid(id), settings.as_ptr(), handle, record)
+                    $create(raw_guid(&id), settings.as_ptr(), handle, record)
                 })
             }
         }
@@ -306,7 +329,7 @@ macro_rules! hcn_create {
 hcn_object!(
     /// A virtual network. Closed on drop; the network stays until it is
     /// deleted.
-    Network, "network",
+    Network, "network", settings: "a `ModifyRequest` document",
     open: HcnOpenNetwork, enumerate: HcnEnumerateNetworks, close: HcnCloseNetwork,
     modify: HcnModifyNetwork, query: HcnQueryNetworkProperties, delete: HcnDeleteNetwork
 );
@@ -315,13 +338,19 @@ hcn_create!(Network, "network", HcnCreateNetwork);
 impl Network {
     /// Creates the endpoint `id` on this network from a `HostComputeEndpoint`
     /// settings document.
-    pub fn create_endpoint(&self, id: &Guid, settings: &str) -> Result<Endpoint> {
+    pub fn create_endpoint(&self, id: Guid, settings: &str) -> Result<Endpoint> {
         let settings = WideArg::new(settings)?;
         // SAFETY: the network handle is open, `id` is a valid GUID,
         // `settings` is NUL-terminated, and the outputs receive the handle and
         // the error record.
         Endpoint::opened(|handle, record| unsafe {
-            HcnCreateEndpoint(self.handle, raw_guid(id), settings.as_ptr(), handle, record)
+            HcnCreateEndpoint(
+                self.handle,
+                raw_guid(&id),
+                settings.as_ptr(),
+                handle,
+                record,
+            )
         })
     }
 }
@@ -329,7 +358,7 @@ impl Network {
 hcn_object!(
     /// A network endpoint: the virtual NIC a container or VM attaches with.
     /// Closed on drop; the endpoint stays until it is deleted.
-    Endpoint, "endpoint",
+    Endpoint, "endpoint", settings: "a `ModifyRequest` document",
     open: HcnOpenEndpoint, enumerate: HcnEnumerateEndpoints, close: HcnCloseEndpoint,
     modify: HcnModifyEndpoint, query: HcnQueryEndpointProperties, delete: HcnDeleteEndpoint
 );
@@ -361,7 +390,7 @@ impl Endpoint {
 hcn_object!(
     /// A network namespace (compartment) that endpoints are added to.
     /// Closed on drop; the namespace stays until it is deleted.
-    Namespace, "namespace",
+    Namespace, "namespace", settings: "a `ModifyRequest` document",
     open: HcnOpenNamespace, enumerate: HcnEnumerateNamespaces, close: HcnCloseNamespace,
     modify: HcnModifyNamespace, query: HcnQueryNamespaceProperties, delete: HcnDeleteNamespace
 );
@@ -370,14 +399,34 @@ hcn_create!(Namespace, "namespace", HcnCreateNamespace);
 hcn_object!(
     /// A load balancer across endpoints. Closed on drop; it stays until it
     /// is deleted.
-    LoadBalancer, "load balancer",
+    ///
+    /// **Not tested**, apart from listing load balancers.
+    LoadBalancer, "load balancer", settings: "its whole new `HostComputeLoadBalancer` document",
     open: HcnOpenLoadBalancer, enumerate: HcnEnumerateLoadBalancers, close: HcnCloseLoadBalancer,
     modify: HcnModifyLoadBalancer, query: HcnQueryLoadBalancerProperties, delete: HcnDeleteLoadBalancer
 );
 hcn_create!(LoadBalancer, "load balancer", HcnCreateLoadBalancer);
 
+hcn_object!(
+    /// A route of a software-defined network (SDN): where endpoints send the
+    /// traffic for a range of addresses. Closed on drop; it stays until it is
+    /// deleted.
+    ///
+    /// Microsoft doesn't document these functions, but its Go library
+    /// [hcsshim](https://github.com/microsoft/hcsshim) has them. It says that
+    /// HCN can't change a route, and deletes it and creates it again instead.
+    /// **Not tested**, apart from listing routes.
+    SdnRoute, "route", settings: "a document that Microsoft doesn't describe",
+    open: HcnOpenSdnRoute, enumerate: HcnEnumerateSdnRoutes, close: HcnCloseSdnRoute,
+    modify: HcnModifySdnRoute, query: HcnQuerySdnRouteProperties, delete: HcnDeleteSdnRoute
+);
+hcn_create!(SdnRoute, "route", HcnCreateSdnRoute);
+
 #[cfg(test)]
 mod tests {
+    use windows_sys::Win32::System::Com::CoTaskMemAlloc;
+    use winutils_rs::wide;
+
     use super::*;
 
     #[test]
@@ -394,6 +443,33 @@ mod tests {
             ("HcnReserveGuestNetworkServicePort", Some(26100)),
             ("HcnReserveGuestNetworkServicePortRange", Some(26100)),
         ];
-        COMPUTENETWORK.check_versions(&[DECLARED], &newer);
+        COMPUTENETWORK.check_versions(&[DECLARED, UNDECLARED], &newer);
+    }
+
+    /// The result of an HCN function that returns `hresult` and `record`.
+    fn checked(hresult: HRESULT, record: &str) -> Result<()> {
+        let record = wide::to_wide(record);
+        call_checked(|out| {
+            // SAFETY: the new string has room for `record`, and `out` takes it.
+            unsafe {
+                *out = CoTaskMemAlloc(size_of_val(&*record)).cast();
+                out.read()
+                    .copy_from_nonoverlapping(record.as_ptr(), record.len());
+            }
+            Ok(hresult)
+        })
+    }
+
+    #[test]
+    fn an_error_record_is_an_error() {
+        checked(0, "").unwrap();
+        for (hresult, code) in [
+            (0, codes::E_FAIL),
+            (codes::E_ACCESSDENIED.0, codes::E_ACCESSDENIED),
+        ] {
+            let error = checked(hresult, "one rule was left out").unwrap_err();
+            assert_eq!(error.code(), code);
+            assert_eq!(error.detail(), Some("one rule was left out"));
+        }
     }
 }

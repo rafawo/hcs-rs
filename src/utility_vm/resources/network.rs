@@ -53,7 +53,7 @@ impl Resources {
 
     async fn add_network(&mut self, id: &Guid, adapters: &HashMap<Guid, Guid>) -> Result<()> {
         let first = self.undo.len();
-        let namespace = computenetwork::Namespace::open(id)?.document()?;
+        let namespace = computenetwork::Namespace::open(*id)?.document()?;
         if self.machine.guest == Guest::Windows {
             let settings = to_value(&namespace);
             let resource = ModifyResourceType::NetworkNamespace;
@@ -69,7 +69,7 @@ impl Resources {
                 Some(chosen) => *chosen,
                 None => Guid::new()?,
             };
-            let endpoint = computenetwork::Endpoint::open(&endpoint)?.document()?;
+            let endpoint = computenetwork::Endpoint::open(endpoint)?.document()?;
             match self.machine.guest {
                 Guest::Windows => self.windows_adapter(&adapter, &endpoint).await?,
                 Guest::Linux => {

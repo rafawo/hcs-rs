@@ -19,6 +19,16 @@ pub fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// Where the kernel and initrd for Linux VMs are, or `None` to skip.
+#[allow(dead_code, reason = "not every test file uses it")]
+pub fn linux_guest() -> Option<PathBuf> {
+    let folder = std::env::var_os("HCS_RS_LINUX_GUEST").map(PathBuf::from);
+    if folder.is_none() {
+        println!("skipped: HCS_RS_LINUX_GUEST is not set");
+    }
+    folder
+}
+
 /// The build number of this Windows: 20348 for Windows Server 2022, and 26100
 /// for Windows Server 2025.
 #[cfg(windows)]

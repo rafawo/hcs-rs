@@ -14,7 +14,8 @@ use winutils_rs::guid::Guid;
 use super::flags;
 use crate::schema::utils::is_default;
 
-/// A policy this crate has no type for, as HCN gave it.
+/// A policy this crate has no type for, as HCN gave it. Make one yourself to
+/// send a policy that is missing here.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "PascalCase")]
 pub struct UnknownPolicy {
@@ -43,6 +44,9 @@ impl Protocol {
 }
 
 /// A policy of an endpoint.
+///
+/// **Not tested**, apart from `PortMapping` and `Acl`. Of `Qos` and
+/// `L4WfpProxy`, the tests only see that Windows takes them.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "Type", content = "Settings")]
 #[non_exhaustive]
@@ -64,6 +68,7 @@ pub enum EndpointPolicy {
     /// Sends traffic through a proxy.
     L4Proxy(L4ProxyPolicy),
     /// Sends traffic through a proxy with the Windows Filtering Platform.
+    /// Windows Server 2019 doesn't have this.
     #[serde(rename = "L4WFPPROXY")]
     L4WfpProxy(L4WfpProxyPolicy),
     /// Names the switch port.
@@ -76,14 +81,15 @@ pub enum EndpointPolicy {
     ProviderAddress(ProviderAddressPolicy),
     /// Limits the endpoint to a network adapter.
     InterfaceConstraint(InterfaceConstraintPolicy),
-    /// A tier of ACL rules.
+    /// A tier of ACL rules. Windows Server 2025 has this, Windows Server 2022
+    /// doesn't.
     TierAcl(TierAclPolicy),
     /// A policy this crate doesn't know.
     #[serde(untagged)]
     Other(UnknownPolicy),
 }
 
-/// A policy of a network.
+/// A policy of a network. **Not tested.**
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "Type", content = "Settings")]
 #[non_exhaustive]
@@ -105,15 +111,19 @@ pub enum NetworkPolicy {
     ProviderAddress(ProviderAddressPolicy),
     /// Routes to a subnet of an overlay network on another host.
     RemoteSubnetRoute(RemoteSubnetRoutePolicy),
-    /// Sets the VXLAN port.
+    /// Lets the endpoints of an overlay network reach the host.
+    HostRoute(HostRoutePolicy),
+    /// Sets the VXLAN port. Windows Server 2019 doesn't have this.
     VxlanPort(VxlanPortPolicy),
-    /// Defines a set of addresses that ACLs can refer to.
+    /// Defines a set of addresses that ACLs can refer to. Windows Server 2019
+    /// doesn't have this.
     SetPolicy(SetPolicy),
     /// Sends traffic through a proxy.
     L4Proxy(L4ProxyPolicy),
-    /// Puts the network on a layer.
+    /// Puts the network on a virtual switch that is there already.
     LayerConstraint(LayerConstraintPolicy),
-    /// Allows or blocks traffic.
+    /// Allows or blocks traffic. Windows Server 2025 has this, Windows
+    /// Server 2022 doesn't.
     #[serde(rename = "NetworkACL")]
     NetworkAcl(AclPolicy),
     /// A policy this crate doesn't know.
@@ -121,7 +131,7 @@ pub enum NetworkPolicy {
     Other(UnknownPolicy),
 }
 
-/// A policy of a subnet.
+/// A policy of a subnet. **Not tested.**
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(tag = "Type", content = "Settings")]
 #[non_exhaustive]
@@ -199,7 +209,7 @@ pub enum SetPolicyType {
     #[default]
     #[serde(rename = "IPSET")]
     IpSet,
-    /// Other sets.
+    /// Other sets. Windows Server 2025 has this, Windows Server 2022 doesn't.
     #[serde(rename = "NESTEDIPSET")]
     NestedIpSet,
     /// A value this crate doesn't know.
@@ -507,11 +517,12 @@ pub struct AutomaticDnsPolicy {
     pub enable: bool,
 }
 
-/// The layer a network is on.
+/// The virtual switch a network is on.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
 #[serde(default, rename_all = "PascalCase")]
 pub struct LayerConstraintPolicy {
-    /// The layer.
+    /// The switch's layer ID. Each network that is on the switch already has it
+    /// in its document, as `health["Extra"]["LayeredOn"]`.
     #[serde(skip_serializing_if = "is_default")]
     pub layer_id: String,
 }
@@ -531,12 +542,18 @@ pub struct RemoteSubnetRoutePolicy {
     /// The subnet, such as `10.1.2.0/24`.
     pub destination_prefix: String,
     /// Its virtual subnet ID.
-    pub isolation_id: u16,
+    pub isolation_id: u32,
     /// The other host's address.
     pub provider_address: String,
     /// The MAC address of the other host's router.
     pub distributed_router_mac_address: String,
 }
+
+/// Lets the endpoints of an overlay network reach the host. There is nothing to
+/// set.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]
+#[serde(default, rename_all = "PascalCase")]
+pub struct HostRoutePolicy {}
 
 /// A set of addresses that ACLs can refer to.
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, Default)]

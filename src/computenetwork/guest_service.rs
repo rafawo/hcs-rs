@@ -11,12 +11,11 @@
 use core::ffi::c_void;
 use core::fmt;
 use std::ops::RangeInclusive;
-use std::os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, RawHandle};
 
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::HostComputeNetwork::*;
 use windows_sys::core::{HRESULT, PWSTR};
-use winerror_rs::{HResult, Result};
+use winerror_rs::Result;
 use winutils_rs::guid::Guid;
 
 use super::notification::{Notification, NotificationCallback, notification_callback};
@@ -28,25 +27,30 @@ use super::{
     HcnReserveGuestNetworkServicePortRange, HcnUnregisterGuestNetworkServiceCallback, call_checked,
     hcn_handle,
 };
-use crate::ffi::{WideArg, from_raw_guid, raw_guid};
+use crate::ffi::{WideArg, check, from_raw_guid, raw_guid};
 use crate::handle::{Borrowed, RawHcsHandle};
 
 hcn_handle!(
     /// A guest network service, which lets a VM's guest reserve host ports.
-    /// Closed on drop; the service stays until it is deleted.
+    /// Closed on drop; the service stays until it is deleted. HCN has no
+    /// function that opens or lists one, so after that it can only be deleted.
+    ///
+    /// **Not tested**: Microsoft doesn't describe the settings.
     GuestNetworkService, "guest network service",
+    settings: "a document that Microsoft doesn't describe",
     close: HcnCloseGuestNetworkService, modify: HcnModifyGuestNetworkService,
     delete: HcnDeleteGuestNetworkService
 );
 
 impl GuestNetworkService {
-    /// Creates the guest network service `id` from a settings document.
-    pub fn create(id: &Guid, settings: &str) -> Result<Self> {
+    /// Creates the guest network service `id`. `settings` is a document that
+    /// Microsoft doesn't describe.
+    pub fn create(id: Guid, settings: &str) -> Result<Self> {
         let settings = WideArg::new(settings)?;
         // SAFETY: `id` is a valid GUID, `settings` is NUL-terminated, and the
         // outputs receive the handle and the error record.
         Self::opened(|handle, record| unsafe {
-            HcnCreateGuestNetworkService(raw_guid(id), settings.as_ptr(), handle, record)
+            HcnCreateGuestNetworkService(raw_guid(&id), settings.as_ptr(), handle, record)
         })
     }
 
@@ -70,13 +74,14 @@ impl GuestNetworkService {
                 &mut handle,
             )
         }?;
-        HResult(hresult).ok()?;
+        check(hresult)?;
         Ok(PortReservation { handle })
     }
 
-    /// Reserves `count` consecutive ports, until the reservation is
-    /// dropped, and returns the range it got. Windows Server 2025 has this,
-    /// Windows Server 2022 doesn't.
+    /// Reserves `count` consecutive ports for TCP and UDP, until the
+    /// reservation is dropped, and returns the range it got. No other
+    /// reservation can share them. Windows Server 2025 has this, Windows
+    /// Server 2022 doesn't.
     pub fn reserve_port_range(&self, count: u16) -> Result<(PortReservation, RangeInclusive<u16>)> {
         let mut range = HCN_PORT_RANGE_RESERVATION::default();
         let mut handle = core::ptr::null_mut();
@@ -84,7 +89,7 @@ impl GuestNetworkService {
         let hresult = unsafe {
             HcnReserveGuestNetworkServicePortRange(self.handle, count, &mut range, &mut handle)
         }?;
-        HResult(hresult).ok()?;
+        check(hresult)?;
         Ok((
             PortReservation { handle },
             range.startingPort..=range.endingPort,
@@ -153,6 +158,7 @@ impl PortProtocol {
 
 /// Whether a reserved port can be shared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum PortAccess {
     /// Only this reservation uses the port.
     Exclusive,
@@ -173,32 +179,36 @@ impl PortAccess {
 /// [`reserve_port_range`](GuestNetworkService::reserve_port_range). Released
 /// on drop.
 #[derive(Debug)]
+#[must_use = "dropping it releases the ports"]
 pub struct PortReservation {
+    /// Null once it was released.
     handle: HANDLE,
 }
 
-// SAFETY: the reservation is a kernel handle, usable from any thread.
+// SAFETY: nothing ties a reservation to the thread that made it.
 unsafe impl Send for PortReservation {}
-// SAFETY: as above; `&self` only lends the handle.
+// SAFETY: `&self` exposes nothing.
 unsafe impl Sync for PortReservation {}
 
-impl AsRawHandle for PortReservation {
-    fn as_raw_handle(&self) -> RawHandle {
-        self.handle
+impl PortReservation {
+    /// Releases the ports, as dropping it does.
+    pub fn close(mut self) -> Result<()> {
+        self.release()
     }
-}
 
-impl AsHandle for PortReservation {
-    fn as_handle(&self) -> BorrowedHandle<'_> {
-        // SAFETY: the handle is open for as long as `self` lives.
-        unsafe { BorrowedHandle::borrow_raw(self.handle) }
+    fn release(&mut self) -> Result<()> {
+        let handle = core::mem::replace(&mut self.handle, core::ptr::null_mut());
+        if handle.is_null() {
+            return Ok(());
+        }
+        // SAFETY: the handle is a reservation owned by `self`, released once.
+        check(unsafe { HcnReleaseGuestNetworkServicePortReservationHandle(handle) }?)
     }
 }
 
 impl Drop for PortReservation {
     fn drop(&mut self) {
-        // SAFETY: the handle is a reservation owned by `self`, released once.
-        let _ = unsafe { HcnReleaseGuestNetworkServicePortReservationHandle(self.handle) };
+        let _ = self.release();
     }
 }
 
@@ -224,13 +234,15 @@ pub struct PortRangeEntry {
     pub ports: RangeInclusive<u16>,
 }
 
-/// Every guest network port reservation on the host. Windows Server 2025 has
-/// this, Windows Server 2022 doesn't.
+/// The ports of this computer that are taken: those that guests reserved, and
+/// those of the computer itself, whose owner is the partition
+/// `e0e16197-dd56-4a10-9195-5ee7a155a838`. Windows Server 2025 has this,
+/// Windows Server 2022 doesn't.
 pub fn guest_network_port_reservations() -> Result<Vec<PortRangeEntry>> {
     let mut count = 0u32;
     let mut entries = core::ptr::null_mut();
     // SAFETY: the outputs receive a count and an array HCN allocates.
-    HResult(unsafe { HcnEnumerateGuestNetworkPortReservations(&mut count, &mut entries) }?).ok()?;
+    check(unsafe { HcnEnumerateGuestNetworkPortReservations(&mut count, &mut entries) }?)?;
     if entries.is_null() {
         return Ok(Vec::new());
     }

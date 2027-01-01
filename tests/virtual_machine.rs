@@ -24,12 +24,12 @@ mod nat;
 mod socket;
 
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc;
 use std::task::{Context, Waker};
 use std::time::Duration;
 
-use common::temp_dir;
+use common::{linux_guest, temp_dir};
 use hcs_rs::codes;
 use hcs_rs::computecore::{ComputeSystem, EventKind, EventOptions};
 use hcs_rs::container::{Container, ContainerBuilder, LinuxContainer, Stdio};
@@ -319,15 +319,6 @@ fn runs_host_processes_and_sockets_in_a_vm() {
 
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
-}
-
-/// Where the kernel and initrd for Linux VMs are, or `None` to skip.
-fn linux_guest() -> Option<PathBuf> {
-    let folder = std::env::var_os("HCS_RS_LINUX_GUEST").map(PathBuf::from);
-    if folder.is_none() {
-        println!("skipped: HCS_RS_LINUX_GUEST is not set");
-    }
-    folder
 }
 
 /// Boots a Linux VM, and prints its boot messages, in case it doesn't start.

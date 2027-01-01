@@ -31,8 +31,8 @@
 //! [`codes`].
 //!
 //! Handles close on drop; `handle` has the ways to pass them to and from other
-//! code. A call that takes time blocks, and has an `*_async` form that can be
-//! awaited with any runtime.
+//! code. What HCS answers later blocks, and has an `*_async` form that can be
+//! awaited with any runtime. Calls for networks, storage and layers only block.
 //!
 //! The Windows DLLs are loaded when they are first needed. A call that the
 //! running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`, or

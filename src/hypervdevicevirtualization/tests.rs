@@ -3,7 +3,7 @@ use super::*;
 #[test]
 fn versions_are_as_documented() {
     let newer = [("HdvInitializeDeviceHostEx", Some(26100))];
-    VMDEVICEHOST.check_versions(&[DECLARED, proxy::DECLARED], &newer);
+    VMDEVICEHOST.check_versions(&[DECLARED, UNDECLARED], &newer);
 }
 
 #[test]
