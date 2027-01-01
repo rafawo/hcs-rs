@@ -113,7 +113,7 @@ fn remove_if_present(path: &Path) -> Result<()> {
 
 fn os_layer_options(layer_type: OsLayerType) -> String {
     let options = OsLayerOptions {
-        oslayer_type: layer_type,
+        os_layer_type: layer_type,
         ..OsLayerOptions::default()
     };
     to_json(&options)

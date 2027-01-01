@@ -10,21 +10,24 @@
 
 use crate::Guid;
 use crate::schema;
+use crate::schema::containers::resources::IsolationType;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// What a compute system is doing.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum State {
-    /// It was created, but not started.
+    /// It was created, but not started. HCS doesn't write this one, see
+    /// [`Properties::state`].
     #[default]
     Created,
     /// It runs.
     Running,
     /// It is paused.
     Paused,
-    /// It stopped.
+    /// It stopped. HCS says so in [`Properties::stopped`] instead.
     Stopped,
     /// It is the template of clones.
     SavedAsTemplate,
@@ -112,15 +115,18 @@ pub struct VirtualNodeInfo {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct VmMemory {
-    /// How much memory the guest has to spare.
+    /// How much memory the guest has to spare, or `i32::MAX` if the host
+    /// doesn't adjust the VM's memory (`balancing_enabled`). Microsoft doesn't
+    /// give the unit.
     #[serde(rename = "AvailableMemory")]
     pub available_memory: i32,
 
-    /// How much of its memory buffer the VM has.
+    /// How much of its memory buffer the VM has, or `i32::MAX` in the same
+    /// case.
     #[serde(rename = "AvailableMemoryBuffer")]
     pub available_memory_buffer: i32,
 
-    /// What the host keeps for the VM.
+    /// What the host keeps for the VM, in 4 KiB pages.
     #[serde(rename = "ReservedMemory")]
     pub reserved_memory: u64,
 
@@ -151,15 +157,15 @@ pub struct MemoryInformationForVm {
     pub virtual_node_count: u8,
 
     /// The memory as a whole.
-    #[serde(rename = "VirtualMachineMemory")]
-    pub virtual_machine_memory: VmMemory,
+    #[serde(rename = "VirtualMachineMemory", skip_serializing_if = "is_default")]
+    pub virtual_machine_memory: Option<VmMemory>,
 
     /// The memory of each node.
     #[serde(rename = "VirtualNodes", skip_serializing_if = "is_default")]
     pub virtual_nodes: Vec<VirtualNodeInfo>,
 }
 
-/// CPU runtime statistics
+/// The processor time that a system used.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProcessorStats {
@@ -176,7 +182,7 @@ pub struct ProcessorStats {
     pub runtime_kernel100ns: u64,
 }
 
-/// Memory runtime statistics
+/// The memory that a system uses.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct MemoryStats {
@@ -193,7 +199,7 @@ pub struct MemoryStats {
     pub memory_usage_private_working_set_bytes: u64,
 }
 
-/// Storage runtime statistics
+/// How much a system read and wrote.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct StorageStats {
@@ -214,16 +220,17 @@ pub struct StorageStats {
     pub write_size_bytes: u64,
 }
 
-/// Runtime statistics for a container
+/// What a compute system used so far. Of a VM, Windows only knows the processor
+/// time as a whole. The rest is missing or means nothing.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Statistics {
     /// When the numbers were collected.
-    #[serde(rename = "Timestamp")]
+    #[serde(rename = "Timestamp", skip_serializing_if = "is_default")]
     pub timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
     /// When the system started.
-    #[serde(rename = "ContainerStartTime")]
+    #[serde(rename = "ContainerStartTime", skip_serializing_if = "is_default")]
     pub container_start_time: Option<chrono::DateTime<chrono::Utc>>,
 
     /// How long it has run, in units of 100 ns.
@@ -231,19 +238,19 @@ pub struct Statistics {
     pub uptime100ns: u64,
 
     /// Processor time.
-    #[serde(rename = "Processor")]
-    pub processor: ProcessorStats,
+    #[serde(rename = "Processor", skip_serializing_if = "is_default")]
+    pub processor: Option<ProcessorStats>,
 
     /// Memory.
-    #[serde(rename = "Memory")]
-    pub memory: MemoryStats,
+    #[serde(rename = "Memory", skip_serializing_if = "is_default")]
+    pub memory: Option<MemoryStats>,
 
     /// Storage.
-    #[serde(rename = "Storage")]
-    pub storage: StorageStats,
+    #[serde(rename = "Storage", skip_serializing_if = "is_default")]
+    pub storage: Option<StorageStats>,
 }
 
-/// Information about a process running in a container
+/// A process in a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProcessDetails {
@@ -256,7 +263,7 @@ pub struct ProcessDetails {
     pub image_name: String,
 
     /// When it started.
-    #[serde(rename = "CreateTimestamp")]
+    #[serde(rename = "CreateTimestamp", skip_serializing_if = "is_default")]
     pub create_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
     /// The processor time it used in user mode, in units of 100 ns.
@@ -297,8 +304,8 @@ pub struct SharedMemoryRegionInfo {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct GuestConnectionInfo {
-    /// Each schema version x.y stands for the range of versions a.b where a==x
-    /// and b<=y. This list comes from the SupportedSchemaVersions field in GcsCapabilities.
+    /// The newest minor version of each major schema version that the agent
+    /// supports. The older ones work too.
     #[serde(rename = "SupportedSchemaVersions", skip_serializing_if = "is_default")]
     pub supported_schema_versions: Vec<schema::Version>,
 
@@ -314,7 +321,8 @@ pub struct GuestConnectionInfo {
     pub guest_defined_capabilities: serde_json::Value,
 }
 
-/// How a system uses the processor's cache. Not in Microsoft's reference.
+/// How a system uses the processor's cache. Not in Microsoft's reference, so it
+/// isn't known which query has this answer.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CacheQueryStatsResponse {
@@ -331,10 +339,13 @@ pub struct CacheQueryStatsResponse {
     pub l3_local_bw_bytes: u64,
 }
 
-/// The answer to a
-/// [`PropertyQuery`](crate::schema::requests::system::PropertyQuery). It
-/// always says what the system is, and has only those of the other properties
-/// that were asked for.
+/// What `ComputeSystem::properties` returns, and `ComputeSystem::enumerate` for
+/// each system: the answer to a
+/// [`PropertyQuery`](crate::schema::requests::system::PropertyQuery). It has
+/// what was asked for. What else it has depends on the query and the system:
+/// the statistics of a Linux container even come without an ID. Of a system
+/// that stopped, HCS only tells the ID, [`stopped`](Self::stopped) and
+/// [`exit_type`](Self::exit_type).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Properties {
@@ -342,7 +353,8 @@ pub struct Properties {
     #[serde(rename = "Id")]
     pub id: String,
 
-    /// What it is.
+    /// What it is. For a VM that stopped, HCS says
+    /// [`Container`](SystemType::Container).
     #[serde(rename = "SystemType")]
     pub system_type: SystemType,
 
@@ -358,17 +370,21 @@ pub struct Properties {
     #[serde(rename = "Owner", skip_serializing_if = "is_default")]
     pub owner: String,
 
-    /// The ID that Hyper-V knows it by, which Hyper-V sockets need.
+    /// The ID that Hyper-V knows a VM by, which Hyper-V sockets need. The
+    /// answer to a query without property types has it, until the VM stops.
     #[serde(rename = "RuntimeId", skip_serializing_if = "is_default")]
-    pub runtime_id: Guid,
+    pub runtime_id: Option<Guid>,
 
     /// The runtime ID of the template it was cloned from.
     #[serde(rename = "RuntimeTemplateId", skip_serializing_if = "is_default")]
     pub runtime_template_id: String,
 
-    /// What it is doing.
+    /// What it is doing. In the answer to a query without property types,
+    /// `None` means [`Created`](State::Created), because HCS leaves that out,
+    /// or that the system [`stopped`](Self::stopped). In other answers the
+    /// state can be missing whatever it is.
     #[serde(rename = "State", skip_serializing_if = "is_default")]
-    pub state: State,
+    pub state: Option<State>,
 
     /// Whether it stopped.
     #[serde(rename = "Stopped", skip_serializing_if = "is_default")]
@@ -380,11 +396,12 @@ pub struct Properties {
 
     /// A VM's memory.
     #[serde(rename = "Memory", skip_serializing_if = "is_default")]
-    pub memory: MemoryInformationForVm,
+    pub memory: Option<MemoryInformationForVm>,
 
-    /// What it used.
+    /// What it used. For a Linux container, see
+    /// [`lcow_metrics`](Self::lcow_metrics).
     #[serde(rename = "Statistics", skip_serializing_if = "is_default")]
-    pub statistics: Statistics,
+    pub statistics: Option<Statistics>,
 
     /// The processes in it.
     #[serde(rename = "ProcessList", skip_serializing_if = "is_default")]
@@ -409,12 +426,30 @@ pub struct Properties {
     #[serde(rename = "GuestConnectionInfo", skip_serializing_if = "is_default")]
     pub guest_connection_info: Option<GuestConnectionInfo>,
 
-    /// This is a new response object, introduced in version 2.5, which maps
-    /// the requested property names to their associated response objects.
+    /// The answers to
+    /// [`PropertyQuery::queries`](crate::schema::requests::system::PropertyQuery::queries),
+    /// by name.
     /// Added in schema 2.5.
     #[serde(rename = "PropertyResponses", skip_serializing_if = "is_default")]
-    pub property_responses:
-        std::collections::HashMap<String, crate::schema::responses::service::PropertyResponse>,
+    pub property_responses: BTreeMap<String, crate::schema::responses::service::PropertyResponse>,
+
+    /// The path of a running Windows container's folder in the object manager,
+    /// such as `\\.\Silos\368`.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "ObRoot", skip_serializing_if = "is_default")]
+    pub ob_root: Option<String>,
+
+    /// The number of the session in which the services of a running Windows
+    /// container are.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "ServiceSessionId", skip_serializing_if = "is_default")]
+    pub service_session_id: Option<u32>,
+
+    /// How a running Windows container is isolated. Windows Server 2022 doesn't
+    /// say so.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "IsolationType", skip_serializing_if = "is_default")]
+    pub isolation_type: Option<IsolationType>,
 
     /// The ID that Hyper-V sockets have for a Windows container.
     /// Not in Microsoft's reference.
@@ -428,7 +463,8 @@ pub struct Properties {
     pub lcow_metrics: Option<super::control_group::Metrics>,
 }
 
-/// What an exit event says about a compute system.
+/// How a compute system stopped. It comes with the system's exit event, and
+/// `ComputeSystem::wait_for_exit` returns it.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct SystemExitStatus {
@@ -436,16 +472,19 @@ pub struct SystemExitStatus {
     #[serde(rename = "Status")]
     pub status: i32,
 
+    /// How it stopped.
     /// Added in schema 2.2.
     #[serde(rename = "ExitType", skip_serializing_if = "is_default")]
     pub exit_type: NotificationType,
 
+    /// What caused it, if HCS knows.
     /// Added in schema 2.4.
     #[serde(rename = "Attribution", skip_serializing_if = "is_default")]
     pub attribution: Vec<crate::schema::responses::attribution::AttributionRecord>,
 }
 
-/// What an exit event says about a process.
+/// Whether a process exited, and how. It comes with the process's exit event,
+/// and `Process::properties` and `Process::wait_for_exit` return it.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ProcessStatus {
@@ -479,7 +518,7 @@ pub enum WindowsCrashPhase {
     Starting,
     /// The dump started.
     Started,
-    /// The dump is being written.
+    /// Windows writes the dump.
     Writing,
     /// The dump is complete.
     Complete,
@@ -488,7 +527,7 @@ pub enum WindowsCrashPhase {
     Other(String),
 }
 
-/// Windows specific crash information
+/// More about the crash of a Windows guest.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct WindowsCrashReport {
@@ -539,7 +578,8 @@ pub struct WindowsCrashReport {
     pub final_phase: WindowsCrashPhase,
 }
 
-/// crash information reported through CrashReport notifications
+/// The crash of a VM's guest. It comes with the events `SystemCrashInitiated`
+/// and `SystemCrashReport`, and `computecore::submit_wer_report` takes it.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CrashReport {
@@ -558,31 +598,35 @@ pub struct CrashReport {
 
     /// What the guest reported: for Windows, the bug check code and its four
     /// parameters.
+    /// Added in schema 2.3.
     #[serde(rename = "CrashParameters", skip_serializing_if = "is_default")]
     pub crash_parameters: Vec<u64>,
 
     /// Text from the guest, which only Linux sends.
+    /// Added in schema 2.3.
     #[serde(rename = "CrashLog", skip_serializing_if = "is_default")]
     pub crash_log: String,
 
-    /// Provides overall status on crash reporting, S_OK indicates success,
-    /// other HRESULT values on error.
+    /// The `HRESULT` of reporting the crash.
     /// Added in schema 2.4.
     #[serde(rename = "Status", skip_serializing_if = "is_default")]
     pub status: Option<i32>,
 
-    /// Opaque guest OS reported ID.
+    /// An ID that the guest reported. HCS doesn't know what it means.
     /// Added in schema 2.4.
     #[serde(rename = "PreOSId", skip_serializing_if = "is_default")]
     pub pre_os_id: Option<u32>,
 
-    /// If true, the guest OS reported that a crash dump stack/handler was
-    /// unavailable or could not be invoked.
+    /// Whether the guest couldn't write a dump, because what it needs for that
+    /// was missing or didn't work.
     /// Added in schema 2.4.
     #[serde(rename = "CrashStackUnavailable", skip_serializing_if = "is_default")]
     pub crash_stack_unavailable: Option<bool>,
 }
 
+/// The basic properties of a compute system. Microsoft's reference doesn't say
+/// which query has this answer. `ComputeSystem::properties` and
+/// `ComputeSystem::enumerate` return [`Properties`].
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -632,7 +676,8 @@ pub struct ComputeSystemProperties {
     pub runtime_template_id: Option<String>,
 }
 
-/// A picture of a VM's screen.
+/// A picture of a VM's screen, the answer to a
+/// [`ConsoleImageQuery`](crate::schema::requests::system::ConsoleImageQuery).
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -646,28 +691,30 @@ pub struct ConsoleImage {
     pub image: Option<Vec<u8>>,
 }
 
+/// An operation on a compute system: a call, or something else that happened to
+/// it, such as its exit. It comes with the event `VmLifecycle`.
 /// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct OperationInfo {
-    /// Type of the operation.
+    /// What was done.
     #[serde(rename = "Operation", skip_serializing_if = "is_default")]
     pub operation: Option<OperationType>,
 
-    /// Start time of the operation.
+    /// When it started.
     #[serde(rename = "StartTimestamp", skip_serializing_if = "is_default")]
     pub start_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
-    /// End time of the operation.
+    /// When it ended.
     #[serde(rename = "EndTimestamp", skip_serializing_if = "is_default")]
     pub end_timestamp: Option<chrono::DateTime<chrono::Utc>>,
 
-    /// Contains extra information if the operation failed. If this field is
-    /// not present, the operation succeeded.
+    /// How it failed, or `None` if it didn't.
     #[serde(rename = "FailureInfo", skip_serializing_if = "is_default")]
     pub failure_info: Option<OperationFailureInfo>,
 }
 
+/// What an operation did, by the call that started it.
 /// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -710,6 +757,7 @@ pub enum OperationType {
     Other(String),
 }
 
+/// How an operation failed.
 /// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -719,14 +767,89 @@ pub struct OperationFailureInfo {
     pub result: Option<i32>,
 }
 
-/// Payload of an operation's notification.
-/// Added in schema 2.6. It has no fields.
+/// The data of a notification about an operation. Microsoft's reference gives
+/// it no fields, and doesn't say which event has it.
+/// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct OperationNotificationInfo {}
 
-/// Progress of an operation.
-/// Added in schema 2.6. It has no fields.
+/// How far an operation is. Microsoft's reference gives it no fields, and
+/// doesn't say which event has it.
+/// Added in schema 2.6.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[serde(default)]
 pub struct OperationProgress {}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, from_str, to_value};
+
+    use super::*;
+
+    /// Reads an answer, and checks that nothing of it is lost.
+    fn read(text: &str) -> Properties {
+        let answer: Properties = from_str(text).unwrap();
+        assert_eq!(to_value(&answer).unwrap(), from_str::<Value>(text).unwrap());
+        answer
+    }
+
+    // These are from answers of Windows Server 2025.
+
+    #[test]
+    fn a_vm_that_was_not_started_has_no_state() {
+        let answer = read(
+            r#"{"Id":"vm","SystemType":"VirtualMachine","Owner":"hcs-rs","RuntimeId":"dba69887-438a-5307-afc1-d3981f55ba47"}"#,
+        );
+        assert_eq!(answer.state, None);
+        assert!(answer.runtime_id.is_some());
+    }
+
+    #[test]
+    fn a_running_vm_has_memory_if_it_was_asked_for() {
+        let answer = read(
+            r#"{"Id":"vm","SystemType":"VirtualMachine","RuntimeOsType":"Windows","Owner":"hcs-rs","RuntimeId":"43fa2ff4-8840-5ca8-9c2a-0f19d77a96df","State":"Running","Memory":{"VirtualNodeCount":1,"VirtualMachineMemory":{"AvailableMemory":2147483647,"AvailableMemoryBuffer":2147483647,"ReservedMemory":262144,"AssignedMemory":327680,"SlpActive":false,"BalancingEnabled":false,"DmOperationInProgress":false},"VirtualNodes":[{"VirtualNodeIndex":0,"PhysicalNodeNumber":0,"VirtualProcessorCount":2,"MemoryUsageInPages":327680}]}}"#,
+        );
+        assert_eq!(answer.state, Some(State::Running));
+        let memory = answer.memory.unwrap().virtual_machine_memory.unwrap();
+        assert_eq!(memory.assigned_memory, 327_680);
+        assert_eq!(answer.statistics, None);
+    }
+
+    #[test]
+    fn a_running_container_has_no_id_for_sockets() {
+        let answer = read(
+            r#"{"Id":"container","SystemType":"Container","RuntimeOsType":"Windows","Owner":"hcs-rs","ObRoot":"\\\\.\\Silos\\368","State":"Running","ServiceSessionId":1,"IsolationType":"Process"}"#,
+        );
+        assert_eq!(answer.runtime_id, None);
+        assert_eq!(answer.ob_root.unwrap(), r"\\.\Silos\368");
+        assert_eq!(answer.isolation_type, Some(IsolationType::Process));
+    }
+
+    #[test]
+    fn a_system_that_stopped_has_no_state() {
+        let answer = read(
+            r#"{"Id":"vm","SystemType":"Container","Stopped":true,"ExitType":"UnexpectedExit"}"#,
+        );
+        assert_eq!(answer.state, None);
+        assert_eq!(answer.exit_type, NotificationType::UnexpectedExit);
+    }
+
+    #[test]
+    fn an_answer_to_queries_has_no_state_either() {
+        let answer = read(
+            r#"{"Id":"vm","SystemType":"VirtualMachine","PropertyResponses":{"CompatibilityInfo":{"Response":{"Data":"7QYRCA=="}}}}"#,
+        );
+        assert_eq!((answer.state, answer.runtime_id), (None, None));
+    }
+
+    #[test]
+    fn the_statistics_of_a_linux_container_are_elsewhere() {
+        let answer: Properties = from_str(
+            r#"{"LCOWMetrics":{"cpu":{"usage":{"kernel":9892000,"total":14838000,"user":4946000}},"memory":{"usage":{"limit":18446744073709551615,"max":2576384,"usage":737280}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(answer.statistics, None);
+        assert_eq!(answer.lcow_metrics.unwrap().memory.usage.usage, 737_280);
+    }
+}

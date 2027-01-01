@@ -14,6 +14,7 @@ pub mod services;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// The devices of a VM.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
@@ -21,8 +22,9 @@ use serde::{Deserialize, Serialize};
 pub struct Devices {
     /// The serial ports, by their numbers from 0.
     #[serde(rename = "ComPorts", skip_serializing_if = "is_default")]
-    pub com_ports: std::collections::HashMap<u32, schema::virtual_machines::resources::ComPort>,
+    pub com_ports: BTreeMap<u32, resources::ComPort>,
 
+    /// Serial ports of the virtio kind, for which Linux has drivers.
     /// Added in schema 2.2.
     #[serde(rename = "VirtioSerial", skip_serializing_if = "is_default")]
     pub virtio_serial: Option<schema::virtual_machines::resources::VirtioSerial>,
@@ -30,7 +32,7 @@ pub struct Devices {
     /// The SCSI controllers, by name. A name that is a GUID is the
     /// controller's ID in the guest; the ID comes from the name otherwise.
     #[serde(rename = "Scsi", skip_serializing_if = "is_default")]
-    pub scsi: std::collections::HashMap<String, schema::virtual_machines::resources::storage::Scsi>,
+    pub scsi: BTreeMap<String, resources::storage::Scsi>,
 
     /// Virtual persistent memory.
     #[serde(rename = "VirtualPMem", skip_serializing_if = "is_default")]
@@ -39,10 +41,7 @@ pub struct Devices {
     /// The network adapters, by name. The name gives the adapter's ID in the
     /// guest, as for `scsi`.
     #[serde(rename = "NetworkAdapters", skip_serializing_if = "is_default")]
-    pub network_adapters: std::collections::HashMap<
-        String,
-        schema::virtual_machines::resources::network::NetworkAdapter,
-    >,
+    pub network_adapters: BTreeMap<String, resources::network::NetworkAdapter>,
 
     /// The monitor.
     #[serde(rename = "VideoMonitor", skip_serializing_if = "is_default")]
@@ -72,7 +71,10 @@ pub struct Devices {
     #[serde(rename = "VirtualSmb", skip_serializing_if = "is_default")]
     pub virtual_smb: Option<schema::virtual_machines::resources::storage::VirtualSmb>,
 
-    /// The host's folders that a Linux guest sees.
+    /// The host's folders that a Linux guest sees. An empty
+    /// [`Plan9`](resources::storage::Plan9) gives the VM the device without a
+    /// share, so that shares can be added later. A VM with the device can't be
+    /// saved or migrated.
     #[serde(rename = "Plan9", skip_serializing_if = "is_default")]
     pub plan9: Option<schema::virtual_machines::resources::storage::Plan9>,
 
@@ -83,86 +85,23 @@ pub struct Devices {
     /// Devices that a program on the host emulates, by name. The name gives
     /// the device's ID in the guest, as for `scsi`.
     #[serde(rename = "FlexibleIov", skip_serializing_if = "is_default")]
-    pub flexible_iov: std::collections::HashMap<
-        String,
-        schema::virtual_machines::resources::vpci::FlexibleIoDevice,
-    >,
+    pub flexible_iov: BTreeMap<String, resources::vpci::FlexibleIoDevice>,
 
     /// Memory that the VM shares with the host.
     #[serde(rename = "SharedMemory", skip_serializing_if = "is_default")]
     pub shared_memory: Option<schema::virtual_machines::resources::SharedMemoryConfiguration>,
 
     /// The kernel integration device, which newer schema versions don't have.
+    /// Not in Microsoft's reference.
     #[serde(rename = "KernelIntegration", skip_serializing_if = "is_default")]
     pub kernel_integration: Option<schema::virtual_machines::resources::KernelIntegration>,
 
+    /// The host's PCI devices that the VM gets, by name. Use a GUID as the
+    /// name: it is the ID of the device's VMBus channel, by which the guest
+    /// finds it.
     /// Added in schema 2.3.
     #[serde(rename = "VirtualPci", skip_serializing_if = "is_default")]
-    pub virtual_pci: std::collections::HashMap<
-        String,
-        crate::schema::virtual_machines::resources::vpci::VirtualPciDevice,
-    >,
-}
-
-/// Whether the VM's worker process runs in an app container. Not in Microsoft's
-/// reference.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
-#[non_exhaustive]
-pub enum AppContainerLaunchType {
-    /// The host's setting, or `None`.
-    #[default]
-    Default,
-    /// It runs as other processes do.
-    None,
-    /// It runs in an app container.
-    AppContainer,
-    /// A name that this version of the crate doesn't know.
-    #[serde(untagged)]
-    Other(String),
-}
-
-/// How the VM's worker process starts. Not in Microsoft's reference.
-#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(default)]
-pub struct LaunchOptions {
-    /// Whether it runs in an app container.
-    #[serde(rename = "Type", skip_serializing_if = "is_default")]
-    pub launch_type: AppContainerLaunchType,
-}
-
-/// What goes into the dump of a process. Not in Microsoft's reference.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
-#[non_exhaustive]
-pub enum ProcessDumpType {
-    /// Nothing: no dump is made.
-    #[default]
-    None,
-    /// The process's memory.
-    Heap,
-    /// A minimal dump.
-    Mini,
-    /// What the custom flags say.
-    Custom,
-    /// A name that this version of the crate doesn't know.
-    #[serde(untagged)]
-    Other(String),
-}
-
-/// How to dump a process. Not in Microsoft's reference.
-#[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
-#[serde(default)]
-pub struct ProcessDump {
-    /// What goes into the dump.
-    #[serde(rename = "Type", skip_serializing_if = "is_default")]
-    pub dump_type: ProcessDumpType,
-
-    /// The `MINIDUMP_TYPE` flags, for `ProcessDumpType::Custom`.
-    #[serde(rename = "CustomDumpFlags", skip_serializing_if = "is_default")]
-    pub custom_dump_flags: u32,
-
-    /// The path of the new dump file. It must not exist.
-    #[serde(rename = "DumpFileName")]
-    pub dump_filename: String,
+    pub virtual_pci: BTreeMap<String, resources::vpci::VirtualPciDevice>,
 }
 
 /// How to find problems of a VM. Not in Microsoft's reference.
@@ -174,7 +113,7 @@ pub struct DebugOptions {
         rename = "BugcheckSavedStateFileName",
         skip_serializing_if = "is_default"
     )]
-    pub bugcheck_saved_state_file_name: String,
+    pub bugcheck_saved_state_file_name: Option<String>,
 
     /// Saves the VM's state to this file if the guest crashes and can't write a
     /// dump, for example early while it boots.
@@ -200,8 +139,8 @@ pub struct DebugOptions {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct GuestState {
-    /// The path to an existing file used for persistent guest state storage.
-    /// An empty string indicates the system should initialize new transient, in-memory guest state.
+    /// An existing file that keeps the state of the VM's firmware. If this is
+    /// empty, the VM starts with a new state, which is only in memory.
     #[serde(rename = "GuestStateFilePath", skip_serializing_if = "is_default")]
     pub guest_state_file_path: String,
 
@@ -210,13 +149,13 @@ pub struct GuestState {
     #[serde(rename = "GuestStateFileType", skip_serializing_if = "is_default")]
     pub guest_state_file_type: Option<GuestStateFileType>,
 
-    /// The path to an existing file for persistent runtime state storage.
-    /// An empty string indicates the system should initialize new transient, in-memory runtime state.
+    /// An existing file that keeps the VM's runtime state. If this is empty,
+    /// the VM starts with a new state, which is only in memory.
     #[serde(rename = "RuntimeStateFilePath", skip_serializing_if = "is_default")]
     pub runtime_state_file_path: String,
 
-    /// If true, the guest state and runtime state files will be used as templates
-    /// to populate transient, in-memory state instead of using the files as persistent backing store.
+    /// Whether the VM only starts from these files, and keeps what changes in
+    /// memory.
     #[serde(rename = "ForceTransientState", skip_serializing_if = "is_default")]
     pub force_transient_state: bool,
 }
@@ -266,12 +205,18 @@ pub struct IsolationSettings {
     #[serde(rename = "DebugPort", skip_serializing_if = "is_default")]
     pub debug_port: Option<i64>,
 
-    /// Data that the hardware includes in the VM's attestation report, in
-    /// base64. hcsshim puts the SHA-256 digest of the security policy here.
-    #[serde(rename = "LaunchData", skip_serializing_if = "is_default")]
-    pub launch_data: Option<String>,
+    /// Data that the hardware includes in the VM's attestation report.
+    /// hcsshim puts the SHA-256 digest of the security policy here.
+    #[serde(
+        rename = "LaunchData",
+        skip_serializing_if = "is_default",
+        with = "crate::schema::utils::optional_base64_text"
+    )]
+    pub launch_data: Option<Vec<u8>>,
 
-    /// Whether the VM runs the host compatibility layer.
+    /// Whether the VM runs the host compatibility layer. Hosts with schema 2.5
+    /// refuse this field. With 2.6,
+    /// [`BlockStorage`](GuestStateFileType::BlockStorage) needs it.
     #[serde(rename = "HclEnabled", skip_serializing_if = "is_default")]
     pub hcl_enabled: Option<bool>,
 }
@@ -296,12 +241,11 @@ pub enum IsolationType {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct RestoreState {
-    /// The path to the save state file to restore the system from.
+    /// The file with the saved state.
     #[serde(rename = "SaveStateFilePath", skip_serializing_if = "is_default")]
     pub save_state_file_path: String,
 
-    /// The ID of the template system to clone this new system off of. An empty
-    /// string indicates the system should not be cloned from a template.
+    /// The ID of the template VM to clone. Empty if the VM isn't a clone.
     #[serde(rename = "TemplateSystemId", skip_serializing_if = "is_default")]
     pub template_system_id: String,
 }
@@ -310,15 +254,16 @@ pub struct RestoreState {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct GuestConnection {
-    /// Use Vsock rather than Hyper-V sockets to communicate with the guest service.
+    /// Whether the agent is reached over vsock, as in a Linux guest, instead of
+    /// Hyper-V sockets.
     #[serde(rename = "UseVsock", skip_serializing_if = "is_default")]
     pub use_vsock: bool,
 
-    /// Don't disconnect the guest connection when pausing the virtual machine.
+    /// Whether the connection stays open while the VM is paused.
     #[serde(rename = "UseConnectedSuspend", skip_serializing_if = "is_default")]
     pub use_connected_suspend: bool,
 
-    /// when true, set the guest's time zone to that of the host.
+    /// Whether the guest gets the host's time zone.
     /// Added in schema 2.4.
     #[serde(rename = "UseHostTimeZone", skip_serializing_if = "is_default")]
     pub use_host_time_zone: Option<bool>,
@@ -327,6 +272,20 @@ pub struct GuestConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two documents with the same content have the same text.
+    #[test]
+    fn maps_are_written_in_order() {
+        let devices = Devices {
+            com_ports: (0..20)
+                .map(|port| (port, resources::ComPort::default()))
+                .collect(),
+            ..Devices::default()
+        };
+        let text = serde_json::to_string(&devices).unwrap();
+        let places = (0..20).map(|port| text.find(&format!("\"{port}\":")).unwrap());
+        assert!(places.is_sorted(), "{text}");
+    }
 
     /// The document hcsshim makes for a confidential Linux VM.
     #[test]
@@ -359,6 +318,7 @@ mod tests {
             isolation.isolation_type,
             Some(IsolationType::SecureNestedPaging)
         );
+        assert_eq!(isolation.launch_data.as_ref().map(Vec::len), Some(32));
         let written = serde_json::to_value(&machine).unwrap();
         for part in ["GuestState", "SecuritySettings"] {
             assert_eq!(written[part], document[part]);

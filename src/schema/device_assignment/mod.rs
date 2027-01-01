@@ -12,6 +12,7 @@ use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
+/// How a [`Device`] names devices.
 /// Added in schema 2.2.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
@@ -21,7 +22,7 @@ pub enum DeviceType {
     ClassGuid,
     /// One device.
     DeviceInstance,
-    /// Make all GPUs on the host visible to the container.
+    /// All GPUs of the host.
     GpuMirror,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -32,18 +33,16 @@ pub enum DeviceType {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Device {
-    /// The type of device to assign to the container.
+    /// How it names them.
     /// Added in schema 2.2.
     #[serde(rename = "Type", skip_serializing_if = "is_default")]
     pub device_type: Option<DeviceType>,
 
-    /// The interface class guid of the device interfaces to assign to the container.
-    /// Only used when Type is ClassGuid.
+    /// The interface class, for `ClassGuid`.
     #[serde(rename = "InterfaceClassGuid", skip_serializing_if = "is_default")]
     pub interface_class_guid: Guid,
 
-    /// The location path of the device to assign to the container.
-    /// Only used when Type is DeviceInstance.
+    /// The location path of the device, for `DeviceInstance`.
     /// Added in schema 2.2.
     #[serde(rename = "LocationPath", skip_serializing_if = "is_default")]
     pub location_path: Option<String>,

@@ -103,7 +103,7 @@ impl UtilityVm {
         let info = serde_json::from_str::<Properties>(&properties)
             .ok()
             .and_then(|mut properties| properties.property_responses.remove(QUERY))
-            .and_then(|response| serde_json::from_value(response.response?).ok())
+            .and_then(|response| serde_json::from_value(response.response).ok())
             .ok_or_else(|| unexpected("HCS returned no compatibility information"))?;
         self.system()
             .initialize_live_migration_on_source_async(Some(&to_json(&options(

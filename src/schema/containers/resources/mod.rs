@@ -13,34 +13,28 @@ use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
 
-/// Specifies CPU limits for a container.
-/// Count, Maximum and Weight are all mutually exclusive.
+/// How much processor time a container can use. HCS takes only one of the
+/// fields.
+#[doc(alias = "Container_Processor")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Processor {
-    /// Optional property that represents the fraction of the configured processor
-    /// count in a container in relation to the processors available in the host.
-    /// The fraction ultimately determines the portion of processor cycles that the
-    /// threads in a container can use during each scheduling interval,
-    /// as the number of cycles per 10,000 cycles.
+    /// Limits it to the processor time of so many processors, for example 2.
     #[serde(rename = "Count", skip_serializing_if = "is_default")]
     pub count: Option<u32>,
 
-    /// Optional property that limits the share of processor time given to the container
-    /// relative to other workloads on the processor.
-    /// The processor weight is a value between 0 and 10000.
+    /// Its processor time relative to others when they compete, up to 10,000.
     #[serde(rename = "Weight", skip_serializing_if = "is_default")]
     pub weight: Option<u64>,
 
-    /// Optional property that determines the portion of processor cycles
-    /// that the threads in a container can use during each scheduling interval,
-    /// as the number of cycles per 10,000 cycles.
-    /// Set processor maximum to a percentage times 100.
+    /// The most processor time that it can use, from 1 to 10,000: hundredths of
+    /// a percent of all processors of the host, or of the VM that it runs in.
     #[serde(rename = "Maximum", skip_serializing_if = "is_default")]
     pub maximum: Option<u64>,
 }
 
 /// The memory of a container.
+#[doc(alias = "Container_Memory")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Memory {
@@ -50,6 +44,7 @@ pub struct Memory {
 }
 
 /// Who can use Hyper-V sockets to and from a container.
+#[doc(alias = "Container_HvSocket")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct HvSocket {
@@ -84,7 +79,8 @@ pub struct Networking {
     )]
     pub network_shared_container_name: String,
 
-    /// Guid in windows, string in linux
+    /// The network namespace: the GUID of an HCN namespace for a Windows
+    /// container, and any text that names it for a Linux one.
     #[serde(rename = "Namespace", skip_serializing_if = "is_default")]
     pub namespace: String,
 
@@ -93,13 +89,12 @@ pub struct Networking {
     pub network_adapters: Vec<Guid>,
 }
 
-/// This class is used by a modify request to add or remove a combined layers
-/// structure in the guest.
-/// For windows, the GCS applies a filter in ContainerRootPath
-/// using the specified layers as the parent content. Ignores property ScratchPath
-/// since the container path is already the scratch path.
-/// For linux, the GCS unions the specified layers and ScratchPath together, placing
-/// the resulting union filesystem at ContainerRootPath.
+/// The layers of a container in a VM, for a guest request with
+/// [`CombinedLayers`](schema::requests::guest::ModifyResourceType::CombinedLayers).
+/// The agent in a Windows guest puts them under `container_root_path`, which is
+/// the container's writable layer already, and ignores `scratch_path`. The
+/// agent in a Linux guest joins them with `scratch_path` and shows the result
+/// at `container_root_path`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CombinedLayers {
@@ -114,22 +109,24 @@ pub struct CombinedLayers {
     /// Where the result shows up.
     #[serde(rename = "ContainerRootPath")]
     pub container_root_path: String,
+
+    /// The filter that joins the layers in a Windows guest, if not
+    /// [`Wcifs`](schema::layer_management::FileSystemFilterType::Wcifs).
+    /// The agent of Windows Server 2022 and older refuses this field.
+    /// Not in Microsoft's reference.
+    #[serde(rename = "FilterType", skip_serializing_if = "is_default")]
+    pub filter_type: Option<schema::layer_management::FileSystemFilterType>,
 }
 
 /// The file system of a container.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct Storage {
-    /// List of layers that describe the parent hierarchy for a container's
-    /// storage. These layers combined together, presented as a disposable
-    /// and/or committable working storage, are used by the container to
-    /// record all changes done to the parent layers.
+    /// The read-only layers, the topmost first.
     #[serde(rename = "Layers", skip_serializing_if = "is_default")]
     pub layers: Vec<schema::common::resources::Layer>,
 
-    /// Path that points to the scratch space of a container, where parent
-    /// layers are combined together to present a new disposable and/or committable
-    /// layer with the changes done during its runtime.
+    /// The container's writable layer on top of them, which takes all changes.
     #[serde(rename = "Path")]
     pub path: String,
 
@@ -147,14 +144,18 @@ pub struct Storage {
     pub privileged_container_root_path: Option<String>,
 }
 
-/// How a container is isolated from the VM that it runs in. Not in Microsoft's
-/// reference.
+/// How a container is isolated from the host, or from the VM that it runs in.
+/// Not in Microsoft's reference.
+#[doc(alias = "Container_IsolationType")]
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Eq, Default)]
 #[non_exhaustive]
 pub enum IsolationType {
-    /// Hardly: its processes are among the VM's own, and can use the VM's files
-    /// and network.
+    /// As usual: it shares the kernel, but has files, processes and a network
+    /// of its own.
     #[default]
+    Process,
+    /// Hardly: its processes are among the others there, and can use the same
+    /// files and network.
     HostProcess,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
@@ -181,8 +182,8 @@ pub struct MappedDirectory {
     #[serde(rename = "ReadOnly", skip_serializing_if = "is_default")]
     pub read_only: bool,
 
-    /// When set to true, the mapped directory in the compute system's guest
-    /// will support cloud files.
+    /// Whether the container can use files that are only in the cloud, such as
+    /// OneDrive's.
     /// Added in schema 2.3.
     #[serde(rename = "SupportCloudFiles", skip_serializing_if = "is_default")]
     pub support_cloud_files: Option<bool>,
@@ -220,15 +221,14 @@ pub struct MappedPipe {
     pub host_path_type: MappedPipePathType,
 }
 
-/// Represents the flush state of the registry hive
-/// for a windows container's job object.
+/// Whether a container keeps the changes to its registry, for a
+/// [`ModifySettingRequest`](schema::requests::system::ModifySettingRequest)
+/// with the path `Container/RegistryFlushState`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct RegistryFlushState {
-    /// Determines whether the flush state of the registry hive
-    /// is enabled or not.
-    /// When not enabled, flushes are ignored and changes to the
-    /// registry are not preserved.
+    /// Whether the changes are written to the container's files. Otherwise they
+    /// are lost when it stops.
     #[serde(rename = "Enabled")]
     pub enabled: bool,
 }

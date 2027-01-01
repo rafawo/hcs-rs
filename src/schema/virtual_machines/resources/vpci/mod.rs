@@ -30,7 +30,11 @@ pub enum FlexibleIoDeviceHostingModel {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct FlexibleIoDevice {
-    /// The class ID of the emulator, or the device's ID for an external one.
+    /// The device's class ID: that of its COM class, or for an external
+    /// emulator the one that
+    /// `hypervdevicevirtualization::DeviceHost::create_pci_device` gets. The
+    /// device's instance ID is its name in
+    /// [`Devices::flexible_iov`](crate::schema::virtual_machines::Devices::flexible_iov).
     #[serde(rename = "EmulatorId", skip_serializing_if = "is_default")]
     pub emulator_id: Guid,
 
@@ -43,6 +47,7 @@ pub struct FlexibleIoDevice {
     pub configuration: Vec<String>,
 }
 
+/// A PCI device of the host that a VM gets.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -51,12 +56,13 @@ pub struct VirtualPciDevice {
     #[serde(rename = "Functions", skip_serializing_if = "is_default")]
     pub functions: Vec<VirtualPciFunction>,
 
-    /// Whether the guest learns which NUMA node the device is on.
-    /// Not in Microsoft's reference.
+    /// Whether the guest learns which NUMA node the device is on. Needs Windows
+    /// Server 2025 (build 26100). Not in Microsoft's reference.
     #[serde(rename = "PropagateNumaAffinity", skip_serializing_if = "is_default")]
     pub propagate_numa_affinity: Option<bool>,
 }
 
+/// A function of a PCI device.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -69,6 +75,8 @@ pub struct VirtualPciFunction {
     #[serde(rename = "VirtualFunction", skip_serializing_if = "is_default")]
     pub virtual_function: Option<u16>,
 
+    /// Whether the device can reach other devices directly, with translated
+    /// addresses.
     /// Added in schema 2.4.
     #[serde(
         rename = "AllowDirectTranslatedP2P",

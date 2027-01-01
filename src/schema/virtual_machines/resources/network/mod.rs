@@ -17,19 +17,20 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct NetworkAdapter {
     /// The HCN endpoint it is connected to.
-    #[serde(rename = "EndpointId")]
-    pub endpoint_id: Guid,
+    #[serde(rename = "EndpointId", skip_serializing_if = "is_default")]
+    pub endpoint_id: Option<Guid>,
 
     /// Its MAC address, which must be the endpoint's.
     #[serde(rename = "MacAddress", skip_serializing_if = "is_default")]
     pub mac_address: Option<String>,
 
-    /// Its ID in the guest.
-    #[serde(rename = "InstanceId")]
-    pub instance_id: Guid,
+    /// Its ID in the guest, if not the one that its name gives.
+    /// Added in schema 2.4.
+    #[serde(rename = "InstanceId", skip_serializing_if = "is_default")]
+    pub instance_id: Option<Guid>,
 
-    /// Disable interrupt batching (MNF) for network to decrease latency and
-    /// increase throughput, at per-interrupt processing cost.
+    /// Whether each packet interrupts the guest at once, instead of several
+    /// together. This is faster, but costs more processor time.
     /// Added in schema 2.4.
     #[serde(
         rename = "DisableInterruptBatching",
@@ -37,13 +38,13 @@ pub struct NetworkAdapter {
     )]
     pub disable_interrupt_batching: Option<bool>,
 
-    /// The I/O virtualization (IOV) offloading configuration.
+    /// How it uses the virtual functions of a physical adapter (SR-IOV).
     /// Added in schema 2.4.
     #[serde(rename = "IovSettings", skip_serializing_if = "is_default")]
     pub iov_settings: Option<IovSettings>,
 
-    /// When updating a network adapter, indicates whether the adapter should
-    /// be connected, disconnected, or updated in place.
+    /// In a change, whether the adapter gets connected or disconnected.
+    /// `Default` leaves that as it is.
     /// Added in schema 2.4.
     #[serde(rename = "ConnectionState", skip_serializing_if = "is_default")]
     pub connection_state: Option<crate::schema::virtual_machines::resources::StateOverride>,
@@ -54,21 +55,21 @@ pub struct NetworkAdapter {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct IovSettings {
-    /// The weight assigned to this port for I/O virtualization (IOV)
-    /// offloading. Setting this to 0 disables IOV offloading.
+    /// How much of the physical adapter's offloading it gets, compared with
+    /// others. 0 turns it off.
     #[serde(rename = "OffloadWeight", skip_serializing_if = "is_default")]
     pub offload_weight: Option<u32>,
 
-    /// The number of queue pairs requested for this port for I/O
-    /// virtualization (IOV) offloading.
+    /// How many pairs of queues it asks for.
     #[serde(rename = "QueuePairsRequested", skip_serializing_if = "is_default")]
     pub queue_pairs_requested: Option<u32>,
 
-    /// The interrupt moderation mode for I/O virtualization (IOV) offloading.
+    /// How much the physical adapter holds back interrupts.
     #[serde(rename = "InterruptModeration", skip_serializing_if = "is_default")]
     pub interrupt_moderation: Option<InterruptModerationMode>,
 }
 
+/// How much a network adapter holds back interrupts, to send fewer of them.
 /// Added in schema 2.4.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

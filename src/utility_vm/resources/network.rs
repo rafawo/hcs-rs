@@ -20,8 +20,11 @@ use crate::error::invalid;
 use crate::json::to_value;
 use crate::netschema::HostComputeEndpoint;
 use crate::schema::requests::ModifyRequestType;
-use crate::schema::requests::guest::ModifyResourceType;
+use crate::schema::requests::guest::{
+    ModifyResourceType, NetworkModifyRequestType as Step, NetworkModifySettingRequest,
+};
 use crate::schema::requests::system::ModifySettingRequest;
+use crate::schema::virtual_machines::resources::network::NetworkAdapter;
 use crate::utility_vm::Guest;
 
 impl Resources {
@@ -91,25 +94,25 @@ impl Resources {
         adapter: &Guid,
         endpoint: &HostComputeEndpoint,
     ) -> Result<()> {
-        let in_guest = |request_type, change: &str, settings| {
-            let settings = json!({
-                "AdapterId": adapter,
-                "RequestType": change,
-                "Settings": settings,
+        let in_guest = |request_type, step, settings| {
+            let settings = to_value(&NetworkModifySettingRequest {
+                request_type: step,
+                adapter_id: adapter.to_string(),
+                settings,
             });
             guest_request(request_type, ModifyResourceType::Network, settings)
         };
         // The guest learns the addresses before the adapter shows up.
         self.modify(&ModifySettingRequest {
-            guest_request: in_guest(ModifyRequestType::Add, "PreAdd", to_value(endpoint)),
+            guest_request: in_guest(ModifyRequestType::Add, Step::PreAdd, to_value(endpoint)),
             ..ModifySettingRequest::default()
         })
         .await?;
         self.adapter(
             adapter,
             endpoint,
-            in_guest(ModifyRequestType::Add, "Add", Value::Null),
-            in_guest(ModifyRequestType::Remove, "Remove", Value::Null),
+            in_guest(ModifyRequestType::Add, Step::Add, Value::Null),
+            in_guest(ModifyRequestType::Remove, Step::Remove, Value::Null),
         )
         .await
     }
@@ -123,9 +126,10 @@ impl Resources {
         remove_in_guest: Value,
     ) -> Result<()> {
         let resource = format!("VirtualMachine/Devices/NetworkAdapters/{adapter}");
-        let settings = json!({
-            "EndpointId": endpoint.id,
-            "MacAddress": endpoint.mac_address,
+        let settings = to_value(&NetworkAdapter {
+            endpoint_id: endpoint.id,
+            mac_address: Some(endpoint.mac_address.clone()),
+            ..NetworkAdapter::default()
         });
         let mut add = on_host(ModifyRequestType::Add, &resource, settings.clone());
         add.guest_request = add_in_guest;

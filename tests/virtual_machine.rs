@@ -114,7 +114,7 @@ fn runs_a_hyper_v_isolated_container() {
 
     let statistics = vm.statistics().unwrap();
     println!("{statistics:#?}");
-    assert!(statistics.processor.total_runtime100ns > 0);
+    assert!(statistics.processor.unwrap().total_runtime100ns > 0);
     // Hypervisors differ in what they allow.
     let half = ProcessorLimits {
         limit: Some(5000),
@@ -1009,6 +1009,7 @@ fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
 fn saves_and_restores_a_linux_vm() {
     use hcs_rs::computecore::processor_compatibility_from_saved_state;
     use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::processors::VmProcessorRequirements;
 
     let Some(folder) = linux_guest() else { return };
     let dir = temp_dir("saved-vm");
@@ -1053,8 +1054,8 @@ fn saves_and_restores_a_linux_vm() {
     vm.close().unwrap();
     let needs = processor_compatibility_from_saved_state(&state).unwrap();
     println!("the processor needs {needs}");
-    let needs: serde_json::Value = serde_json::from_str(&needs).unwrap();
-    assert!(needs.is_object());
+    let needs: VmProcessorRequirements = serde_json::from_str(&needs).unwrap();
+    assert!(!needs.processor_features.is_empty(), "{needs:?}");
 
     // Twice from the same file.
     for name in ["restored-1", "restored-2"] {

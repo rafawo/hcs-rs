@@ -59,7 +59,7 @@
 //! [`LinuxContainer`](crate::container::LinuxContainer) in them. Use
 //! [`GuestConnection`](crate::guest::GuestConnection)'s functions.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::Path;
 
 use base64::Engine;
@@ -69,12 +69,15 @@ use virtdisk_rs::VirtualDisk;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
 use winerror_rs::Result;
 
+use super::resources::guest_request;
 use super::{Guest, HV_SOCKET_ACCESS, SCSI_CONTROLLER, UtilityVm, UtilityVmBuilder};
 use super::{default_topology, enable_compartments};
 use crate::Guid;
 use crate::error::check_nt;
 use crate::json::host_path;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
+use crate::schema::requests::ModifyRequestType;
+use crate::schema::requests::guest::ModifyResourceType;
 use crate::schema::virtual_machines::resources::storage::{
     Attachment, Plan9, Scsi, VirtualSmb, VirtualSmbShare, VirtualSmbShareOptions,
 };
@@ -171,21 +174,21 @@ impl SecurityPolicy {
                 settings.insert(name.to_owned(), value.as_str().into());
             }
         }
-        json!({
-            "ResourceType": "SecurityPolicy",
-            "RequestType": "Add",
-            "Settings": settings,
-        })
+        guest_request(
+            ModifyRequestType::Add,
+            ModifyResourceType::SecurityPolicy,
+            settings.into(),
+        )
     }
 }
 
 /// The request that gives an agent an addition to its policy.
 pub(crate) fn fragment_request(fragment: &[u8], media_type: &str) -> Value {
-    json!({
-        "ResourceType": "SecurityPolicyFragment",
-        "RequestType": "Add",
-        "Settings": { "Fragment": BASE64.encode(fragment), "MediaType": media_type },
-    })
+    guest_request(
+        ModifyRequestType::Add,
+        ModifyResourceType::SecurityPolicyFragment,
+        json!({ "Fragment": BASE64.encode(fragment), "MediaType": media_type }),
+    )
 }
 
 fn sha256(data: &[u8]) -> Result<[u8; 32]> {
@@ -242,12 +245,12 @@ fn disk(path: &Path, read_only: bool) -> Attachment {
     }
 }
 
-fn scsi(disks: impl IntoIterator<Item = Attachment>) -> HashMap<String, Scsi> {
+fn scsi(disks: impl IntoIterator<Item = Attachment>) -> BTreeMap<String, Scsi> {
     let controller = Scsi {
         attachments: (0..).zip(disks).collect(),
         ..Scsi::default()
     };
-    HashMap::from([(SCSI_CONTROLLER.to_owned(), controller)])
+    BTreeMap::from([(SCSI_CONTROLLER.to_owned(), controller)])
 }
 
 fn secure_boot() -> Chipset {
@@ -267,7 +270,7 @@ fn isolation(policy: &SecurityPolicy, hcl_enabled: Option<bool>) -> SecuritySett
         enable_tpm: Some(false),
         isolation: Some(IsolationSettings {
             isolation_type: Some(IsolationType::SecureNestedPaging),
-            launch_data: Some(BASE64.encode(policy.digest)),
+            launch_data: Some(policy.digest.to_vec()),
             hcl_enabled,
             ..IsolationSettings::default()
         }),
@@ -333,7 +336,7 @@ impl UtilityVm {
                     hvsocket_config: HvSocketSystemConfig {
                         default_bind_security_descriptor: Some(ANYONE.to_owned()),
                         default_connect_security_descriptor: Some(HV_SOCKET_ACCESS.to_owned()),
-                        service_table: HashMap::from(services),
+                        service_table: BTreeMap::from(services),
                     },
                 }),
                 plan9: Some(Plan9::default()),

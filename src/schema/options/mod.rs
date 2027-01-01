@@ -6,36 +6,40 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! The options of the calls that change, save and stop compute systems.
+//! The options of the calls that start, change, save and stop compute systems.
+
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+
+#[doc(inline)]
+pub use crate::schema::migration::StartOptions;
 
 /// How to save a VM.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum SaveType {
-    /// The system's memory and device states are saved to the runtime state file.
+    /// Saves the memory and the state of the devices.
     #[default]
     ToFile,
-    /// The system's device state is saved to the runtime state file. The system
-    /// is then placed in a state such that other systems can be cloned from it.
+    /// Saves the state of the devices, and keeps the VM as a template for
+    /// clones.
     AsTemplate,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
-/// How and where to save a VM.
+/// How and where to save a VM, for `ComputeSystem::save`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct SaveOptions {
-    /// The type of save operation to be performed.
+    /// How to save it.
     #[serde(rename = "SaveType", skip_serializing_if = "is_default")]
     pub save_type: Option<SaveType>,
 
-    /// The path to the file that will contain the saved state.
+    /// The file for the saved state.
     #[serde(rename = "SaveStateFilePath")]
-    pub saved_state_filepath: String,
+    pub save_state_file_path: String,
 }
 
 /// How deep to suspend a VM.
@@ -53,7 +57,6 @@ pub enum PauseSuspensionLevel {
     Other(String),
 }
 
-// Pause reason that is indicated to components running in the Virtual Machine.
 /// Why a VM is paused, which its guest is told.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
@@ -70,7 +73,6 @@ pub enum PauseReason {
     Other(String),
 }
 
-// Notification data that is indicated to components running in the Virtual Machine.
 /// What the guest is told before the VM pauses.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -80,8 +82,7 @@ pub struct PauseNotification {
     pub reason: PauseReason,
 }
 
-// Options for HcsPauseComputeSystem
-/// How to pause a VM.
+/// How to pause a VM, for `ComputeSystem::pause`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct PauseOptions {
@@ -94,7 +95,7 @@ pub struct PauseOptions {
     pub hosted_notification: PauseNotification,
 }
 
-/// How to export a layer.
+/// How to export a layer, for `computestorage::export_layer`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ExportLayerOptions {
@@ -117,13 +118,14 @@ pub enum OsLayerType {
     Other(String),
 }
 
-/// How to set up a base layer.
+/// How to set up a base layer, for `computestorage::setup_base_os_layer` and
+/// `computestorage::setup_base_os_volume`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct OsLayerOptions {
     /// What the layer is for.
     #[serde(rename = "Type", skip_serializing_if = "is_default")]
-    pub oslayer_type: OsLayerType,
+    pub os_layer_type: OsLayerType,
 
     /// Whether to leave out the cache that speeds up checking the signatures
     /// of programs.
@@ -133,6 +135,7 @@ pub struct OsLayerOptions {
     )]
     pub disable_ci_cache_optimization: bool,
 
+    /// Whether to leave the boot configuration (BCD) as it is.
     /// Added in schema 2.5.
     #[serde(rename = "SkipUpdateBcdForBoot", skip_serializing_if = "is_default")]
     pub skip_update_bcd_for_boot: Option<bool>,
@@ -158,36 +161,40 @@ pub enum ProcessSignal {
     Other(String),
 }
 
-/// What to send to a process.
+/// A console event for a Windows process, for `Process::signal`. A process in a
+/// Linux guest takes the number of a signal instead, which this type can't
+/// hold: `{"Signal": 15}`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct SignalProcessOptions {
-    /// The console event.
+    /// The event.
     #[serde(rename = "Signal", skip_serializing_if = "is_default")]
     pub signal: ProcessSignal,
 }
 
+/// How to shut down a compute system, for `ComputeSystem::shutdown`.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ShutdownOptions {
-    /// What kind of mechanism used to perform the shutdown operation.
+    /// What passes the request to the guest.
     #[serde(rename = "Mechanism", skip_serializing_if = "is_default")]
     pub mechanism: Option<ShutdownMechanism>,
 
-    /// What is the type of the shutdown operation.
+    /// What the guest does.
     #[serde(rename = "Type", skip_serializing_if = "is_default")]
     pub shutdown_type: Option<ShutdownType>,
 
-    /// If this shutdown is forceful or not.
+    /// Whether to shut down even if programs object.
     #[serde(rename = "Force", skip_serializing_if = "is_default")]
     pub force: Option<bool>,
 
-    /// Reason for the shutdown.
+    /// The reason, as text.
     #[serde(rename = "Reason", skip_serializing_if = "is_default")]
     pub reason: Option<String>,
 }
 
+/// What passes a request to shut down to the guest.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -202,6 +209,7 @@ pub enum ShutdownMechanism {
     Other(String),
 }
 
+/// What a guest does when it shuts down.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
@@ -218,20 +226,22 @@ pub enum ShutdownType {
     Other(String),
 }
 
+/// How to crash the guest of a VM, for `ComputeSystem::crash`.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct CrashOptions {
-    /// How to crash the VM.
+    /// How to crash it.
     #[serde(rename = "Type", skip_serializing_if = "is_default")]
     pub crash_type: Option<CrashType>,
 }
 
+/// How to crash a guest.
 /// Added in schema 2.3.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CrashType {
-    /// Crash the guest through an architecturally defined mechanism.
+    /// In the way that the processor's architecture has for it.
     #[default]
     CrashGuest,
     /// A name that this version of the crate doesn't know.

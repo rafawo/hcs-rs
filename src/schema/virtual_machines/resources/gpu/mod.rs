@@ -9,31 +9,33 @@
 //! The host's GPUs in virtual machines.
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Which of the host's GPUs a VM uses.
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum GpuAssignmentMode {
-    /// Do not assign GPU to the guest.
+    /// None.
     #[default]
     Disabled,
-    /// Assign the single default GPU to guest, which currently is POST GPU.
+    /// The host's default GPU, which is the one that it boots with.
     Default,
-    /// Assign the GPU(s)/partition(s) specified in AssignmentRequest to guest.
-    /// If AssignmentRequest is empty, do not assign GPU to the guest.
+    /// Those in [`GpuConfiguration::assignment_request`], which can be none.
     List,
-    /// Assign all current and future GPUs to guest.
+    /// All of them, also those that the host gets later.
     Mirror,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
 }
 
-/// The GPUs of a VM, which it shares with the host.
+/// The GPUs of a VM, which it shares with the host, for a
+/// [`ModifySettingRequest`](crate::schema::requests::system::ModifySettingRequest)
+/// with the path `VirtualMachine/ComputeTopology/Gpu`.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct GpuConfiguration {
-    /// The mode used to assign GPUs to the guest.
+    /// Which GPUs it uses.
     #[serde(rename = "AssignmentMode", skip_serializing_if = "is_default")]
     pub assignment_mode: GpuAssignmentMode,
 
@@ -41,9 +43,9 @@ pub struct GpuConfiguration {
     /// interfaces. The number is the partition to assign, or 0xffff for one
     /// that is free.
     #[serde(rename = "AssignmentRequest", skip_serializing_if = "is_default")]
-    pub assignment_request: std::collections::HashMap<String, u16>,
+    pub assignment_request: BTreeMap<String, u16>,
 
-    /// Whether we allow vendor extension.
+    /// Whether extensions of the GPU's vendor are allowed.
     #[serde(rename = "AllowVendorExtension", skip_serializing_if = "is_default")]
     pub allow_vendor_extension: bool,
 }

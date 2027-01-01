@@ -15,9 +15,12 @@ use winerror_rs::Result;
 use super::ffi::{self, LocalString, WideArg, check, check_with_document};
 use crate::sync::lock_access_lists;
 
-/// The HCS service's properties, as a `ServiceProperties` document. `query`
-/// is a `ServicePropertyQuery` document, such as
-/// `{"PropertyTypes":["Basic"]}`; `None` returns the basic properties.
+/// The HCS service's properties, as a
+/// [`ServiceProperties`](crate::schema::responses::service::ServiceProperties)
+/// document. `query` is a
+/// [`PropertyQuery`](crate::schema::requests::service::PropertyQuery)
+/// document, such as `{"PropertyTypes":["Basic"]}`; `None` returns the basic
+/// properties.
 pub fn service_properties(query: Option<&str>) -> Result<String> {
     let query = WideArg::optional(query)?;
     let mut document = LocalString::new();
@@ -27,7 +30,8 @@ pub fn service_properties(query: Option<&str>) -> Result<String> {
     check_with_document(hresult, &document)
 }
 
-/// Changes the HCS service's settings with a `ModifyServiceRequest`
+/// Changes the HCS service's settings with a
+/// [`ModificationRequest`](crate::schema::requests::service::ModificationRequest)
 /// document, and returns the result document.
 pub fn modify_service_settings(settings: &str) -> Result<String> {
     let settings = WideArg::new(settings)?;
@@ -38,7 +42,8 @@ pub fn modify_service_settings(settings: &str) -> Result<String> {
 }
 
 /// Submits a Windows Error Reporting report for a guest crash, from a
-/// `CrashReport` document. **Not tested.**
+/// [`CrashReport`](crate::schema::responses::system::CrashReport) document.
+/// **Not tested.**
 pub fn submit_wer_report(settings: &str) -> Result<()> {
     let settings = WideArg::new(settings)?;
     // SAFETY: `settings` is NUL-terminated.
@@ -95,9 +100,11 @@ pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     check(unsafe { ffi::HcsRevokeVmGroupAccess(path.as_ptr()) }?)
 }
 
-/// The processor features a VM saved in the runtime state file `path` was
-/// using, as a JSON document. Compare it with the host's before restoring
-/// the VM elsewhere.
+/// What the VM saved in the runtime state file `path` needs of its host's
+/// processors, as a
+/// [`VmProcessorRequirements`](crate::schema::processors::VmProcessorRequirements)
+/// document. Compare it with the other host's processors before restoring the
+/// VM there.
 pub fn processor_compatibility_from_saved_state(path: &Path) -> Result<String> {
     let path = WideArg::path(path)?;
     let mut document = LocalString::new();

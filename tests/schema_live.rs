@@ -12,11 +12,13 @@
 
 mod common;
 
+use std::time::Duration;
+
 use hcs_rs::computecore::{self, ComputeSystem};
 use hcs_rs::schema::processors::{CpuGroupConfigurations, ProcessorTopology};
 use hcs_rs::schema::requests::{service, system};
 use hcs_rs::schema::responses::service::{BasicInformation, ServiceProperties};
-use hcs_rs::schema::responses::system::{Properties, State};
+use hcs_rs::schema::responses::system::{NotificationType, Properties, State, SystemExitStatus};
 use hcs_rs::schema::virtual_machines::Devices;
 use hcs_rs::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use hcs_rs::schema::virtual_machines::resources::storage::Scsi;
@@ -25,21 +27,33 @@ use hcs_rs::schema::virtual_machines::services::{Heartbeat, Services};
 use hcs_rs::schema::{self, Version};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
-use serde_json::Value;
+use serde_json::{Value, json};
 
-/// Reads `document`, and checks that writing it again keeps every field.
+/// Reads `document`, and checks that writing it again gives the same.
 fn read<T: Serialize + DeserializeOwned>(document: &Value) -> T {
     println!("{document}");
     let value: T = serde_json::from_value(document.clone()).unwrap();
     let back = serde_json::to_value(&value).unwrap();
-    for (field, value) in document.as_object().unwrap() {
-        let default = [Value::Null, false.into(), 0.into(), "".into()].contains(value);
-        assert!(
-            default || back.get(field).is_some(),
-            "{field} was lost: {document}"
-        );
-    }
+    assert_eq!(without_nothing(&back), without_nothing(document));
     value
+}
+
+/// A document, at all levels, without what says the same as a missing field.
+fn without_nothing(document: &Value) -> Value {
+    let document = match document {
+        Value::Object(fields) => {
+            let fields = fields.iter();
+            let fields = fields.map(|(name, value)| (name.clone(), without_nothing(value)));
+            fields.filter(|(_, value)| !value.is_null()).collect()
+        }
+        Value::Array(items) => items.iter().map(without_nothing).collect(),
+        value => value.clone(),
+    };
+    let nothing = [json!(false), json!(0), json!(""), json!([]), json!({})];
+    if nothing.contains(&document) {
+        return Value::Null;
+    }
+    document
 }
 
 fn service_property<T: Serialize + DeserializeOwned>(property_type: service::PropertyType) -> T {
@@ -121,9 +135,21 @@ fn machine_with_newer_fields() {
     let system = ComputeSystem::create(&id, &document).unwrap();
     system.start(None).unwrap();
 
+    let query = system::SystemQuery {
+        ids: vec![id.clone()],
+        ..system::SystemQuery::default()
+    };
+    let query = serde_json::to_string(&query).unwrap();
+    let systems = ComputeSystem::enumerate(Some(&query)).unwrap();
+    // This shows whether a list has fields that the crate lacks.
+    println!("{systems}");
+    let systems: Vec<Properties> = serde_json::from_str(&systems).unwrap();
+    assert_eq!(systems.len(), 1);
+    assert_eq!(systems[0].id, id);
+
     let properties = system.properties(None).unwrap();
     let properties: Properties = read(&serde_json::from_str(&properties).unwrap());
-    assert_eq!(properties.state, State::Running);
+    assert_eq!(properties.state, Some(State::Running));
     let query = system::PropertyQuery {
         property_types: vec![system::PropertyType::Memory],
         ..system::PropertyQuery::default()
@@ -131,6 +157,11 @@ fn machine_with_newer_fields() {
     let query = serde_json::to_string(&query).unwrap();
     let properties = system.properties(Some(&query)).unwrap();
     let properties: Properties = read(&serde_json::from_str(&properties).unwrap());
-    assert!(properties.memory.virtual_machine_memory.assigned_memory > 0);
+    let memory = properties.memory.unwrap().virtual_machine_memory.unwrap();
+    assert!(memory.assigned_memory > 0);
+
     system.terminate(None).unwrap();
+    let exit = system.wait_for_exit(Some(Duration::from_secs(60)));
+    let exit: SystemExitStatus = read(&serde_json::from_str(&exit.unwrap()).unwrap());
+    assert_eq!(exit.exit_type, NotificationType::ForcedExit);
 }

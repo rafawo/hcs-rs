@@ -445,8 +445,9 @@ impl Operation {
     }
 
     /// The result document of a completed call. An error has the call's
-    /// HRESULT, with the HCS error document as its detail. While the call
-    /// runs, this fails with `HCS_E_OPERATION_PENDING`.
+    /// HRESULT, with the HCS error document as its detail: a
+    /// [`ResultError`](crate::schema::responses::service::ResultError). While
+    /// the call runs, this fails with `HCS_E_OPERATION_PENDING`.
     pub fn result(&self) -> Result<String> {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS

@@ -10,32 +10,35 @@
 use crate::Guid;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Who can use one service of a compute system.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct HvSocketServiceConfig {
-    /// SDDL string that HvSocket will check before allowing a host process to bind
-    /// to this specific service.
+    /// Who on the host can listen on the service, as a security descriptor in
+    /// SDDL. Without it,
+    /// [`HvSocketSystemConfig::default_bind_security_descriptor`] counts.
     #[serde(rename = "BindSecurityDescriptor", skip_serializing_if = "is_default")]
     pub bind_security_descriptor: Option<String>,
 
-    /// SDDL string that HvSocket will check before allowing a host process to connect
-    /// to this specific service.
+    /// Who on the host can connect to the service, as a security descriptor in
+    /// SDDL. Without it,
+    /// [`HvSocketSystemConfig::default_connect_security_descriptor`] counts.
     #[serde(
         rename = "ConnectSecurityDescriptor",
         skip_serializing_if = "is_default"
     )]
     pub connect_security_descriptor: Option<String>,
 
-    // If true, HvSocket will process wildcard binds for this service/system combination.
-    // Wildcard binds are secured in the registry at
-    // **SOFTWARE/Microsoft/Windows NT/CurrentVersion/Virtualization/HvSocket/WildcardDescriptors**
-    /// Whether programs can listen for every VM at once on this service.
+    /// Whether programs on the host can listen for every VM at once on this
+    /// service. Who can do so is in the registry, under
+    /// `HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Virtualization\HvSocket\WildcardDescriptors`.
     #[serde(rename = "AllowWildcardBinds", skip_serializing_if = "is_default")]
     pub allow_wildcard_binds: bool,
 
-    /// Refuses new connections and ends the existing ones. Not in Microsoft's reference.
+    /// Refuses new connections and ends the existing ones. Not in Microsoft's
+    /// reference.
     #[serde(rename = "Disabled", skip_serializing_if = "is_default")]
     pub disabled: Option<bool>,
 }
@@ -44,16 +47,17 @@ pub struct HvSocketServiceConfig {
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct HvSocketSystemConfig {
-    /// SDDL string that HvSocket will check before allowing a host process to bind
-    /// to an unlisted service for this specific container/VM (not wildcard binds).
+    /// Who on the host can listen on services that aren't in `service_table`,
+    /// as a security descriptor in SDDL. It doesn't count for programs that
+    /// listen for every VM at once.
     #[serde(
         rename = "DefaultBindSecurityDescriptor",
         skip_serializing_if = "is_default"
     )]
     pub default_bind_security_descriptor: Option<String>,
 
-    /// SDDL string that HvSocket will check before allowing a host process to connect
-    /// to an unlisted service in the VM/container.
+    /// Who on the host can connect to services that aren't in `service_table`,
+    /// as a security descriptor in SDDL.
     #[serde(
         rename = "DefaultConnectSecurityDescriptor",
         skip_serializing_if = "is_default"
@@ -62,13 +66,12 @@ pub struct HvSocketSystemConfig {
 
     /// The services with settings of their own, by their IDs.
     #[serde(rename = "ServiceTable", skip_serializing_if = "is_default")]
-    pub service_table: std::collections::HashMap<Guid, HvSocketServiceConfig>,
+    pub service_table: BTreeMap<Guid, HvSocketServiceConfig>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashMap;
 
     #[test]
     fn hvsocket_service_config() {
@@ -104,7 +107,7 @@ mod tests {
             &serde_json::to_string(&HvSocketSystemConfig {
                 default_bind_security_descriptor: None,
                 default_connect_security_descriptor: None,
-                service_table: HashMap::new(),
+                service_table: BTreeMap::new(),
             })
             .unwrap(),
             r#"{}"#
@@ -116,7 +119,7 @@ mod tests {
         let service = "db20fa3e-c476-447f-94a5-51b8322c4c4f";
         let config = HvSocketSystemConfig {
             default_bind_security_descriptor: Some("D:P".to_owned()),
-            service_table: HashMap::from([
+            service_table: BTreeMap::from([
                 (
                     Guid::NIL,
                     HvSocketServiceConfig {

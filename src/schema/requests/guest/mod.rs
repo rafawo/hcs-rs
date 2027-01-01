@@ -9,7 +9,6 @@
 //! Changes for the agent in a VM to make, in the `GuestRequest` of a
 //! [`ModifySettingRequest`](crate::schema::requests::system::ModifySettingRequest).
 
-use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
@@ -31,16 +30,43 @@ pub enum ModifyResourceType {
     CombinedLayers,
     /// A network namespace.
     NetworkNamespace,
+    /// A CimFS image in a Windows guest: a
+    /// [`CimMount`](crate::schema::virtual_machines::resources::CimMount).
     /// Added in schema 2.3.
     CimMount,
-    /// A network adapter. Not in Microsoft's reference.
+    /// A network adapter: a [`NetworkModifySettingRequest`] for a Windows guest.
+    /// Not in Microsoft's reference.
     Network,
-    /// Only for Linux guests. Not in Microsoft's reference.
+    /// The addresses for Hyper-V sockets in a Windows guest: an
+    /// [`HvSocketAddress`](crate::schema::virtual_machines::resources::HvSocketAddress).
+    /// Not in Microsoft's reference.
+    HvSocket,
+    /// A disk of a Linux guest, before HCS detaches it. Not in Microsoft's
+    /// reference.
     SCSIDevice,
-    /// Only for Linux guests. Not in Microsoft's reference.
+    /// A PCI device of a Linux guest. Not in Microsoft's reference.
     VPCIDevice,
-    /// Only for Linux guests. Not in Microsoft's reference.
+    /// Persistent memory of a Linux guest. Not in Microsoft's reference.
     VPMemDevice,
+    /// The limits of a Linux container. Not in Microsoft's reference.
+    ContainerConstraints,
+    /// The memory that all containers in a Linux guest can use together. The
+    /// agent works it out again, after the VM's memory changed. Not in
+    /// Microsoft's reference.
+    PodCgroupMemoryLimit,
+    /// The security policy of a confidential VM. Not in Microsoft's reference.
+    SecurityPolicy,
+    /// An addition to that policy. Not in Microsoft's reference.
+    SecurityPolicyFragment,
+    /// A disk for what a container changes, in a confidential Windows VM. Not
+    /// in Microsoft's reference.
+    MappedVirtualDiskForContainerScratch,
+    /// CimFS images on the disks of a confidential Windows VM. Not in
+    /// Microsoft's reference.
+    WCOWBlockCims,
+    /// A container's file system in a confidential Windows VM. Not in
+    /// Microsoft's reference.
+    CWCOWCombinedLayers,
     /// A name that this version of the crate doesn't know.
     #[serde(untagged)]
     Other(String),
@@ -79,24 +105,9 @@ pub enum NetworkModifyRequestType {
     Other(String),
 }
 
-impl std::default::Default for NetworkAdapterId {
-    fn default() -> Self {
-        NetworkAdapterId::AdapterId(String::new())
-    }
-}
-
-/// Which network adapter to change. Not in Microsoft's reference.
-#[derive(Deserialize, Serialize, Debug, Clone, PartialEq)]
-pub enum NetworkAdapterId {
-    /// The adapter's ID.
-    AdapterId(String),
-    /// The ID of the adapter's instance, for guests older than Windows Server
-    /// 2019.
-    AdapterInstanceID(Guid),
-}
-
 /// A change to a network adapter for the agent to make. Not in Microsoft's
 /// reference.
+#[doc(alias = "NetworkModifyRequest")]
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct NetworkModifySettingRequest {
@@ -104,9 +115,9 @@ pub struct NetworkModifySettingRequest {
     #[serde(rename = "RequestType")]
     pub request_type: NetworkModifyRequestType,
 
-    /// The adapter.
-    #[serde(flatten)]
-    pub adapter_id: NetworkAdapterId,
+    /// The adapter's ID.
+    #[serde(rename = "AdapterId")]
+    pub adapter_id: String,
 
     /// Its HNS endpoint, for `PreAdd`.
     #[serde(rename = "Settings", skip_serializing_if = "is_default")]

@@ -57,7 +57,7 @@ mod pci;
 mod resources;
 mod saved;
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -71,9 +71,7 @@ use crate::json::{host_path, to_json};
 use crate::schema;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
 use crate::schema::processors::{self, ProcessorLimits};
-use crate::schema::registry::{
-    RegistryHive, RegistryKey, RegistryValue, RegistryValueData, RegistryValueType,
-};
+use crate::schema::registry::{RegistryHive, RegistryKey, RegistryValue, RegistryValueType};
 use crate::schema::responses::system::{Statistics, SystemExitStatus};
 use crate::schema::virtual_machines::resources::compute::{Memory, Processor, Topology};
 use crate::schema::virtual_machines::resources::storage::{
@@ -324,8 +322,8 @@ fn enable_compartments(machine: &mut schema::VirtualMachine) {
         },
         name: "EnableCompartmentNamespace".to_owned(),
         value_type: RegistryValueType::DWord,
-        value_data: Some(RegistryValueData::DWordValue(1)),
-        custom_type: None,
+        dword_value: Some(1),
+        ..RegistryValue::default()
     });
 }
 
@@ -391,10 +389,10 @@ impl UtilityVm {
             },
             compute_topology: default_topology(),
             devices: Devices {
-                scsi: HashMap::from([(
+                scsi: BTreeMap::from([(
                     SCSI_CONTROLLER.to_owned(),
                     Scsi {
-                        attachments: HashMap::from([(
+                        attachments: BTreeMap::from([(
                             0,
                             Attachment {
                                 path: host_path(scratch),
@@ -458,7 +456,7 @@ impl UtilityVm {
             },
             compute_topology: default_topology(),
             devices: Devices {
-                scsi: HashMap::from([(SCSI_CONTROLLER.to_owned(), Scsi::default())]),
+                scsi: BTreeMap::from([(SCSI_CONTROLLER.to_owned(), Scsi::default())]),
                 hvsocket: Some(default_sockets()),
                 plan9: Some(Plan9::default()),
                 ..Devices::default()
@@ -513,7 +511,10 @@ impl UtilityVm {
         }
     }
 
-    /// The processor time, memory and storage the VM used so far.
+    /// The processor time the VM used so far, in
+    /// [`total_runtime100ns`](crate::schema::responses::system::ProcessorStats::total_runtime100ns).
+    /// Windows doesn't know more about a VM: the rest, such as the memory, is
+    /// missing or means nothing.
     pub fn statistics(&self) -> Result<Statistics> {
         block_on(self.statistics_async())
     }

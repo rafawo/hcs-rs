@@ -12,21 +12,25 @@ use crate::Guid;
 use crate::schema;
 use crate::schema::utils::is_default;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-/// The answer to a
+/// What `computecore::service_properties` returns: the answer to a
 /// [`PropertyQuery`](crate::schema::requests::service::PropertyQuery).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ServiceProperties {
     /// The properties, in the order they were asked for.
+    /// [`PropertyType`](crate::schema::requests::service::PropertyType) says
+    /// which type each one has.
     #[serde(rename = "Properties", skip_serializing_if = "is_default")]
     pub properties: Vec<serde_json::Value>,
 
-    /// This is a response object, introduced in version 2.5, which takes the
-    /// name of the property and its associated query object if needed.
+    /// The answers to
+    /// [`PropertyQuery::property_queries`](crate::schema::requests::service::PropertyQuery::property_queries),
+    /// by name.
     /// Added in schema 2.5.
     #[serde(rename = "PropertyResponses", skip_serializing_if = "is_default")]
-    pub property_responses: std::collections::HashMap<String, PropertyResponse>,
+    pub property_responses: BTreeMap<String, PropertyResponse>,
 }
 
 /// What the service supports.
@@ -48,7 +52,6 @@ pub struct QoSCapabilities {
     pub processor_qos_supported: bool,
 }
 
-// Data types for event data elements, based on EVT_VARIANT_TYPE
 /// The type of an [`EventData`].
 #[derive(Deserialize, Serialize, Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
@@ -91,7 +94,6 @@ pub enum EventDataType {
     Other(String),
 }
 
-// Event data element
 /// A value of an [`ErrorEvent`].
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -100,12 +102,11 @@ pub struct EventData {
     #[serde(rename = "Type")]
     pub data_type: EventDataType,
 
-    /// The value, as text.
+    /// The value. Microsoft's reference says that it is always text.
     #[serde(rename = "Value")]
-    pub value: String,
+    pub value: serde_json::Value,
 }
 
-// Error descriptor that provides the info of an error object
 /// An event that led to an error.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -139,8 +140,9 @@ pub struct ErrorEvent {
     pub data: Vec<EventData>,
 }
 
-// Extended error information returned by the HCS
-/// Why a call failed.
+/// Why a call failed. HCS returns this document with most errors, and the crate
+/// has its text in the [`detail`](crate::Error::detail) of the
+/// [`Error`](crate::Error).
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
 pub struct ResultError {
@@ -153,15 +155,17 @@ pub struct ResultError {
     pub error_message: String,
 
     /// The events that led to it.
+    /// Added in schema 2.4.
     #[serde(rename = "ErrorEvents", skip_serializing_if = "is_default")]
     pub error_events: Vec<ErrorEvent>,
 
-    /// Attribution record.
+    /// What caused it.
     /// Added in schema 2.4.
     #[serde(rename = "Attribution", skip_serializing_if = "is_default")]
     pub attribution: Vec<crate::schema::responses::attribution::AttributionRecord>,
 }
 
+/// The answer to one of the newer property queries: a value or an error.
 /// Added in schema 2.5.
 #[derive(Default, Deserialize, Serialize, Debug, Clone, PartialEq)]
 #[serde(default)]
@@ -172,5 +176,46 @@ pub struct PropertyResponse {
 
     /// The value, whose type depends on the property.
     #[serde(rename = "Response", skip_serializing_if = "is_default")]
-    pub response: Option<serde_json::Value>,
+    pub response: serde_json::Value,
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, from_str, json, to_value};
+
+    use super::*;
+    use crate::schema::responses::attribution::{
+        AttributionRecord, OperationFailure, OperationFailureDetail,
+    };
+
+    /// Reads an error document, and checks that nothing of it is lost.
+    fn read(text: &str) -> ResultError {
+        let error: ResultError = from_str(text).unwrap();
+        assert_eq!(to_value(&error).unwrap(), from_str::<Value>(text).unwrap());
+        error
+    }
+
+    /// Windows Server 2025 answered with the first two.
+    #[test]
+    fn error_documents() {
+        let error = read(
+            r#"{"Error":-1070137075,"ErrorMessage":"The virtual machine or container JSON document is invalid.","ErrorEvents":[{"Message":"The specified compute system configuration is invalid.","Provider":"17103e3f-3c6e-4677-bb17-3b267eb5be57","EventId":11000,"Data":[{"Type":"String","Value":"0xC037010D"},{"Type":"String","Value":"Unknown object field '$.NotAField'"}]}]}"#,
+        );
+        assert_eq!(error.error_events[0].data[0].value, "0xC037010D");
+
+        let error = read(
+            r#"{"Error":-2147467259,"ErrorMessage":"failed to create container","Attribution":[{"OperationFailure":{"Detail":"Construct"}}]}"#,
+        );
+        let failure = OperationFailure {
+            detail: Some(OperationFailureDetail::Construct),
+        };
+        let expected = [AttributionRecord::OperationFailure(failure)];
+        assert_eq!(error.attribution, expected);
+
+        let error = read(
+            r#"{"Error":-1,"ErrorMessage":"","ErrorEvents":[{"Message":"","Provider":"00000000-0000-0000-0000-000000000000","EventId":0,"Data":[{"Type":"UInt32","Value":5}]}],"Attribution":[{"FromTheFuture":{"Code":3}}]}"#,
+        );
+        let other = AttributionRecord::Other(json!({ "FromTheFuture": { "Code": 3 } }));
+        assert_eq!(error.attribution, [other]);
+    }
 }

@@ -63,10 +63,14 @@ use self::bridge::{Bridge, Call, VM};
 use crate::computecore::{block_on, block_on_until};
 use crate::container::{Child, Command};
 use crate::error::{check_nt, unexpected};
-use crate::json::{from_json, to_json, to_value};
+use crate::json::{from_json, from_value, to_json, to_value};
+use crate::schema::requests::ModifyRequestType;
+use crate::schema::requests::guest::{GuestModifySettingRequest, ModifyResourceType};
 use crate::schema::requests::system::{PropertyQuery, PropertyType};
 use crate::schema::responses::system::Properties;
-use crate::schema::virtual_machines::resources::{SystemTime, TimeZoneInformation};
+use crate::schema::virtual_machines::resources::{
+    HvSocketAddress, SystemTime, TimeZoneInformation,
+};
 use crate::sockets::{HvSocketAddr, HvSocketListener, HvSocketStream};
 use crate::sync::Promise;
 #[cfg(feature = "confidential")]
@@ -278,16 +282,6 @@ impl GuestListener {
     }
 }
 
-/// The value, or the default one for `null`, which Go writes for an empty
-/// list.
-fn null_or<'de, D, T>(deserializer: D) -> core::result::Result<T, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Option::deserialize(deserializer).map(Option::unwrap_or_default)
-}
-
 /// What a guest's agent can do.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "PascalCase", default)]
@@ -300,7 +294,6 @@ pub struct GuestCapabilities {
     /// Whether it takes Hyper-V socket settings when a container starts.
     pub hv_socket_config_on_startup: bool,
     /// The versions of the HCS schema it knows.
-    #[serde(deserialize_with = "null_or")]
     pub supported_schema_versions: Vec<crate::schema::Version>,
     /// `linux`, or empty for Windows.
     pub runtime_os_type: String,
@@ -341,11 +334,7 @@ impl GuestConnection {
         let (reader, writer) = stream.into_split();
         let bridge = Bridge::new(reader, writer)?;
         let capabilities = bridge.negotiate().await?;
-        let capabilities: GuestCapabilities =
-            serde_json::from_value(capabilities).map_err(|error| {
-                let detail = format!("the guest's capabilities aren't valid: {error}");
-                unexpected(detail)
-            })?;
+        let capabilities: GuestCapabilities = from_value(capabilities, "the guest's capabilities")?;
         let first = config.is_some();
         let config = config.filter(|_| capabilities.send_host_create_message);
         if let Some(config) = config {
@@ -357,11 +346,14 @@ impl GuestConnection {
         }
         if first && os == Guest::Windows {
             // Lets containers in the VM use Hyper-V sockets.
-            let request = json!({
-                "ResourceType": "HvSocket",
-                "RequestType": "Update",
-                "Settings": { "LocalAddress": vm_id, "ParentAddress": WINDOWS_HOST },
-            });
+            let request = GuestModifySettingRequest {
+                resource_type: ModifyResourceType::HvSocket,
+                request_type: ModifyRequestType::Update,
+                settings: to_value(&HvSocketAddress {
+                    local_address: vm_id,
+                    parent_address: WINDOWS_HOST,
+                }),
+            };
             let request = json!({ "Request": request });
             bridge.call(Call::Modify, VM, request).await?;
         }

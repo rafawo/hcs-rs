@@ -119,7 +119,7 @@ impl UtilityVm {
             PauseReason::Save,
             SaveOptions {
                 save_type: Some(SaveType::ToFile),
-                saved_state_filepath: host_path(state),
+                save_state_file_path: host_path(state),
             },
         )
         .await
