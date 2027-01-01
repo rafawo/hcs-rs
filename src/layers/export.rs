@@ -20,7 +20,7 @@ use super::backup::{self, BackupReader, FileData, StreamMetadata};
 use super::backup_api::FileBackup;
 use super::files::{Open, Root, basic_info, hard_link_id};
 use super::format::{self, BasicInfo};
-use super::import::{Staging, add_context, io_error};
+use super::import::{Staging, io_error};
 use super::layer_data;
 use super::privileges::with_backup_privileges;
 use super::unpack::format_error;
@@ -97,7 +97,7 @@ fn export_through<P: AsRef<Path>>(
     let options = to_json(&ExportLayerOptions { is_writable_layer });
     with_backup_privileges(|| {
         computestorage::export_layer(layer, &staging.path, &parents, Some(&options))
-            .map_err(|error| add_context(error, "HcsExportLayer failed"))?;
+            .map_err(|error| error.context("HcsExportLayer failed"))?;
         let path = staging.path.join(TOMBSTONES);
         let tombstones = std::fs::read_to_string(&path).map_err(|error| io_error(error, &path))?;
         let tombstones = format::parse_tombstones(&tombstones)

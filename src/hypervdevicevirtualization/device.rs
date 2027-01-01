@@ -237,8 +237,9 @@ unsafe fn call<D: PciDevice>(
     let slot = unsafe { &*context.cast::<Slot<D>>() };
     match catch_unwind(AssertUnwindSafe(|| f(slot))) {
         Ok(Ok(())) => 0,
-        Ok(Err(error)) => error.code().0,
-        Err(_) => codes::E_FAIL.0,
+        // An error can be made with a code that means success.
+        Ok(Err(error)) if error.code().is_err() => error.code().0,
+        Ok(Err(_)) | Err(_) => codes::E_FAIL.0,
     }
 }
 

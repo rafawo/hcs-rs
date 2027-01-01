@@ -15,14 +15,13 @@
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
-use windows_sys::Win32::Foundation::{
-    ERROR_MORE_DATA, HANDLE, NTSTATUS, RtlNtStatusToDosError, UNICODE_STRING,
-};
+use windows_sys::Win32::Foundation::{ERROR_MORE_DATA, HANDLE, NTSTATUS, UNICODE_STRING};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY;
 use winerror_rs::{Error, Result};
 
 use crate::dll::{Dll, dll_functions};
+use crate::error::check_nt;
 use crate::ffi::check_bool;
 use crate::schema::responses::system::{MemoryStats, ProcessorStats, Statistics, StorageStats};
 
@@ -61,13 +60,11 @@ impl Job {
         // SAFETY: the name's buffer and the attributes live across the call,
         // and `handle` is a valid output.
         let status = unsafe { NtOpenJobObject(&mut handle, access, &attributes) }?;
-        if status < 0 {
-            // SAFETY: the function only converts a number.
-            let code = unsafe { RtlNtStatusToDosError(status) };
-            return Err(Error::from_win32(code).set_detail(format!(
+        check_nt(status, || {
+            format!(
                 "could not open the job object of container {id}, which only the system account can"
-            )));
-        }
+            )
+        })?;
         // SAFETY: the call returned a new handle, which nothing else owns.
         Ok(Self(unsafe { OwnedHandle::from_raw_handle(handle) }))
     }
@@ -123,7 +120,7 @@ impl Job {
         };
         job.set(JobObjectIoAttribution, &track)?;
         job.set(JobObjectCreateSilo, &())
-            .map_err(|error| error.set_detail("could not create a silo"))?;
+            .map_err(|error| error.context("could not create a silo"))?;
         Ok(job)
     }
 

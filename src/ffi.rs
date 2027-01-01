@@ -22,26 +22,26 @@ use crate::error::unexpected;
 
 /// `path` as an absolute path. Windows services do much of what this crate
 /// asks for, and they have a current folder of their own.
-pub(crate) fn absolute(path: &Path) -> PathBuf {
-    // Only an empty path fails, which is an error wherever it goes.
-    std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
+pub(crate) fn absolute(path: &Path) -> Result<PathBuf> {
+    Ok(std::path::absolute(path)?)
 }
 
 /// A NUL-terminated UTF-16 copy of an optional string. `None` passes a null
-/// pointer.
+/// pointer. A text that has a NUL itself is an error, as Windows would only see
+/// the part before it.
 pub(crate) struct WideArg(Option<Vec<u16>>);
 
 impl WideArg {
-    pub(crate) fn new(text: &str) -> Self {
-        Self(Some(wide::to_wide(text)))
+    pub(crate) fn new(text: &str) -> Result<Self> {
+        Self::optional(Some(text))
     }
 
-    pub(crate) fn optional(text: Option<&str>) -> Self {
-        Self(text.map(wide::to_wide))
+    pub(crate) fn optional(text: Option<&str>) -> Result<Self> {
+        text.map(wide::argument).transpose().map(Self)
     }
 
-    pub(crate) fn path(path: &Path) -> Self {
-        Self(Some(wide::os_to_wide(absolute(path).as_os_str())))
+    pub(crate) fn path(path: &Path) -> Result<Self> {
+        wide::argument(absolute(path)?).map(|path| Self(Some(path)))
     }
 
     /// The pointer to pass; valid while `self` lives.
@@ -128,9 +128,9 @@ pub(crate) fn timeout_ms(timeout: Option<Duration>) -> u32 {
     const INFINITE: u32 = u32::MAX;
     match timeout {
         None => INFINITE,
-        // Rounded up, so that a short timeout still waits.
-        Some(timeout) => u32::try_from(timeout.as_nanos().div_ceil(1_000_000))
-            .map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1)),
+        // Rounded up, so that a short timeout still waits. One that is too long
+        // for Windows, 49 days, never ends.
+        Some(timeout) => u32::try_from(timeout.as_nanos().div_ceil(1_000_000)).unwrap_or(INFINITE),
     }
 }
 
@@ -165,7 +165,23 @@ pub(crate) fn check_bool(result: BOOL) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use winerror_rs::codes;
+
     use super::*;
+
+    #[test]
+    fn texts_arent_cut_off() {
+        for argument in [
+            WideArg::new("web\0x"),
+            WideArg::optional(Some("\0")),
+            WideArg::path(Path::new("C:\\a\0b")),
+            WideArg::path(Path::new("")),
+        ] {
+            let error = argument.err().unwrap();
+            assert_eq!(error.code(), codes::E_INVALIDARG, "{error:?}");
+        }
+        assert!(WideArg::optional(None).unwrap().as_ptr().is_null());
+    }
 
     #[test]
     fn timeouts_round_up() {
@@ -175,9 +191,8 @@ mod tests {
             (Some(Duration::from_nanos(1)), 1),
             (Some(Duration::from_millis(7)), 7),
             (Some(Duration::from_micros(7001)), 8),
-            // Only `None` waits forever.
-            (Some(Duration::from_millis(u32::MAX.into())), u32::MAX - 1),
-            (Some(Duration::MAX), u32::MAX - 1),
+            (Some(Duration::from_millis(u32::MAX.into())), u32::MAX),
+            (Some(Duration::MAX), u32::MAX),
         ] {
             assert_eq!(timeout_ms(timeout), expected, "{timeout:?}");
         }

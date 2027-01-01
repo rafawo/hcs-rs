@@ -307,7 +307,7 @@ mod tests {
         assert_eq!(response["ProcessId"], 3);
         let error = br#"{"Result":-2147023728,"ErrorMessage":"no such process"}"#;
         let error = parse_response(error).unwrap_err();
-        assert_eq!(error.code(), HResult::from_win32(1168));
+        assert_eq!(error.code(), codes::ERROR_NOT_FOUND);
         assert!(
             format!("{error:?}").contains("no such process"),
             "{error:?}"

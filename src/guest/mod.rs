@@ -55,14 +55,14 @@ use windows_sys::Win32::Security::Cryptography::{
 use windows_sys::Win32::System::Time::{
     GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
 };
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 use winutils_rs::wide;
 
 use self::bridge::{Bridge, Call, VM};
 use crate::computecore::{block_on, block_on_until};
 use crate::container::{Child, Command};
-use crate::error::unexpected;
+use crate::error::{check_nt, unexpected};
 use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::system::{PropertyQuery, PropertyType};
 use crate::schema::responses::system::Properties;
@@ -137,10 +137,7 @@ fn random(buffer: &mut [u8]) -> Result<()> {
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
         )
     };
-    if status < 0 {
-        return Err(HResult::from_nt(status).into());
-    }
-    Ok(())
+    check_nt(status, || "could not get random data".to_owned())
 }
 
 /// The host's time zone.

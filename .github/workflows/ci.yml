@@ -89,10 +89,12 @@ jobs:
           RUSTDOCFLAGS: -D warnings
       - name: No windows-sys type in the public API
         run: |
-          if grep -rl "windows_sys" target/x86_64-pc-windows-msvc/doc/hcs_rs/; then
-            echo "windows-sys appears in the public documentation" >&2
-            exit 1
-          fi
+          cargo doc $PATCH --no-deps --all-features --target x86_64-pc-windows-msvc
+          python3 scripts/public-api.py target/x86_64-pc-windows-msvc/doc/hcs_rs.json
+        env:
+          # The JSON output isn't stable yet.
+          RUSTC_BOOTSTRAP: 1
+          RUSTDOCFLAGS: -Z unstable-options --output-format json
 
   msrv:
     name: MSRV (1.85)

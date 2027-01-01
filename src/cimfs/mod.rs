@@ -110,7 +110,7 @@ pub(crate) fn system_time(filetime: i64) -> SystemTime {
 }
 
 /// Paths in an image have backslashes, and none at the end.
-fn image_path(path: &str) -> WideArg {
+fn image_path(path: &str) -> Result<WideArg> {
     WideArg::new(path.replace('/', "\\").trim_end_matches('\\'))
 }
 
@@ -135,8 +135,8 @@ pub struct ImageWriter {
 
 impl ImageWriter {
     fn open(folder: &Path, existing: Option<&str>, new: Option<&str>) -> Result<Self> {
-        let folder_arg = WideArg::path(folder);
-        let (existing_arg, new_arg) = (WideArg::optional(existing), WideArg::optional(new));
+        let folder_arg = WideArg::path(folder)?;
+        let (existing_arg, new_arg) = (WideArg::optional(existing)?, WideArg::optional(new)?);
         let mut image = core::ptr::null_mut();
         // SAFETY: the strings are NUL-terminated or null and live across the
         // call, and `image` is a valid output.
@@ -150,7 +150,7 @@ impl ImageWriter {
         }?)
         .map_err(|error| {
             let name = new.or(existing).unwrap_or_default();
-            error.set_detail(format!(
+            error.context(format_args!(
                 "could not create the image {}",
                 folder.join(name).display()
             ))
@@ -236,13 +236,13 @@ impl ImageWriter {
             extended_attributes: pointer(&info.extended_attributes),
             extended_attributes_size: info.extended_attributes.len() as u32,
         };
-        let path_arg = image_path(path);
+        let path_arg = image_path(path)?;
         // SAFETY: the image is open; the path, the metadata and the buffers
         // it points to live across the call; `stream` is a valid output.
         check(unsafe {
             CimCreateFile(self.image, path_arg.as_ptr(), &metadata, &mut self.stream)
         }?)
-        .map_err(|error| error.set_detail(format!("could not add {path}")))?;
+        .map_err(|error| error.context(format_args!("could not add {path}")))?;
         path.clone_into(&mut self.path);
         self.left = size;
         Ok(())
@@ -270,13 +270,13 @@ impl ImageWriter {
         self.close_stream()?;
         // CimFS doesn't take the stream's type, which backup streams have.
         let path = path.strip_suffix(":$DATA").unwrap_or(path);
-        let path_arg = image_path(path);
+        let path_arg = image_path(path)?;
         // SAFETY: the image is open, the path lives across the call, and
         // `stream` is a valid output.
         check(unsafe {
             CimCreateAlternateStream(self.image, path_arg.as_ptr(), size, &mut self.stream)
         }?)
-        .map_err(|error| error.set_detail(format!("could not add {path}")))?;
+        .map_err(|error| error.context(format_args!("could not add {path}")))?;
         path.clone_into(&mut self.path);
         self.left = size;
         Ok(())
@@ -286,19 +286,19 @@ impl ImageWriter {
     /// parent image.
     pub fn add_hard_link(&mut self, existing: &str, new: &str) -> Result<()> {
         self.close_stream()?;
-        let (existing_arg, new_arg) = (image_path(existing), image_path(new));
+        let (existing_arg, new_arg) = (image_path(existing)?, image_path(new)?);
         // SAFETY: the image is open and the paths live across the call.
         check(unsafe { CimCreateHardLink(self.image, new_arg.as_ptr(), existing_arg.as_ptr()) }?)
-            .map_err(|error| error.set_detail(format!("could not link {new} to {existing}")))
+            .map_err(|error| error.context(format_args!("could not link {new} to {existing}")))
     }
 
     /// Removes a file, or a folder with everything in it.
     pub fn remove(&mut self, path: &str) -> Result<()> {
         self.close_stream()?;
-        let path_arg = image_path(path);
+        let path_arg = image_path(path)?;
         // SAFETY: the image is open and the path lives across the call.
         check(unsafe { CimDeletePath(self.image, path_arg.as_ptr()) }?)
-            .map_err(|error| error.set_detail(format!("could not remove {path}")))
+            .map_err(|error| error.context(format_args!("could not remove {path}")))
     }
 
     /// Adds `new`, another name of the file `existing`, which is in one of
@@ -306,10 +306,10 @@ impl ImageWriter {
     /// it's there is only checked then.
     pub fn add_merge_link(&mut self, existing: &str, new: &str) -> Result<()> {
         self.close_stream()?;
-        let (existing_arg, new_arg) = (image_path(existing), image_path(new));
+        let (existing_arg, new_arg) = (image_path(existing)?, image_path(new)?);
         // SAFETY: the image is open and the paths live across the call.
         check(unsafe { CimCreateMergeLink(self.image, new_arg.as_ptr(), existing_arg.as_ptr()) }?)
-            .map_err(|error| error.set_detail(format!("could not link {new} to {existing}")))
+            .map_err(|error| error.context(format_args!("could not link {new} to {existing}")))
     }
 
     /// Hides the file or folder `path` of the images below this one once a
@@ -317,10 +317,10 @@ impl ImageWriter {
     /// image or its parent has.
     pub fn add_tombstone(&mut self, path: &str) -> Result<()> {
         self.close_stream()?;
-        let path_arg = image_path(path);
+        let path_arg = image_path(path)?;
         // SAFETY: the image is open and the path lives across the call.
         check(unsafe { CimTombstoneFile(self.image, path_arg.as_ptr()) }?)
-            .map_err(|error| error.set_detail(format!("could not hide {path}")))
+            .map_err(|error| error.context(format_args!("could not hide {path}")))
     }
 
     /// Finishes the image, which exists from then on.
@@ -385,13 +385,16 @@ impl MountedImage {
     /// Mounts the image `name` in `folder`, as a volume with the ID
     /// `volume`.
     pub fn mount_with_id(folder: &Path, name: &str, volume: Guid) -> Result<Self> {
-        let (folder_arg, name_arg) = (WideArg::path(folder), WideArg::new(name));
+        let (folder_arg, name_arg) = (WideArg::path(folder)?, WideArg::new(name)?);
         // SAFETY: the strings and the ID live across the call.
         check(unsafe {
             CimMountImage(folder_arg.as_ptr(), name_arg.as_ptr(), 0, raw_guid(&volume))
         }?)
         .map_err(|error| {
-            error.set_detail(format!("could not mount {}", folder.join(name).display()))
+            error.context(format_args!(
+                "could not mount {}",
+                folder.join(name).display()
+            ))
         })?;
         Ok(Self::from_volume_id(volume))
     }

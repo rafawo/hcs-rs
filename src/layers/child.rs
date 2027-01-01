@@ -19,7 +19,7 @@ use super::backup::BackupReader;
 use super::backup_api::{BackupStream, FileBackup};
 use super::files::{Open, Root, basic_info, set_basic_info};
 use super::format::{self, BasicInfo, FILE_ATTRIBUTE_DIRECTORY};
-use super::import::{add_context, io_error, restore_directory_times, split};
+use super::import::{io_error, restore_directory_times, split};
 use super::unpack::{NewFile, Output, Target};
 use crate::error::invalid;
 
@@ -135,7 +135,7 @@ impl ChildLayer {
         )?;
         let mut directories = Vec::new();
         self.clone_folder(&["UtilityVM", "Files"], &mut directories)
-            .map_err(|error| add_context(error, "could not clone the parent's utility VM image"))?;
+            .map_err(|error| error.context("could not clone the parent's utility VM image"))?;
         restore_directory_times(&self.root, &directories)?;
         self.has_utility_vm = true;
         Ok(())

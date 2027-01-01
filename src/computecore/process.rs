@@ -106,7 +106,7 @@ impl Process {
     /// Starts a property query on `operation`; its result is the
     /// `ProcessStatus` document.
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
-        let query = WideArg::optional(query);
+        let query = WideArg::optional(query)?;
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
         operation.run(|operation| unsafe {
             ffi::HcsGetProcessProperties(self.handle, operation, query.as_ptr())
@@ -131,7 +131,7 @@ impl Process {
 
     /// Starts a change on `operation`.
     pub fn modify_with(&self, operation: &Operation, settings: &str) -> Result<()> {
-        let settings = WideArg::new(settings);
+        let settings = WideArg::new(settings)?;
         // SAFETY: both handles are open and `settings` is NUL-terminated.
         operation.run(|operation| unsafe {
             ffi::HcsModifyProcess(self.handle, operation, settings.as_ptr())

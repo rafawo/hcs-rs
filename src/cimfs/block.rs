@@ -132,16 +132,12 @@ impl BlockImage {
     }
 
     fn error(&self, what: &str) -> impl FnOnce(Error) -> Error {
-        let detail = format!(
+        let what = format!(
             "could not {what} the image {} in {}",
             self.name,
             self.path.display()
         );
-        move |error| match error.detail() {
-            // The function is missing.
-            Some(_) => error,
-            None => error.set_detail(detail),
-        }
+        move |error| error.context(what)
     }
 
     fn create_with(&self, flags: u32) -> Result<ImageWriter> {
@@ -154,7 +150,7 @@ impl BlockImage {
                 Storage::File => CREATE_IN_FILE,
                 Storage::Device => CREATE_ON_DEVICE,
             };
-        let (path, name) = (WideArg::path(&self.path), WideArg::new(&self.name));
+        let (path, name) = (WideArg::path(&self.path)?, WideArg::new(&self.name)?);
         let mut image = core::ptr::null_mut();
         // SAFETY: the strings live across the call, the image forks none,
         // and `image` is a valid output.
@@ -212,7 +208,7 @@ impl BlockImage {
             };
         let writer = self.create_with(create)?;
         for source in sources {
-            let path = WideArg::path(&source.path.join(&source.name));
+            let path = WideArg::path(&source.path.join(&source.name))?;
             // SAFETY: the image is open and the path lives across the call.
             let added = unsafe { CimAddFsToMergedImage2(writer.image, path.as_ptr(), flags) };
             added.and_then(check).map_err(source.error("merge"))?;
@@ -249,8 +245,8 @@ impl BlockImage {
         // A merged image comes before those it was merged from.
         let strings: Vec<_> = std::iter::once(self)
             .chain(options.sources)
-            .map(|image| (WideArg::path(&image.path), WideArg::new(&image.name)))
-            .collect();
+            .map(|image| Ok((WideArg::path(&image.path)?, WideArg::new(&image.name)?)))
+            .collect::<Result<_>>()?;
         let paths: Vec<_> = strings
             .iter()
             .map(|(folder, name)| CimfsImagePath {
@@ -297,7 +293,7 @@ impl BlockImage {
     /// [`create_verified`](Self::create_verified) or
     /// [`merge_verified`](Self::merge_verified).
     pub fn root_hash(&self) -> Result<RootHash> {
-        let path = WideArg::path(&self.path);
+        let path = WideArg::path(&self.path)?;
         let mut hash = RootHash::default();
         let (mut sealed, mut hash_size) = (0, 0);
         let (mut signature_size, mut header_size) = (0, 0);
@@ -336,7 +332,7 @@ fn check_hash_size(size: u64) -> Result<()> {
 
 /// Ends the changes to the verified images in `path`, and writes their hash.
 pub(super) fn seal(path: &Path) -> Result<()> {
-    let path_arg = WideArg::path(path);
+    let path_arg = WideArg::path(path)?;
     let mut hash = RootHash::default();
     let (mut hash_size, mut header_size) = (0, 0);
     // SAFETY: the path lives across the call, and the outputs are valid.
@@ -349,6 +345,6 @@ pub(super) fn seal(path: &Path) -> Result<()> {
             hash.as_mut_ptr(),
         )
     }?)
-    .map_err(|error| error.set_detail(format!("could not seal {}", path.display())))?;
+    .map_err(|error| error.context(format_args!("could not seal {}", path.display())))?;
     check_hash_size(hash_size)
 }

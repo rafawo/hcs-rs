@@ -8,8 +8,7 @@
 
 //! HCN calls with the documents of [`crate::netschema`].
 
-use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
-use winerror_rs::{Error, HResult, Result, codes};
+use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
 
 use super::{Endpoint, LoadBalancer, Namespace, Network};
@@ -27,7 +26,7 @@ fn is_not_found(error: &Error) -> bool {
     [
         codes::HCN_E_NETWORK_NOT_FOUND,
         codes::HCN_E_ENDPOINT_NOT_FOUND,
-        HResult::from_win32(ERROR_NOT_FOUND),
+        codes::ERROR_NOT_FOUND,
     ]
     .contains(&error.code())
 }

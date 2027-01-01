@@ -13,8 +13,7 @@ use core::future::poll_fn;
 use core::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Foundation::ERROR_NOT_FOUND;
-use winerror_rs::{HResult, Result, codes};
+use winerror_rs::{Result, codes};
 
 use crate::computecore::{PipeReader, PipeWriter, Process, ProcessInfo, block_on, block_on_until};
 use crate::error::io_error;
@@ -324,11 +323,9 @@ impl Collect {
 /// A request to a process that has already exited is fine. While it exits, HCS
 /// may find neither the process nor its input.
 fn exiting(result: Result<()>) -> Result<()> {
-    let not_found = HResult::from_win32(ERROR_NOT_FOUND);
+    let gone = [codes::HCS_E_PROCESS_ALREADY_STOPPED, codes::ERROR_NOT_FOUND];
     match result {
-        Err(error) if [codes::HCS_E_PROCESS_ALREADY_STOPPED, not_found].contains(&error.code()) => {
-            Ok(())
-        }
+        Err(error) if gone.contains(&error.code()) => Ok(()),
         result => result,
     }
 }

@@ -43,15 +43,15 @@ use std::path::Path;
 use std::rc::Rc;
 
 use windows_sys::Wdk::System::OfflineRegistry::ORHKEY;
-use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, WIN32_ERROR};
+use windows_sys::Win32::Foundation::WIN32_ERROR;
 use windows_sys::core::PCWSTR;
-use winerror_rs::{Error, HResult, Result};
+use winerror_rs::{Error, Result, codes};
 
 use super::import::{ImportedLayer, Staging, io_error};
 use super::unpack::{NewFile, Output, Target, unpack};
 use crate::cimfs::{BlockImage, FileMetadata, ImageWriter, MountedImage, system_time};
 use crate::dll::{Dll, dll_functions};
-use crate::error::{check_win32, invalid};
+use crate::error::{check_win32, invalid, is_not_found};
 use crate::ffi::WideArg;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
@@ -82,7 +82,7 @@ struct Hive(ORHKEY);
 
 impl Hive {
     fn open(path: &Path) -> Result<Self> {
-        let path_arg = WideArg::path(path);
+        let path_arg = WideArg::path(path)?;
         let mut hive = core::ptr::null_mut();
         // SAFETY: the path lives across the call and `hive` is a valid output.
         let code = unsafe { OROpenHive(path_arg.as_ptr(), &mut hive) }?;
@@ -103,7 +103,7 @@ impl Hive {
     }
 
     fn save(&self, path: &Path) -> Result<()> {
-        let path_arg = WideArg::path(path);
+        let path_arg = WideArg::path(path)?;
         // SAFETY: the hive is open and the path lives across the call.
         let code = unsafe { ORSaveHive(self.0, path_arg.as_ptr(), 10, 0) }?;
         check_win32(code, || {
@@ -210,13 +210,7 @@ impl Target for CimLayer<'_> {
             Parent::Forked { .. } => {}
         }
         match self.image.borrow_mut().remove(&name) {
-            Err(error)
-                if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND]
-                    .map(HResult::from_win32)
-                    .contains(&error.code()) =>
-            {
-                Ok(())
-            }
+            Err(error) if is_not_found(&error) => Ok(()),
             result => result,
         }
     }
@@ -237,7 +231,7 @@ fn copy_hive(images: &[MountedImage], name: &str, to: &Path) -> Result<()> {
         }
     }
     Err(Error::with_detail(
-        HResult::from_win32(ERROR_FILE_NOT_FOUND),
+        codes::ERROR_FILE_NOT_FOUND,
         format!("no parent layer has {name}"),
     ))
 }

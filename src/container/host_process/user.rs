@@ -37,7 +37,9 @@ pub(super) struct Account {
 }
 
 fn is_local_group(name: &str) -> bool {
-    let name = WideArg::new(name);
+    let Ok(name) = WideArg::new(name) else {
+        return false;
+    };
     let mut information = core::ptr::null_mut();
     // SAFETY: the name lives across the call, and the output is valid.
     let code =
@@ -50,8 +52,8 @@ fn is_local_group(name: &str) -> bool {
 }
 
 fn log_on(name: &str, domain: &str, password: Option<&str>, kind: u32) -> Result<OwnedHandle> {
-    let (name_arg, domain_arg) = (WideArg::new(name), WideArg::new(domain));
-    let password = WideArg::optional(password);
+    let (name_arg, domain_arg) = (WideArg::new(name)?, WideArg::new(domain)?);
+    let password = WideArg::optional(password)?;
     let mut token = core::ptr::null_mut();
     // SAFETY: the strings live across the call, and the output is valid.
     let done = unsafe {
@@ -66,7 +68,7 @@ fn log_on(name: &str, domain: &str, password: Option<&str>, kind: u32) -> Result
     };
     if done == 0 {
         let error = Error::from_last_error();
-        return Err(error.set_detail(format!("could not log on as {domain}\\{name}")));
+        return Err(error.context(format_args!("could not log on as {domain}\\{name}")));
     }
     // SAFETY: the call returned a new handle, which nothing else owns.
     Ok(unsafe { OwnedHandle::from_raw_handle(token) })
@@ -129,7 +131,7 @@ impl Account {
         let member = LOCALGROUP_MEMBERS_INFO_3 {
             lgrmi3_domainandname: name_wide.as_mut_ptr(),
         };
-        let group_arg = WideArg::new(group);
+        let group_arg = WideArg::new(group)?;
         // SAFETY: level 3 takes a `LOCALGROUP_MEMBERS_INFO_3`, whose string
         // lives across the call.
         let code = unsafe {
@@ -170,7 +172,7 @@ impl Account {
         let Some(name) = self.temporary.take() else {
             return Ok(());
         };
-        let name_arg = WideArg::new(&name);
+        let name_arg = WideArg::new(&name)?;
         // SAFETY: the name lives across the call.
         let code = unsafe { NetUserDel(core::ptr::null(), name_arg.as_ptr()) };
         check_win32(code, || format!("could not delete the user {name}"))

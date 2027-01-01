@@ -13,19 +13,19 @@ use core::ffi::c_void;
 use core::ptr;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::Authorization::{
     ACCESS_MODE, ConvertStringSidToSidW, EXPLICIT_ACCESS_W, GRANT_ACCESS, GetNamedSecurityInfoW,
     NO_MULTIPLE_TRUSTEE, REVOKE_ACCESS, SE_FILE_OBJECT, SetEntriesInAclW, SetNamedSecurityInfoW,
     TRUSTEE_IS_SID, TRUSTEE_IS_WELL_KNOWN_GROUP, TRUSTEE_W,
 };
 use windows_sys::Win32::Security::{
-    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE, PSID,
+    ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use winerror_rs::Result;
+use winutils_rs::mem::LocalMem;
 use winutils_rs::wide;
 
 use crate::error::check_win32;
@@ -53,19 +53,6 @@ impl VmAccess {
     }
 }
 
-/// Frees a `LocalAlloc` pointer on drop.
-struct Local<T>(*mut T);
-
-impl<T> Drop for Local<T> {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: the pointer came from a function that allocates with
-            // LocalAlloc, and is freed once.
-            unsafe { LocalFree(self.0.cast()) };
-        }
-    }
-}
-
 /// Lets every VM open `path` with `access`: adds an allow entry for the
 /// Virtual Machines group to its DACL. For a folder, the entry is inherited
 /// by everything in it.
@@ -85,10 +72,10 @@ pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
 
 /// The DACL of `path`, which points into the descriptor that comes with it.
 /// It is null if `path` has none.
-fn dacl(path: &Path) -> Result<(*mut ACL, Local<c_void>)> {
-    let name = WideArg::path(path);
+fn dacl(path: &Path) -> Result<(*mut ACL, LocalMem<c_void>)> {
+    let name = WideArg::path(path)?;
     let mut dacl = ptr::null_mut();
-    let mut descriptor = Local(ptr::null_mut());
+    let mut descriptor = LocalMem::<c_void>::null();
     // SAFETY: the name is NUL-terminated; the out pointers are valid.
     let code = unsafe {
         GetNamedSecurityInfoW(
@@ -99,7 +86,7 @@ fn dacl(path: &Path) -> Result<(*mut ACL, Local<c_void>)> {
             ptr::null_mut(),
             &mut dacl,
             ptr::null_mut(),
-            &mut descriptor.0,
+            descriptor.as_out_ptr(),
         )
     };
     check_win32(code, || {
@@ -110,7 +97,7 @@ fn dacl(path: &Path) -> Result<(*mut ACL, Local<c_void>)> {
 
 /// Gives `path` a DACL, which must be valid, or none if it is null.
 fn set_dacl(path: &Path, dacl: *const ACL) -> Result<()> {
-    let name = WideArg::path(path);
+    let name = WideArg::path(path)?;
     // SAFETY: the name is NUL-terminated, and the caller has the DACL.
     let code = unsafe {
         SetNamedSecurityInfoW(
@@ -130,10 +117,9 @@ fn set_dacl(path: &Path, dacl: *const ACL) -> Result<()> {
 
 fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
     let sid_text = wide::to_wide(VM_GROUP_SID);
-    let mut sid: PSID = ptr::null_mut();
+    let mut sid = LocalMem::<c_void>::null();
     // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
-    check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) })?;
-    let sid = Local(sid);
+    check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), sid.as_out_ptr()) })?;
 
     let _changing = lock_access_lists();
     let (dacl, _descriptor) = dacl(path)?;
@@ -155,18 +141,17 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
             MultipleTrusteeOperation: NO_MULTIPLE_TRUSTEE,
             TrusteeForm: TRUSTEE_IS_SID,
             TrusteeType: TRUSTEE_IS_WELL_KNOWN_GROUP,
-            ptstrName: sid.0.cast(),
+            ptstrName: sid.as_ptr().cast(),
         },
     };
-    let mut new_dacl: *mut ACL = ptr::null_mut();
+    let mut new_dacl = LocalMem::<ACL>::null();
     // SAFETY: one entry whose SID lives across the call; `dacl` is the
     // object's current DACL.
-    let code = unsafe { SetEntriesInAclW(1, &entry, dacl, &mut new_dacl) };
+    let code = unsafe { SetEntriesInAclW(1, &entry, dacl, new_dacl.as_out_ptr()) };
     check_win32(code, || {
         format!("could not build the ACL of {}", path.display())
     })?;
-    let new_dacl = Local(new_dacl);
-    set_dacl(path, new_dacl.0)
+    set_dacl(path, new_dacl.as_ptr())
 }
 
 #[cfg(test)]

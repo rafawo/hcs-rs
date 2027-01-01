@@ -156,20 +156,16 @@ pub fn import_layer<P: AsRef<Path>>(
         imported.has_utility_vm = target.has_utility_vm();
         target.finish_staging()?;
         computestorage::import_layer(layer, &staging.path, &parent_data)
-            .map_err(|error| add_context(error, "HcsImportLayer failed"))?;
+            .map_err(|error| error.context("HcsImportLayer failed"))?;
         target.finish_layer()?;
         Ok(imported)
     })
     .map_err(|error| {
-        if error.detail().is_some() {
-            error
-        } else {
-            error.set_detail(format!(
-                "could not import {} on top of {}",
-                layer.display(),
-                topmost.as_ref().display()
-            ))
-        }
+        error.context(format_args!(
+            "could not import {} on top of {}",
+            layer.display(),
+            topmost.as_ref().display()
+        ))
     })?;
     if imported.has_utility_vm {
         storage::prepare_utility_vm_image(
@@ -178,15 +174,6 @@ pub fn import_layer<P: AsRef<Path>>(
         )?;
     }
     Ok(imported)
-}
-
-/// Adds `context` before the error's detail.
-pub(super) fn add_context(error: Error, context: &str) -> Error {
-    let detail = match error.detail() {
-        Some(detail) => format!("{context}: {detail}"),
-        None => context.to_owned(),
-    };
-    error.set_detail(detail)
 }
 
 /// A temporary folder next to a layer, in the format `HcsImportLayer` and

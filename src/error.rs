@@ -13,7 +13,9 @@
 use std::fmt::Display;
 use std::io;
 
-use winerror_rs::{Error, HResult, codes};
+#[cfg(windows)]
+use windows_sys::Win32::Foundation::{ERROR_MR_MID_NOT_FOUND, NTSTATUS, RtlNtStatusToDosError};
+use winerror_rs::{Error, HResult, Result, codes};
 
 /// The caller passed something that can't work.
 pub(crate) fn invalid(detail: impl Into<String>) -> Error {
@@ -25,18 +27,58 @@ pub(crate) fn unexpected(detail: impl Into<String>) -> Error {
     Error::with_detail(codes::E_UNEXPECTED, detail.into())
 }
 
+/// Whether a file, or the folder that it would be in, doesn't exist.
+pub(crate) fn is_not_found(error: &Error) -> bool {
+    [codes::ERROR_FILE_NOT_FOUND, codes::ERROR_PATH_NOT_FOUND].contains(&error.code())
+}
+
 /// Says what failed with `error`, such as the path of the file.
 pub(crate) fn io_error(error: io::Error, what: impl Display) -> Error {
-    // The alternate form has the detail of an `Error` inside.
-    let detail = format!("{what}: {error:#}");
-    Error::from(error).set_detail(detail)
+    Error::from(error).context(what)
 }
 
 /// The result of a function that returns a Win32 error code. `what` says what
 /// failed.
-pub(crate) fn check_win32(code: u32, what: impl FnOnce() -> String) -> winerror_rs::Result<()> {
+pub(crate) fn check_win32(code: u32, what: impl FnOnce() -> String) -> Result<()> {
     match code {
         0 => Ok(()),
         code => Err(Error::with_detail(HResult::from_win32(code), what())),
+    }
+}
+
+/// The result of a function that returns an `NTSTATUS`. `what` says what
+/// failed. The error has the code that a Win32 function would give, as callers
+/// of this crate don't know which of the two it used.
+#[cfg(windows)]
+pub(crate) fn check_nt(status: NTSTATUS, what: impl FnOnce() -> String) -> Result<()> {
+    if status >= 0 {
+        return Ok(());
+    }
+    // SAFETY: the function only converts a number.
+    let code = match unsafe { RtlNtStatusToDosError(status) } {
+        // No Win32 error stands for it.
+        ERROR_MR_MID_NOT_FOUND => HResult::from_nt(status),
+        code => HResult::from_win32(code),
+    };
+    Err(Error::with_detail(code, what()))
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use windows_sys::Win32::Foundation::{STATUS_NO_SUCH_FILE, STATUS_OBJECT_NAME_NOT_FOUND};
+
+    use super::*;
+
+    #[test]
+    fn native_errors_get_the_code_of_win32() {
+        check_nt(0, || unreachable!()).unwrap();
+        for status in [STATUS_OBJECT_NAME_NOT_FOUND, STATUS_NO_SUCH_FILE] {
+            let error = check_nt(status, || "could not open it".to_owned()).unwrap_err();
+            assert_eq!(error.code(), codes::ERROR_FILE_NOT_FOUND);
+            assert_eq!(error.detail(), Some("could not open it"));
+        }
+        // A number that no status has.
+        let error = check_nt(0xC0DE_0001_u32 as i32, String::new).unwrap_err();
+        assert_eq!(error.code().as_u32(), 0xD0DE_0001);
     }
 }

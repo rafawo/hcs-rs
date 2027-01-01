@@ -67,11 +67,12 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use serde_json::{Value, json};
 use virtdisk_rs::VirtualDisk;
 use windows_sys::Win32::Security::Cryptography::{BCRYPT_SHA256_ALG_HANDLE, BCryptHash};
-use winerror_rs::{HResult, Result};
+use winerror_rs::Result;
 
 use super::{Guest, HV_SOCKET_ACCESS, SCSI_CONTROLLER, UtilityVm, UtilityVmBuilder};
 use super::{default_topology, enable_compartments};
 use crate::Guid;
+use crate::error::check_nt;
 use crate::json::host_path;
 use crate::schema::hvsocket::{HvSocketServiceConfig, HvSocketSystemConfig};
 use crate::schema::virtual_machines::resources::storage::{
@@ -201,9 +202,7 @@ fn sha256(data: &[u8]) -> Result<[u8; 32]> {
             digest.len() as u32,
         )
     };
-    if status < 0 {
-        return Err(HResult::from_nt(status).into());
-    }
+    check_nt(status, || "could not hash the data".to_owned())?;
     Ok(digest)
 }
 

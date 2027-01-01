@@ -41,7 +41,7 @@ pub struct Error {
 }
 ```
 
-- `HResult` keeps every value. Well-known codes are associated constants (`HResult::HCS_E_SYSTEM_NOT_FOUND`), not enum variants, so adding a code is never a breaking change.
+- `HResult` keeps every value. Well-known codes are constants (`codes::HCS_E_SYSTEM_NOT_FOUND`), not enum variants, so adding a code is never a breaking change.
 - `HResult::from_win32` follows `HRESULT_FROM_WIN32`: values that are already HRESULT-shaped (`<= 0` as `i32`) pass through. This matters for `ERROR_HV_*` and `ERROR_VMCOMPUTE_*`, which windows-sys types as `WIN32_ERROR` but which already carry HRESULT values.
 - `Error` implements `std::error::Error`, `Display` with the system message (`FormatMessageW`), and converts to and from `std::io::Error`.
 - `detail` carries the API's own explanation. In hcs-rs that is the result document, so a failed `HcsCreateComputeSystem` reports which JSON field was wrong.
@@ -70,6 +70,6 @@ A throwaway slice of each crate was built on windows-sys plus winerror-rs and ru
 ## Consequences
 
 - Every crate's next release is a breaking one (hcs-rs 0.10, virtdisk-rs 3.0, vmsavedstatedump_rs 0.3, winutils-rs 0.3). Changelogs need a migration section.
-- Matching on specific failures changes from enum variants to constant comparisons (`if e.code() == HResult::HCS_E_SYSTEM_NOT_FOUND`).
+- Matching on specific failures changes from enum variants to constant comparisons (`if e.code() == codes::HCS_E_SYSTEM_NOT_FOUND`).
 - Builds no longer need the Windows SDK, and docs.rs can build every crate.
 - The crates depend on windows-sys's release cadence, but only as an implementation detail.

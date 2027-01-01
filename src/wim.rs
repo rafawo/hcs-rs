@@ -171,7 +171,7 @@ pub struct WimFile {
 
 impl WimFile {
     fn open_with(path: &Path, access: u32, disposition: u32, compression: u32) -> Result<Self> {
-        let path_arg = WideArg::path(path);
+        let path_arg = WideArg::path(path)?;
         // SAFETY: the path lives across the call, and the result is optional.
         let handle = unsafe {
             WIMCreateFile(
@@ -184,9 +184,12 @@ impl WimFile {
             )
         }?;
         let wim = WimHandle::new(handle).map_err(|error| {
-            error.set_detail(format!("could not open the WIM file {}", path.display()))
+            error.context(format_args!(
+                "could not open the WIM file {}",
+                path.display()
+            ))
         })?;
-        let temporary = WideArg::path(&std::env::temp_dir());
+        let temporary = WideArg::path(&std::env::temp_dir())?;
         // SAFETY: the file is open and the path lives across the call.
         check_bool(unsafe { WIMSetTemporaryPath(wim.0, temporary.as_ptr()) }?)?;
         Ok(Self { wim })
@@ -233,7 +236,7 @@ impl WimFile {
         // SAFETY: the file is open.
         let handle = unsafe { WIMLoadImage(self.wim.0, index) }?;
         WimHandle::new(handle)
-            .map_err(|error| error.set_detail(format!("could not load image {index}")))
+            .map_err(|error| error.context(format_args!("could not load image {index}")))
     }
 
     /// Runs `work`, which reports to `progress`.
@@ -284,13 +287,13 @@ impl WimFile {
         mut progress: impl FnMut(u32) -> ControlFlow<()> + Send,
     ) -> Result<()> {
         let image = self.load(index)?;
-        let target_arg = WideArg::path(target);
+        let target_arg = WideArg::path(target)?;
         self.with_progress(&mut progress, || {
             // SAFETY: the image is open and the path lives across the call.
             check_bool(unsafe { WIMApplyImage(image.0, target_arg.as_ptr(), 0) }?)
         })
         .map_err(|error| {
-            error.set_detail(format!(
+            error.context(format_args!(
                 "could not apply image {index} to {}",
                 target.display()
             ))
@@ -310,13 +313,13 @@ impl WimFile {
         source: &Path,
         mut progress: impl FnMut(u32) -> ControlFlow<()> + Send,
     ) -> Result<()> {
-        let source_arg = WideArg::path(source);
+        let source_arg = WideArg::path(source)?;
         self.with_progress(&mut progress, || {
             // SAFETY: the file is open and the path lives across the call.
             let image = unsafe { WIMCaptureImage(self.wim.0, source_arg.as_ptr(), 0) }?;
             WimHandle::new(image).map(drop)
         })
-        .map_err(|error| error.set_detail(format!("could not capture {}", source.display())))
+        .map_err(|error| error.context(format_args!("could not capture {}", source.display())))
     }
 
     /// Makes the image `index`, from 1, of a Windows installation bootable as

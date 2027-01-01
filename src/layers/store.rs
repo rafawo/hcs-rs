@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Storage::FileSystem::{LOCKFILE_EXCLUSIVE_LOCK, LockFileEx};
 use windows_sys::Win32::System::IO::OVERLAPPED;
-use winerror_rs::{Error, Result};
+use winerror_rs::{Error, Result, codes};
 
 use super::decompressed;
 use super::hash::{Hashed, Sha256};
@@ -260,7 +260,7 @@ impl LayerStore {
             .find(|other| other.parent.as_deref() == Some(layer.chain_id()));
         if let Some(child) = child {
             return Err(Error::with_detail(
-                winerror_rs::HResult::from_win32(ERROR_BUSY),
+                codes::ERROR_BUSY,
                 format!("layer {} is on top of it", child.chain_id),
             ));
         }
@@ -423,13 +423,8 @@ impl StoredLayer {
     }
 }
 
-const ERROR_BUSY: u32 = windows_sys::Win32::Foundation::ERROR_BUSY;
-
 fn corrupt(detail: String) -> Error {
-    Error::with_detail(
-        winerror_rs::HResult::from_win32(windows_sys::Win32::Foundation::ERROR_FILE_CORRUPT),
-        detail,
-    )
+    Error::with_detail(codes::ERROR_FILE_CORRUPT, detail)
 }
 
 fn remove_file(path: &Path) -> Result<()> {

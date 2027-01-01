@@ -80,7 +80,7 @@ macro_rules! options_call {
         ///
         /// Starts the call on `operation` and returns without waiting.
         pub fn $name_with(&self, operation: &Operation, options: Option<&str>) -> Result<()> {
-            let options = WideArg::optional(options);
+            let options = WideArg::optional(options)?;
             // SAFETY: both handles are open and `options` is null or
             // NUL-terminated.
             operation.run(|operation| unsafe {
@@ -133,8 +133,8 @@ impl ComputeSystem {
     /// Starts creating a compute system on `operation`. The handle is
     /// usable once the operation completes.
     pub fn create_with(operation: &Operation, id: &str, configuration: &str) -> Result<Self> {
-        let id = WideArg::new(id);
-        let configuration = WideArg::new(configuration);
+        let id = WideArg::new(id)?;
+        let configuration = WideArg::new(configuration)?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: the strings are NUL-terminated, the operation is open, a
         // null security descriptor means the default one, and `handle`
@@ -181,9 +181,9 @@ impl ComputeSystem {
         id: &str,
         configuration: &str,
     ) -> Result<Self> {
-        let namespace = WideArg::new(namespace);
-        let id = WideArg::new(id);
-        let configuration = WideArg::new(configuration);
+        let namespace = WideArg::new(namespace)?;
+        let id = WideArg::new(id)?;
+        let configuration = WideArg::new(configuration)?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: as in `create_with`; null options mean the defaults.
         operation.run(|operation| unsafe {
@@ -201,7 +201,7 @@ impl ComputeSystem {
 
     /// Opens the existing compute system `id`.
     pub fn open(id: &str) -> Result<Self> {
-        let id = WideArg::new(id);
+        let id = WideArg::new(id)?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: `id` is NUL-terminated and `handle` receives the handle.
         check(unsafe { ffi::HcsOpenComputeSystem(id.as_ptr(), GENERIC_ALL, &mut handle) }?)?;
@@ -211,8 +211,8 @@ impl ComputeSystem {
     /// Opens the existing compute system `id` in the namespace `namespace`.
     /// Added in Windows Server 2022.
     pub fn open_in_namespace(namespace: &str, id: &str) -> Result<Self> {
-        let namespace = WideArg::new(namespace);
-        let id = WideArg::new(id);
+        let namespace = WideArg::new(namespace)?;
+        let id = WideArg::new(id)?;
         let mut handle = core::ptr::null_mut();
         // SAFETY: as in `open`.
         check(unsafe {
@@ -244,7 +244,7 @@ impl ComputeSystem {
     /// Starts listing the compute systems on `operation`; its result is the
     /// list.
     pub fn enumerate_with(operation: &Operation, query: Option<&str>) -> Result<()> {
-        let query = WideArg::new(query.unwrap_or("{}"));
+        let query = WideArg::new(query.unwrap_or("{}"))?;
         // SAFETY: `query` is NUL-terminated and the operation is open.
         operation
             .run(|operation| unsafe { ffi::HcsEnumerateComputeSystems(query.as_ptr(), operation) })
@@ -278,8 +278,8 @@ impl ComputeSystem {
         namespace: &str,
         query: Option<&str>,
     ) -> Result<()> {
-        let namespace = WideArg::new(namespace);
-        let query = WideArg::new(query.unwrap_or("{}"));
+        let namespace = WideArg::new(namespace)?;
+        let query = WideArg::new(query.unwrap_or("{}"))?;
         // SAFETY: the strings are NUL-terminated and the operation is open.
         operation.run(|operation| unsafe {
             ffi::HcsEnumerateComputeSystemsInNamespace(
@@ -421,7 +421,7 @@ impl ComputeSystem {
     /// Starts a property query on `operation`; its result is the
     /// `Properties` document.
     pub fn properties_with(&self, operation: &Operation, query: Option<&str>) -> Result<()> {
-        let query = WideArg::optional(query);
+        let query = WideArg::optional(query)?;
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
         operation.run(|operation| unsafe {
             ffi::HcsGetComputeSystemProperties(self.handle, operation, query.as_ptr())
@@ -452,7 +452,7 @@ impl ComputeSystem {
         configuration: &str,
         identity: Option<BorrowedHandle<'_>>,
     ) -> Result<()> {
-        let configuration = WideArg::new(configuration);
+        let configuration = WideArg::new(configuration)?;
         let identity = identity.map_or(core::ptr::null_mut(), |handle| handle.as_raw_handle());
         // SAFETY: the handles are open (or the identity is null) and the
         // configuration is NUL-terminated.
@@ -542,7 +542,7 @@ impl ComputeSystem {
     /// Starts creating a process on `operation`. Its pipes come from
     /// [`Operation::wait_with_process_info`] once it completes.
     pub fn create_process_with(&self, operation: &Operation, parameters: &str) -> Result<Process> {
-        let parameters = WideArg::new(parameters);
+        let parameters = WideArg::new(parameters)?;
         let mut process = core::ptr::null_mut();
         // SAFETY: both handles are open, the parameters are NUL-terminated,
         // a null security descriptor means the default, and `process`
