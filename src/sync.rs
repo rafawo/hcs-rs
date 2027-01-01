@@ -25,6 +25,14 @@ pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Keeps other threads from changing the access lists of files meanwhile.
+/// Windows reads a list and writes it back with the change, so of two changes to
+/// one file at the same time, one fails or gets lost.
+pub(crate) fn lock_access_lists() -> MutexGuard<'static, ()> {
+    static CHANGES: Mutex<()> = Mutex::new(());
+    lock(&CHANGES)
+}
+
 /// The live callbacks of one kind. Windows gets the key of a callback as its
 /// context, never a pointer, so a call that arrives after the callback was
 /// removed finds nothing and is ignored.

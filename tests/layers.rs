@@ -76,7 +76,7 @@ fn entry(
 fn import(
     name: &str,
     build: impl FnOnce(&mut tar::Builder<Vec<u8>>),
-) -> (PathBuf, hcs_rs::HcsResult<layers::ImportedLayer>) {
+) -> (PathBuf, hcs_rs::Result<layers::ImportedLayer>) {
     let mut builder = tar::Builder::new(Vec::new());
     build(&mut builder);
     let archive = builder.into_inner().unwrap();

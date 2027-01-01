@@ -66,7 +66,7 @@ enum Storage {
 /// [hcsshim](https://github.com/microsoft/hcsshim) does.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// use hcs_rs::cimfs::{BlockImage, FileMetadata, MountOptions};
 ///
 /// let base = BlockImage::file(r"C:\images\base.bcim", "base.cim");

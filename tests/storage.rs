@@ -16,6 +16,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use hcs_rs::computecore;
 use hcs_rs::schema::layer_management::LayerData;
 use hcs_rs::storage::{self, Sandbox, VmAccess};
 
@@ -56,6 +57,39 @@ fn grant_and_revoke_vm_group_access() {
         assert!(!revoked.contains("Virtual Machines:"), "{revoked}");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Windows makes the list with a change from the one without it.
+#[test]
+fn several_threads_change_the_access_to_one_file() {
+    let dir = temp_dir("acl-threads");
+    let file = dir.join("disk.vhdx");
+    std::fs::write(&file, b"not really a disk").unwrap();
+    let vms: Vec<_> = (0..16)
+        .map(|n| format!("6d0d9a8e-0000-4000-8000-{n:012}"))
+        .collect();
+    // The SIDs of these VMs start with the first group of their IDs.
+    let with_access = |list: &str| list.matches("S-1-5-83-1-1829608078-").count();
+
+    std::thread::scope(|scope| {
+        for vm in &vms {
+            scope.spawn(|| computecore::grant_vm_access(vm, &file).unwrap());
+        }
+        scope.spawn(|| storage::grant_vm_group_access(&file, VmAccess::Read).unwrap());
+    });
+    let granted = icacls(&file);
+    assert_eq!(with_access(&granted), vms.len(), "{granted}");
+    assert!(granted.contains("Virtual Machines:"), "{granted}");
+
+    std::thread::scope(|scope| {
+        for vm in &vms {
+            scope.spawn(|| computecore::revoke_vm_access(vm, &file).unwrap());
+        }
+    });
+    let revoked = icacls(&file);
+    assert_eq!(with_access(&revoked), 0, "{revoked}");
+    assert!(revoked.contains("Virtual Machines:"), "{revoked}");
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]

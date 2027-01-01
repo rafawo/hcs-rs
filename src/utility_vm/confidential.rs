@@ -28,7 +28,7 @@
 //! with a [`GuestListener`](crate::guest::GuestListener):
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //! use std::time::Duration;
 //!
@@ -46,7 +46,7 @@
 //! .create()?;
 //! let mut listener = GuestListener::bind(&vm)?;
 //! vm.start()?;
-//! let guest = listener.accept(Duration::from_secs(120))?;
+//! let guest = listener.accept(Some(Duration::from_secs(120)))?;
 //! // Before anything else.
 //! guest.set_security_policy(&policy)?;
 //! # Ok(())

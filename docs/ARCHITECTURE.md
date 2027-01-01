@@ -25,7 +25,7 @@ dll  ffi  handle  error  json  sync        shared by all, private except handle
 
 - **windows-sys never shows.** No public signature has one of its types. CI checks the documentation for them.
 - **`unsafe` stays at the call.** Each `unsafe` block has a `SAFETY` comment, which clippy checks, and safe code around it. The few unsafe public functions take raw handles or pointers.
-- **Blocking and async are one implementation.** Above `computecore`, the `*_async` form has the code, and the blocking one is `block_on` of it. In `computecore`, both wait for the same `Operation`. No runtime is needed: a callback of HCS or of the Windows thread pool wakes the task.
+- **Blocking and async are one implementation.** Above `computecore`, the `*_async` form has the code, and the blocking one is `block_on` of it. In `computecore`, both wait for the same `Operation`. No runtime is needed: a callback of HCS or of the Windows thread pool wakes the task. A blocking wait takes a timeout, as an `Option`. The async form has none, since runtimes have their own.
 - **Windows never gets a pointer to a callback.** It gets a key of a `sync::Registry`, so a call that comes late, after the callback was removed, does nothing.
 - **Things that stop or undo on drop** also have a method that does it and returns errors, such as `close`.
 - **What the crate picks, the caller can pick.** Every automatic choice, such as the place of a disk in a VM, has a method or parameter to make it.
@@ -41,7 +41,7 @@ The code has comments where Windows is surprising. These concern more than one p
 - HCS never calls back about an operation whose handle is closed, although the call goes on. So a change to a VM happens even if its future is dropped, and `utility_vm::resources` notes how to take one back before it asks for it.
 - HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
 - Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process` escapes them.
-- A Linux guest wants a disk unplugged by its agent before HCS detaches it.
+- A Linux guest finds new disks in its own time, and doesn't always notice that one is gone. So before HCS detaches a disk, `utility_vm::resources` lets the guest's agent wait for it and then unplug it.
 - The agent of a Linux guest reports a process's exit only after the host has closed its end of the output pipes. `PipeReader` closes when it reads the end.
 - The agent of a Windows guest only finds disks on the first SCSI controller.
 - The tar crate ends a PAX record at its first newline, also in the middle of a file capability. It only writes archives here, and `layers::archive` reads them.

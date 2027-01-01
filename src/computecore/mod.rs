@@ -10,7 +10,7 @@
 //! [computecore API](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview).
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use hcs_rs::computecore::{self, ComputeSystem};
 //!
 //! println!("{}", computecore::service_properties(None)?);
@@ -56,7 +56,11 @@ pub(crate) use future::{block_on, block_on_until};
 pub use operation::{Operation, OperationType, ProcessInfo, ResourceType};
 pub use pipe::{PipeReader, PipeWriter};
 pub use process::Process;
-pub use service::*;
+pub use service::{
+    create_empty_guest_state_file, create_empty_runtime_state_file, grant_vm_access,
+    grant_vm_group_access, modify_service_settings, processor_compatibility_from_saved_state,
+    revoke_vm_access, revoke_vm_group_access, service_properties, submit_wer_report,
+};
 pub use system::ComputeSystem;
 
 pub use crate::handle::{Borrowed, RawHcsHandle};

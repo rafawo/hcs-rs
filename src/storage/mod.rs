@@ -25,13 +25,13 @@
 //! [computestorage reference](https://learn.microsoft.com/virtualization/api/hcs/reference/apioverview#layer-storage-apis).
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //!
 //! use hcs_rs::schema::common::resources::{Layer, PathType};
 //! use hcs_rs::schema::layer_management::LayerData;
 //! use hcs_rs::storage::{self, Sandbox};
-//! use winutils_rs::guid::Guid;
+//! use hcs_rs::Guid;
 //!
 //! // Once, after importing a base layer.
 //! let base = Path::new(r"C:\layers\nanoserver");

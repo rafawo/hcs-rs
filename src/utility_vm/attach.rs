@@ -29,7 +29,7 @@ impl UtilityVm {
     /// disk, a Linux layer, or any other.
     ///
     /// ```no_run
-    /// # fn main() -> winerror_rs::Result<()> {
+    /// # fn main() -> hcs_rs::Result<()> {
     /// # fn vm() -> hcs_rs::utility_vm::UtilityVm { todo!() }
     /// use std::path::Path;
     ///

@@ -10,7 +10,7 @@
 //! their own, which is Hyper-V isolation.
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! # fn layers() -> hcs_rs::schema::layer_management::LayerData { todo!() }
 //! use std::path::Path;
 //!
@@ -522,8 +522,13 @@ impl UtilityVm {
 
     /// Changes the memory of the running VM, in MiB.
     pub fn set_memory_mb(&self, size: u64) -> Result<()> {
+        block_on(self.set_memory_mb_async(size))
+    }
+
+    /// Changes the memory as [`set_memory_mb`](Self::set_memory_mb) does.
+    pub async fn set_memory_mb_async(&self, size: u64) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Memory/SizeInMB";
-        block_on(system::update(self.system(), path, &size))
+        system::update(self.system(), path, &size).await
     }
 
     /// Changes the processor limits of the running VM. Needs Windows build
@@ -533,8 +538,14 @@ impl UtilityVm {
     /// tests refuses it. The request is the one that
     /// [hcsshim](https://github.com/microsoft/hcsshim) makes.
     pub fn set_processor_limits(&self, limits: &ProcessorLimits) -> Result<()> {
+        block_on(self.set_processor_limits_async(limits))
+    }
+
+    /// Changes the limits as
+    /// [`set_processor_limits`](Self::set_processor_limits) does.
+    pub async fn set_processor_limits_async(&self, limits: &ProcessorLimits) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Processor/Limits";
-        block_on(system::update(self.system(), path, limits))
+        system::update(self.system(), path, limits).await
     }
 
     /// Moves the running VM to the processors of `group`, or to no group.
@@ -543,12 +554,17 @@ impl UtilityVm {
     /// nothing limits it. If joining fails, it is in no group.
     /// **Not tested**, see [`CpuGroup`].
     pub fn set_cpu_group(&self, group: Option<&CpuGroup>) -> Result<()> {
+        block_on(self.set_cpu_group_async(group))
+    }
+
+    /// Moves the VM as [`set_cpu_group`](Self::set_cpu_group) does.
+    pub async fn set_cpu_group_async(&self, group: Option<&CpuGroup>) -> Result<()> {
         let path = "VirtualMachine/ComputeTopology/Processor/CpuGroup";
         // The ID with only zeros is no group.
         let ids = [Some(Guid::default()), group.map(CpuGroup::id)];
         for id in ids.into_iter().flatten() {
             let group = processors::CpuGroup { id: Some(id) };
-            block_on(system::update(self.system(), path, &group))?;
+            system::update(self.system(), path, &group).await?;
         }
         Ok(())
     }
@@ -579,5 +595,12 @@ impl UtilityVm {
     pub fn close(self) -> Result<()> {
         self.terminate()?;
         self.wait(Some(CLOSE_TIMEOUT)).map(drop)
+    }
+
+    /// Stops the VM as [`close`](Self::close) does, but waits for it as long
+    /// as it takes.
+    pub async fn close_async(self) -> Result<()> {
+        self.terminate_async().await?;
+        self.wait_async().await.map(drop)
     }
 }

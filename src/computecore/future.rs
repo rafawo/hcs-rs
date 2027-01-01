@@ -30,7 +30,7 @@ use crate::sync::{Promise, Wait};
 /// the common calls; use this for any other call that takes an operation:
 ///
 /// ```no_run
-/// # async fn example() -> winerror_rs::Result<()> {
+/// # async fn example() -> hcs_rs::Result<()> {
 /// use hcs_rs::computecore::{ComputeSystem, OperationFuture};
 ///
 /// let system = ComputeSystem::open("my-vm")?;

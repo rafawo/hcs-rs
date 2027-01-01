@@ -610,7 +610,7 @@ fn talks_to_the_agent_without_hcs() {
         .unwrap();
     let mut listener = GuestListener::bind(&vm).unwrap();
     vm.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("{guest:?}");
 
     let output = guest
@@ -716,7 +716,7 @@ fn talks_to_the_agent_without_hcs() {
         .read_to_end(&mut rest)
         .unwrap();
     assert!(rest.is_empty());
-    container.wait(TIMEOUT).unwrap();
+    container.wait(Some(TIMEOUT)).unwrap();
     assert!(!init.wait_timeout(TIMEOUT).unwrap().unwrap().success());
     guest.delete_container_state(&name).unwrap();
 
@@ -760,7 +760,7 @@ fn talks_to_a_windows_agent_without_hcs() {
         .unwrap();
     let mut listener = GuestListener::bind(&vm).unwrap();
     vm.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("{guest:?}");
     let output = guest
         .command("cmd")
@@ -810,7 +810,7 @@ fn gives_the_agent_a_security_policy() {
     let log = Log::default();
     let mut listener = GuestListener::bind_with_log(&vm, log.clone()).unwrap();
     vm.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
 
     // hcsshim's agent only knows Rego if it is built with it.
     let rego = SecurityPolicy::new(b"package policy").unwrap();
@@ -879,7 +879,7 @@ fn saves_and_restores_a_linux_vm() {
     let vm = describe("saved").create().unwrap();
     let mut listener = GuestListener::bind(&vm).unwrap();
     vm.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("booted in {:?}", booting.elapsed());
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
@@ -890,7 +890,7 @@ fn saves_and_restores_a_linux_vm() {
     vm.resume().unwrap();
     // The connection doesn't outlast the pause.
     drop((counter, guest));
-    let guest = listener.accept_again(TIMEOUT).unwrap();
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
     let after = count(&guest);
     println!("paused: {before} to {after}");
     // It would have counted to 30 more.
@@ -914,7 +914,7 @@ fn saves_and_restores_a_linux_vm() {
         let mut listener = GuestListener::bind(&vm).unwrap();
         vm.start().unwrap();
         println!("{name} runs after {:?}", restoring.elapsed());
-        let guest = listener.accept_again(TIMEOUT).unwrap();
+        let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
         println!("{name} answers after {:?}", restoring.elapsed());
         let marker = guest.command("cat").arg("/marker").output().unwrap();
         assert_eq!(text(&marker.stdout), "was here");
@@ -945,7 +945,7 @@ fn clones_a_linux_vm() {
     let template = describe("template").create().unwrap();
     let mut listener = GuestListener::bind(&template).unwrap();
     template.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
     let before = count(&guest);
@@ -962,7 +962,7 @@ fn clones_a_linux_vm() {
             let mut listener = GuestListener::bind(&vm).unwrap();
             vm.start().unwrap();
             println!("{name} runs after {:?}", cloning.elapsed());
-            let guest = listener.accept_again(TIMEOUT).unwrap();
+            let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
             println!("{name} answers after {:?}", cloning.elapsed());
             (name, vm, guest)
         })
@@ -1073,7 +1073,7 @@ fn migrates_a_running_vm() {
     let source = describe("source").create().unwrap();
     let mut listener = GuestListener::bind(&source).unwrap();
     source.start().unwrap();
-    let guest = listener.accept(TIMEOUT).unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
     let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
     std::thread::sleep(Duration::from_secs(1));
     let before = count(&guest);
@@ -1105,7 +1105,7 @@ fn migrates_a_running_vm() {
     source.close().unwrap();
 
     // The same programs still run.
-    let guest = listener.accept_again(TIMEOUT).unwrap();
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
     let output = guest.command("cat").arg("/marker").output().unwrap();
     assert_eq!(text(&output.stdout), "was here");
     let after = count(&guest);

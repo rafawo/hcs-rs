@@ -28,7 +28,7 @@ container.start()?;
 let output = container.command("cmd").args(["/c", "ver"]).output()?;
 println!("{}", String::from_utf8_lossy(&output.stdout));
 container.close()?;
-# Ok::<(), winerror_rs::Error>(())
+# Ok::<(), hcs_rs::Error>(())
 ```
 
 Or call HCS directly, which needs no feature. This watches for a container to stop:
@@ -43,7 +43,7 @@ system.set_callback(EventOptions::empty(), |event| {
     }
 })?;
 system.shutdown(None)?;
-# Ok::<(), winerror_rs::Error>(())
+# Ok::<(), hcs_rs::Error>(())
 ```
 
 The [documentation](https://docs.rs/hcs-rs) of each module has more.
@@ -103,7 +103,7 @@ Awaiting HCS calls needs neither `async` nor `tokio`: every call that takes time
 ## Good to know
 
 - **Handles** close on drop. Each handle type can also give up its handle (`into_raw`), take over one (`from_raw`), lend it (`as_raw`), or be a `Borrowed` view of a handle that someone else owns (`borrow_raw`).
-- **Errors** are [`winerror_rs::Error`](https://docs.rs/winerror-rs), with the `HRESULT`, its message, and the document in which HCS or HCN says what was wrong.
+- **Errors** are [`hcs_rs::Error`](https://docs.rs/winerror-rs), with the `HRESULT`, its message, and the document in which HCS or HCN says what was wrong.
 - **The DLLs** are loaded at run time, so a program that uses hcs-rs starts on any Windows. A function that the running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`.
 - **What the crate picks** for you, such as the place of a disk in a VM or the ID of a volume, you can choose instead.
 - **Rights:** nearly every call needs an administrator, or a member of the Hyper-V Administrators group for what only concerns VMs.
@@ -144,7 +144,7 @@ The crate is rewritten: safe types instead of thin wrappers, current dependencie
 Breaking changes:
 
 - Edition 2024. The minimum Rust version is 1.85.
-- Errors are `winerror_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `winerror_rs::codes`.
+- Errors are `hcs_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `hcs_rs::Result` replaces `HcsResult`. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `hcs_rs::codes`.
 - The features `19h1`, `bindings` and `utilities` are gone. Schema 2.2 is always there, and its fields that were required are `Option`. The C declarations are private.
 - `computecore` has owned types, closures for callbacks, and `&str`, `Path` and `String` for parameters and results.
 

@@ -13,6 +13,7 @@ use std::path::Path;
 use winerror_rs::Result;
 
 use super::ffi::{self, LocalString, WideArg, check, check_with_document};
+use crate::sync::lock_access_lists;
 
 /// The HCS service's properties, as a `ServiceProperties` document. `query`
 /// is a `ServicePropertyQuery` document, such as
@@ -63,6 +64,7 @@ pub fn create_empty_runtime_state_file(path: &Path) -> Result<()> {
 pub fn grant_vm_access(vm_id: &str, path: &Path) -> Result<()> {
     let vm_id = WideArg::new(vm_id);
     let path = WideArg::path(path);
+    let _changing = lock_access_lists();
     // SAFETY: the strings are NUL-terminated.
     check(unsafe { ffi::HcsGrantVmAccess(vm_id.as_ptr(), path.as_ptr()) }?)
 }
@@ -71,6 +73,7 @@ pub fn grant_vm_access(vm_id: &str, path: &Path) -> Result<()> {
 pub fn revoke_vm_access(vm_id: &str, path: &Path) -> Result<()> {
     let vm_id = WideArg::new(vm_id);
     let path = WideArg::path(path);
+    let _changing = lock_access_lists();
     // SAFETY: the strings are NUL-terminated.
     check(unsafe { ffi::HcsRevokeVmAccess(vm_id.as_ptr(), path.as_ptr()) }?)
 }
@@ -79,6 +82,7 @@ pub fn revoke_vm_access(vm_id: &str, path: &Path) -> Result<()> {
 /// access list. Added in Windows Server 2022.
 pub fn grant_vm_group_access(path: &Path) -> Result<()> {
     let path = WideArg::path(path);
+    let _changing = lock_access_lists();
     // SAFETY: `path` is NUL-terminated.
     check(unsafe { ffi::HcsGrantVmGroupAccess(path.as_ptr()) }?)
 }
@@ -86,6 +90,7 @@ pub fn grant_vm_group_access(path: &Path) -> Result<()> {
 /// Undoes [`grant_vm_group_access`]. Added in Windows Server 2022.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     let path = WideArg::path(path);
+    let _changing = lock_access_lists();
     // SAFETY: `path` is NUL-terminated.
     check(unsafe { ffi::HcsRevokeVmGroupAccess(path.as_ptr()) }?)
 }

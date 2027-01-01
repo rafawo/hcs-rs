@@ -116,12 +116,13 @@ fn awaited_call_reports_the_error() {
     assert_eq!(start.unwrap_err().code(), codes::E_ACCESSDENIED);
 }
 
+fn send<T: Send>(value: T) -> T {
+    value
+}
+
 /// Multithreaded runtimes move futures between threads.
 #[test]
 fn futures_are_send() {
-    fn send<T: Send>(value: T) -> T {
-        value
-    }
     #[allow(dead_code)]
     async fn all(system: &ComputeSystem, process: &Process) {
         drop(send(system.start_async(None)));
@@ -132,6 +133,34 @@ fn futures_are_send() {
         drop(send(process.wait_for_exit_async()));
     }
     drop(send(ComputeSystem::create_async("id", "{}")));
+}
+
+/// As above, for those that are made of many. This only has to compile.
+#[cfg(feature = "guest")]
+#[allow(dead_code)]
+async fn larger_futures_are_send(
+    vm: hcs_rs::utility_vm::UtilityVm,
+    container: hcs_rs::container::Container,
+    linux: hcs_rs::container::LinuxContainer,
+    sandbox: hcs_rs::storage::Sandbox,
+    mut listener: hcs_rs::guest::GuestListener,
+) {
+    use hcs_rs::container::{Container, LinuxContainer};
+    let (path, layers) = (std::path::Path::new(""), Default::default());
+    drop(send(vm.disk(path).attach_async()));
+    drop(send(vm.share(path).attach_async()));
+    drop(send(vm.network(hcs_rs::Guid::default()).attach_async()));
+    drop(send(vm.command("").output_async()));
+    drop(send(vm.save_async(path)));
+    let windows = Container::builder("");
+    drop(send(windows.create_in_async(&vm, &sandbox, &layers)));
+    let builder = LinuxContainer::builder("");
+    drop(send(builder.create_in_async(&vm, path, &[path])));
+    drop(send(linux.command("").status_async()));
+    drop(send(listener.accept_async()));
+    drop(send(container.close_async()));
+    drop(send(linux.close_async()));
+    drop(send(vm.close_async()));
 }
 
 #[test]

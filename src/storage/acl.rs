@@ -30,6 +30,7 @@ use winutils_rs::wide;
 
 use crate::error::check_win32;
 use crate::ffi::{WideArg, check_bool};
+use crate::sync::lock_access_lists;
 
 /// The well-known SID of the Virtual Machines group.
 pub(crate) const VM_GROUP_SID: &str = "S-1-5-83-0";
@@ -134,6 +135,7 @@ fn update(path: &Path, mode: ACCESS_MODE, mask: u32) -> Result<()> {
     check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), &mut sid) })?;
     let sid = Local(sid);
 
+    let _changing = lock_access_lists();
     let (dacl, _descriptor) = dacl(path)?;
     if dacl.is_null() {
         // Everyone has access, and only an entry would take it from them.

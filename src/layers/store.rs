@@ -45,7 +45,7 @@ use crate::storage::{self, Sandbox};
 /// once it is complete and its content matched its diff ID.
 ///
 /// ```no_run
-/// # fn main() -> winerror_rs::Result<()> {
+/// # fn main() -> hcs_rs::Result<()> {
 /// # let (diff_ids, archives): (Vec<String>, Vec<std::fs::File>) = Default::default();
 /// use std::path::Path;
 ///

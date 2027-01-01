@@ -14,7 +14,7 @@
 //! from one:
 //!
 //! ```no_run
-//! # fn main() -> winerror_rs::Result<()> {
+//! # fn main() -> hcs_rs::Result<()> {
 //! use std::path::Path;
 //!
 //! use hcs_rs::storage;
