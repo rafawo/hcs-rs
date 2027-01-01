@@ -405,9 +405,14 @@ fn closed() -> io::Error {
 /// bytes once every write end is closed and all data was read. This end is
 /// closed then too.
 ///
-/// Data that arrived but wasn't read yet is lost on drop. A process that goes on
-/// writing then fails or stops, so call [`discard`](Self::discard) if the rest
-/// doesn't matter.
+/// Data that arrived but wasn't read yet is lost on drop.
+///
+/// Read the output of a process to its end, or call [`discard`](Self::discard)
+/// if the rest doesn't matter. A process stops while its pipe is full, which a
+/// few KiB do, and HCS doesn't tell it that the pipe was closed, so it stops for
+/// good then. In a VM, HCS can't report its exit either, nor end its container,
+/// and nobody else gets an answer from the VM's agent after that, until the rest
+/// is read or the VM is closed.
 pub struct PipeReader {
     end: End,
     /// The part of the buffer that was read but not returned yet.
@@ -415,6 +420,7 @@ pub struct PipeReader {
     filled: usize,
     /// Whether the end was read.
     ended: bool,
+    discard_on_drop: bool,
 }
 
 impl PipeReader {
@@ -424,7 +430,14 @@ impl PipeReader {
             start: 0,
             filled: 0,
             ended: false,
+            discard_on_drop: false,
         }
+    }
+
+    /// Lets a drop do what [`discard`](Self::discard) does.
+    #[cfg(feature = "containers")]
+    pub(crate) fn discard_on_drop(&mut self) {
+        self.discard_on_drop = true;
     }
 
     /// Takes the data that is ready, or waits for more.
@@ -491,8 +504,15 @@ impl PipeReader {
 
 impl Drop for PipeReader {
     fn drop(&mut self) {
-        if let End::Bound(request) = &self.end {
-            request.cancel();
+        match &self.end {
+            End::Closed => {}
+            _ if self.discard_on_drop => {
+                // What was read and not returned yet is thrown away too.
+                let end = core::mem::replace(&mut self.end, End::Closed);
+                Self::new(end).discard();
+            }
+            End::Bound(request) => request.cancel(),
+            _ => {}
         }
     }
 }
@@ -707,8 +727,10 @@ impl PipeReader {
     ///
     /// Use it when a process may write more than matters, such as after it said
     /// that it is ready. If nobody reads its output, the process stops as soon
-    /// as the pipe is full, and if the reader is dropped, writing fails.
+    /// as the pipe is full.
     pub fn discard(mut self) {
+        // It is done after an error.
+        self.discard_on_drop = false;
         detach(poll_fn(move |context| {
             let mut buffer = [0; 4096];
             while let Ok(1..) = ready!(self.poll_read_into(context, &mut buffer)) {}
@@ -747,13 +769,6 @@ impl PipeWriter {
             data = &data[len..];
         }
         poll_fn(|context| self.poll_written(context)).await
-    }
-
-    /// Finishes as [`finish`](Self::finish) does, in the background, and
-    /// whether or not the other end wants the data.
-    #[cfg(feature = "guest")]
-    pub(crate) fn finish_detached(mut self) {
-        detach(poll_fn(move |context| self.poll_finish(context).map(drop)));
     }
 
     /// The handle, if nothing was written yet. Otherwise the writer is given

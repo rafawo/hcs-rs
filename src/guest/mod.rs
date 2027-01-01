@@ -66,7 +66,7 @@ use winutils_rs::wide;
 use self::bridge::{Bridge, Call, Exit, KIND_MASK, VM};
 use crate::computecore::{ComputeSystem, block_on, block_on_until};
 use crate::container::system::stopping;
-use crate::container::{Child, Command};
+use crate::container::{Child, Command, Runner, oci};
 use crate::error::{check_nt, invalid, unexpected};
 use crate::json::{from_json, from_value, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
@@ -82,7 +82,7 @@ use crate::sync::race;
 use crate::utility_vm::confidential::{SecurityPolicy, fragment_request};
 use crate::utility_vm::{Guest, UtilityVm};
 
-pub(crate) use process::GuestProcess;
+pub(crate) use process::{GuestProcess, Pipes};
 
 /// The port that a Linux guest's agent connects to.
 const LINUX_PORT: u32 = 0x4000_0000;
@@ -534,11 +534,10 @@ impl GuestConnection {
     /// Prepares to run `program` in the VM itself, as
     /// [`UtilityVm::command`] does.
     pub fn command(&self, program: &str) -> Command<'_> {
+        let runner = Runner::Agent(self, VM);
         match self.inner.os {
-            Guest::Windows => {
-                Command::in_guest(self, VM, program, false).user(r"NT AUTHORITY\SYSTEM")
-            }
-            Guest::Linux => Command::in_guest(self, VM, program, true),
+            Guest::Windows => Command::windows_on(runner, program).user(r"NT AUTHORITY\SYSTEM"),
+            Guest::Linux => Command::linux_on(runner, program),
         }
     }
 
@@ -641,7 +640,11 @@ impl GuestConnection {
     ) -> Result<GuestContainer> {
         let request = json!({ "ContainerConfig": document.to_string() });
         self.inner.bridge.call(Call::CREATE, id, request).await?;
-        self.open_container(id)
+        let mut container = self.open_container(id)?;
+        if let Some(process) = document.pointer("/OciSpecification/process") {
+            container.process = process.clone();
+        }
+        Ok(container)
     }
 
     /// A container that is already in the VM. This doesn't check that it
@@ -654,6 +657,7 @@ impl GuestConnection {
         Ok(GuestContainer {
             guest: self.clone(),
             id: id.to_owned(),
+            process: oci::process(),
             exit: self.inner.bridge.container_exit(id)?,
         })
     }
@@ -694,7 +698,7 @@ impl GuestConnection {
     /// stop it. It has no pipes.
     pub fn open_process(&self, id: u32) -> Result<Child> {
         let process = GuestProcess::open(&self.inner, VM, id)?;
-        Ok(Child::from_guest(process, None, None, None))
+        Ok(Child::from_guest(process, Pipes::default()))
     }
 
     /// Closes the connection, also for its clones, as dropping all of them
@@ -715,11 +719,22 @@ impl Inner {
 
 /// A container in a VM, through its [`GuestConnection`]. Dropping it doesn't
 /// stop it.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct GuestContainer {
     guest: GuestConnection,
     id: String,
+    /// How a Linux container's first process is described, as far as it is known.
+    process: Value,
     exit: Exit,
+}
+
+impl fmt::Debug for GuestContainer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Not the process's environment, which often has secrets.
+        f.debug_struct("GuestContainer")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
 }
 
 impl GuestContainer {
@@ -755,15 +770,21 @@ impl GuestContainer {
     /// The process that a Linux container's document describes. Start it
     /// before any other.
     pub fn init(&self) -> Command<'_> {
-        Command::linux_init_in_guest(&self.guest, &self.id)
+        Command::init_on(Runner::Agent(&self.guest, &self.id), &self.process)
     }
 
-    /// Prepares to run `program` in the container. In a Linux container it
-    /// gets only the environment that is set on the command.
+    /// Prepares to run `program` in the container.
+    ///
+    /// In a Linux container it starts as the first process does, with the same
+    /// user, capabilities, environment and folder. That is only known of a
+    /// container that [`create_container`](GuestConnection::create_container)
+    /// returned. In any other one it runs as root in `/`, as
+    /// [`Command::in_linux_container`] describes.
     pub fn command(&self, program: &str) -> Command<'_> {
+        let runner = Runner::Agent(&self.guest, &self.id);
         match self.guest.inner.os {
-            Guest::Windows => Command::in_guest(&self.guest, &self.id, program, false),
-            Guest::Linux => Command::in_guest_container(&self.guest, &self.id, program),
+            Guest::Windows => Command::windows_on(runner, program),
+            Guest::Linux => Command::exec_on(runner, program, self.process.clone()),
         }
     }
 
@@ -830,11 +851,8 @@ impl GuestContainer {
     ///
     /// Linux's agent reports the exit only once the piped output of the
     /// [`init`](Self::init) process was read to its end. Keep reading it, or
-    /// call [`discard`](crate::computecore::PipeReader::discard). If the pipes are
-    /// dropped instead, the process stops when it writes more, and only
-    /// [`delete_container_state`](GuestConnection::delete_container_state) is
-    /// sure to end that. It reports no exit of a container whose `init` process
-    /// was never started, even after [`terminate`](Self::terminate).
+    /// drop it. It reports no exit of a container whose `init` process was never
+    /// started, even after [`terminate`](Self::terminate).
     pub fn wait(&self, timeout: Option<Duration>) -> Result<()> {
         wait_for(self.wait_async(), timeout, "the container still runs")
     }
@@ -848,6 +866,6 @@ impl GuestContainer {
     /// it. It has no pipes.
     pub fn open_process(&self, id: u32) -> Result<Child> {
         let process = GuestProcess::open(&self.guest.inner, &self.id, id)?;
-        Ok(Child::from_guest(process, None, None, None))
+        Ok(Child::from_guest(process, Pipes::default()))
     }
 }

@@ -130,7 +130,9 @@ pub struct Storage {
     #[serde(rename = "Path")]
     pub path: String,
 
-    /// Limits on how fast the container reads and writes.
+    /// Limits on how fast the container reads and writes. Windows Server 2022
+    /// and 2025 take them for a process-isolated container, but don't apply
+    /// them, and don't create a container in a VM that has them.
     #[serde(rename = "QoS", skip_serializing_if = "is_default")]
     pub qos: Option<schema::common::resources::StorageQoS>,
 

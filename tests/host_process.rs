@@ -13,13 +13,15 @@
 mod common;
 #[path = "common/nano.rs"]
 mod nano;
+#[path = "common/writes.rs"]
+mod writes;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use common::temp_dir;
+use common::{run_as_the_system_account, temp_dir};
 use hcs_rs::container::{
     Container, HostProcessContainer, HostProcessContainerBuilder, Output, Stdio,
 };
@@ -138,11 +140,11 @@ fn shows_files_where_the_host_has_none() {
     std::fs::write(folder.join("file.txt"), "from a volume").unwrap();
     let builder = HostProcessContainer::builder()
         .root(r"C:\hcs-rs-root\")
-        .map_directory(mounted.path(), r"C:\hcs-rs-volume", true)
-        .map_directory(&folder, r"C:\hcs-rs-folder", true)
-        .map_directory(&file, r"C:\hcs-rs-file.txt", true)
-        .map_directory(&shared, r"C:\hcs-rs-shared\", false)
-        .map_directory(&shared, r"C:\hcs-rs-read-only", true);
+        .map_path(mounted.path(), r"C:\hcs-rs-volume", true)
+        .map_path(&folder, r"C:\hcs-rs-folder", true)
+        .map_path(&file, r"C:\hcs-rs-file.txt", true)
+        .map_path(&shared, r"C:\hcs-rs-shared\", false)
+        .map_path(&shared, r"C:\hcs-rs-read-only", true);
     let container = builder.create(mounted).unwrap();
     for (path, expected) in [
         (r"C:\hcs-rs-root\folder\file.txt", "from a volume"),
@@ -168,7 +170,7 @@ fn shows_files_where_the_host_has_none() {
     let (dir, mounted) = mount("host-files");
     let below = file.join(r"sub\folder");
     let builder = HostProcessContainer::builder();
-    let builder = builder.map_directory(&shared, below.to_str().unwrap(), false);
+    let builder = builder.map_path(&shared, below.to_str().unwrap(), false);
     let error = builder.create(mounted).unwrap_err();
     let parent = below.parent().unwrap().to_str().unwrap();
     assert!(error.detail().unwrap().contains(parent), "{error:?}");
@@ -354,8 +356,7 @@ fn limits_what_runs() {
     let builder = HostProcessContainer::builder()
         .memory_mb(200)
         .processor_count(1)
-        .processor_affinity(&[(0, 0b1)])
-        .storage_limits(5000, 0);
+        .processor_affinity(&[(0, 0b1)]);
     let container = builder.create(mounted).unwrap();
     let assert_gets = |processors: &str, memory: bool| {
         let output = container.command("print").args(PRINT).output().unwrap();
@@ -373,6 +374,20 @@ fn limits_what_runs() {
     assert_gets("0b10", false);
     container.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn limits_storage() {
+    let time = |bytes| {
+        let (dir, mounted) = mount_with_print("host-storage");
+        let builder = HostProcessContainer::builder().storage_limits(0, bytes);
+        let container = builder.create(mounted).unwrap();
+        let output = container.command("print").args(writes::WRITE).output();
+        container.close().unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        writes::time(&output.unwrap())
+    };
+    writes::check(time(1 << 20), &[time(0)]);
 }
 
 #[test]
@@ -482,45 +497,9 @@ fn gives_a_console() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// Runs the test below as the system account, through a scheduled task.
 #[test]
 fn does_what_needs_the_system_account() {
-    let dir = temp_dir("host-system");
-    let (script, log, done) = (dir.join("run.cmd"), dir.join("log"), dir.join("done"));
-    let folder = std::env::current_dir().unwrap();
-    let program = std::env::current_exe().unwrap();
-    let lines = format!(
-        "@echo off\r\n\
-         cd /d \"{}\"\r\n\
-         \"{}\" --exact as_the_system_account --ignored --nocapture > \"{}\" 2>&1\r\n\
-         > \"{done}.tmp\" echo %errorlevel%\r\n\
-         move \"{done}.tmp\" \"{done}\"\r\n",
-        folder.display(),
-        program.display(),
-        log.display(),
-        done = done.display()
-    );
-    std::fs::write(&script, lines).unwrap();
-    let task = format!("hcs-rs-test-{}", std::process::id());
-    let schtasks = |args: &[&str]| {
-        let output = Command::new("schtasks").args(args).output().unwrap();
-        println!("schtasks {args:?}: {output:?}");
-        output.status.success()
-    };
-    let run = format!("\"{}\"", script.display());
-    assert!(schtasks(&[
-        "/create", "/f", "/tn", &task, "/ru", "SYSTEM", "/sc", "once", "/st", "00:00", "/tr", &run,
-    ]));
-    let started = schtasks(&["/run", "/tn", &task]);
-    let deadline = Instant::now() + Duration::from_secs(300);
-    while started && !done.exists() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(200));
-    }
-    let code = std::fs::read_to_string(&done);
-    println!("{}", text(&std::fs::read(&log).unwrap_or_default()));
-    schtasks(&["/delete", "/f", "/tn", &task]);
-    assert_eq!(code.unwrap().trim(), "0");
-    std::fs::remove_dir_all(&dir).unwrap();
+    run_as_the_system_account("as_the_system_account");
 }
 
 #[test]

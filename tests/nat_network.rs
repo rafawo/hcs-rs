@@ -152,7 +152,7 @@ fn the_host_reaches_a_container() {
     let mounted = sandbox.mount(&top.layer_data().unwrap()).unwrap();
     let id = format!("hcs-rs-test-port-mapping-{}", std::process::id());
     let container = Container::builder(&id)
-        .map_directory(&program, r"C:\test", true)
+        .map_path(&program, r"C:\test", true)
         .network_namespace(nat.namespace)
         .create(mounted)
         .unwrap();

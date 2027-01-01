@@ -11,7 +11,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use serde_json::{Value, json};
+use serde_json::json;
 use winerror_rs::{Error, Result, codes};
 
 use super::resources::{guest_request, read_only_share};
@@ -60,9 +60,15 @@ impl UtilityVmBuilder {
 /// [`UtilityVm::assign_device`]. The VM gives it back when this is dropped,
 /// or with [`remove`](Self::remove), which returns errors.
 ///
+/// A Linux container in the VM doesn't get the device's files. Add them to
+/// `linux.devices` and `linux.resources.devices` with
+/// [`LinuxContainerBuilder::configure`].
+///
 /// **Not tested:** the machines that run this crate's tests have no device
 /// to assign. This follows what
 /// [hcsshim](https://github.com/microsoft/hcsshim) does.
+///
+/// [`LinuxContainerBuilder::configure`]: crate::container::LinuxContainerBuilder::configure
 ///
 /// ```no_run
 /// # fn main() -> hcs_rs::Result<()> {
@@ -236,11 +242,6 @@ impl UtilityVm {
             _resources: resources,
         })
     }
-}
-
-/// How a Linux container's OCI specification names an assigned device.
-pub(crate) fn oci_device(device: &AssignedDevice) -> Value {
-    json!({ "id": device.id, "idType": "vpci-instance-id" })
 }
 
 #[cfg(test)]

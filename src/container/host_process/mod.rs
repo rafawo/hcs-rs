@@ -112,7 +112,8 @@ impl HostProcessContainerBuilder {
     }
 
     /// Keeps the processes on some of the host's processors: a processor
-    /// group and a mask of the processors in it, for each group.
+    /// group and a mask of the processors in it, for each group. No mask can
+    /// be 0. Before Windows Server 2022, only group 0 is possible.
     pub fn processor_affinity(mut self, processors: &[(u16, u64)]) -> Self {
         self.affinity = processors.to_vec();
         self
@@ -129,7 +130,7 @@ impl HostProcessContainerBuilder {
     /// `C:\data`, to the container's processes. It hides what the host has
     /// there. The folders above `container` are made on the host if they don't
     /// exist, and stay.
-    pub fn map_directory(mut self, host: &Path, container: &str, read_only: bool) -> Self {
+    pub fn map_path(mut self, host: &Path, container: &str, read_only: bool) -> Self {
         let container = container.trim_end_matches('\\').to_owned();
         self.directories
             .push((host.to_owned(), container, read_only));

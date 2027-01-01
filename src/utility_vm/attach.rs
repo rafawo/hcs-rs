@@ -74,11 +74,13 @@ impl UtilityVm {
 
     /// Connects the VM to the endpoints in an HCN
     /// [`Namespace`](crate::computenetwork::Namespace), for the containers
-    /// that name it.
+    /// that name it. In a Linux VM, the first container gets them for good.
+    /// For another one, detach them and attach them again.
     pub fn network(&self, namespace: Guid) -> NetworkBuilder<'_> {
         NetworkBuilder {
             vm: self,
             namespace,
+            guest_namespace: None,
             adapters: HashMap::new(),
         }
     }
@@ -314,6 +316,7 @@ impl ShareBuilder<'_> {
 pub struct NetworkBuilder<'a> {
     vm: &'a UtilityVm,
     namespace: Guid,
+    guest_namespace: Option<Guid>,
     adapters: HashMap<Guid, Guid>,
 }
 
@@ -322,6 +325,14 @@ impl NetworkBuilder<'_> {
     /// namespace.
     pub fn adapter(mut self, endpoint: Guid, id: Guid) -> Self {
         self.adapters.insert(endpoint, id);
+        self
+    }
+
+    /// The ID that the namespace has in a Linux VM, where each ID works for one
+    /// container only. A program that has the VM's agent create a container
+    /// needs it for `windows.network.networkNamespace` in its document.
+    pub fn guest_namespace(mut self, id: Guid) -> Self {
+        self.guest_namespace = Some(id);
         self
     }
 
@@ -334,7 +345,7 @@ impl NetworkBuilder<'_> {
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
         resources
-            .attach_network(&self.namespace, &self.adapters)
+            .attach_network(&self.namespace, self.guest_namespace, &self.adapters)
             .await?;
         Ok(AttachedDevice::new(resources))
     }

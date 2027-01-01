@@ -29,30 +29,54 @@ use crate::utility_vm::Guest;
 
 impl Resources {
     /// Adds an HCN namespace and an adapter for each endpoint in it, unless
-    /// another container already did.
-    pub(crate) async fn network(&mut self, namespace: &str) -> Result<()> {
+    /// another container already did. Returns the namespace's ID in the guest.
+    pub(crate) async fn network(&mut self, namespace: &str) -> Result<String> {
         let id: Guid = namespace
             .parse()
             .map_err(|_| invalid(format!("{namespace:?} is not a namespace ID")))?;
-        if !self.start_sharing(&Key::Namespace(id)).await {
-            return Ok(());
+        let key = Key::Namespace(id);
+        if self.start_sharing(&key).await {
+            self.add_network(&id, None, &HashMap::new()).await?;
         }
-        self.add_network(&id, &HashMap::new()).await
+        match self.machine.guest {
+            Guest::Windows => self.shared_path(&key),
+            Guest::Linux => self.machine.sharing.take_path(&key).ok_or_else(|| {
+                invalid(format!(
+                    "another container got the adapters for {key}, which only one in a Linux VM can"
+                ))
+            }),
+        }
     }
 
-    /// Adds a namespace as [`network`](Self::network) does, for the caller.
-    /// `adapters` has the adapter IDs that they chose, by endpoint.
+    /// Adds a namespace as [`network`](Self::network) does, for the caller, who
+    /// can choose its ID in the guest. `adapters` has the adapter IDs that they
+    /// chose, by endpoint.
     pub(in crate::utility_vm) async fn attach_network(
         &mut self,
         namespace: &Guid,
+        id_in_guest: Option<Guid>,
         adapters: &HashMap<Guid, Guid>,
     ) -> Result<()> {
         self.start_attaching(&Key::Namespace(*namespace)).await?;
-        self.add_network(namespace, adapters).await
+        self.add_network(namespace, id_in_guest, adapters).await
     }
 
-    async fn add_network(&mut self, id: &Guid, adapters: &HashMap<Guid, Guid>) -> Result<()> {
+    async fn add_network(
+        &mut self,
+        id: &Guid,
+        id_in_guest: Option<Guid>,
+        adapters: &HashMap<Guid, Guid>,
+    ) -> Result<()> {
         let first = self.undo.len();
+        let id_in_guest = match (self.machine.guest, id_in_guest) {
+            // The agent gives an ID to one container for good, and the next one
+            // may need the same namespace.
+            (Guest::Linux, id) => id.map_or_else(Guid::new, Ok)?,
+            (Guest::Windows, None) => *id,
+            (Guest::Windows, Some(_)) => {
+                return Err(invalid("a namespace has the same ID in a Windows VM"));
+            }
+        };
         let namespace = computenetwork::Namespace::open(*id)?.document()?;
         if self.machine.guest == Guest::Windows {
             let settings = to_value(&namespace);
@@ -73,7 +97,7 @@ impl Resources {
             match self.machine.guest {
                 Guest::Windows => self.windows_adapter(&adapter, &endpoint).await?,
                 Guest::Linux => {
-                    let settings = linux_adapter(id, &adapter, &endpoint);
+                    let settings = linux_adapter(&id_in_guest, &adapter, &endpoint);
                     let network = ModifyResourceType::Network;
                     self.adapter(
                         &adapter,
@@ -85,7 +109,8 @@ impl Resources {
                 }
             }
         }
-        self.finish_sharing(&Key::Namespace(*id), first, None);
+        let id_in_guest = Some(id_in_guest.to_string());
+        self.finish_sharing(&Key::Namespace(*id), first, id_in_guest);
         Ok(())
     }
 

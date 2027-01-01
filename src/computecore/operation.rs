@@ -125,15 +125,15 @@ pub struct ProcessInfo {
     /// The process ID inside the compute system.
     pub process_id: u32,
     /// The write end of the process's standard input, if it was requested
-    /// with `CreateStdInPipe`. HCS has a handle to it too, so closing this one
-    /// doesn't end the process's input:
-    /// [`Process::close_stdin`](super::Process::close_stdin) does.
+    /// with `CreateStdInPipe`. HCS has a handle to it too: to end the
+    /// process's input, close this one, and call
+    /// [`Process::close_stdin`](super::Process::close_stdin) for the other.
     pub stdin: Option<PipeWriter>,
     /// The read end of the process's standard output, if it was requested
-    /// with `CreateStdOutPipe`.
+    /// with `CreateStdOutPipe`. Don't close it early: [`PipeReader`] says why.
     pub stdout: Option<PipeReader>,
     /// The read end of the process's standard error, if it was requested
-    /// with `CreateStdErrPipe`.
+    /// with `CreateStdErrPipe`. Don't close it early either.
     pub stderr: Option<PipeReader>,
 }
 

@@ -9,103 +9,100 @@
 //! [`Command`]: running a process in a container.
 
 use core::fmt;
-use std::collections::BTreeMap;
+use core::pin::Pin;
+use core::task::{Context, Poll, ready};
+use std::sync::Arc;
 
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
-use super::child::{Child, ExitStatus, Output};
-use super::linux;
-use crate::computecore::{ComputeSystem, block_on};
+use super::child::{Child, ExitStatus, Output, Place};
+use super::oci;
+use crate::computecore::{ComputeSystem, PipeReader, block_on, drop_on_pool};
 #[cfg(feature = "guest")]
 use crate::guest::{GuestConnection, GuestProcess};
+use crate::json::to_json;
 use crate::schema::process::ProcessParameters;
+use crate::sync::detach;
 
 /// What one of a process's standard streams is connected to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Default)]
+#[non_exhaustive]
 pub enum Stdio {
     /// Nothing: input is empty and output is discarded.
     #[default]
     Null,
-    /// A pipe in the [`Child`].
+    /// A pipe in the [`Child`]. Read an output to its end, or drop it: a program
+    /// stops while its pipe is full, and a container in a VM can't stop then.
     Piped,
 }
 
 /// What runs a [`Command`].
 #[derive(Clone)]
-enum Host<'a> {
-    System(&'a ComputeSystem),
+pub(crate) enum Runner<'a> {
+    /// HCS, in this compute system. Also the VM that this is or is in, if that is
+    /// known.
+    Hcs(&'a ComputeSystem, Option<&'a Arc<ComputeSystem>>),
     /// The agent in a VM, and the container's ID.
     #[cfg(feature = "guest")]
-    Guest(&'a GuestConnection, &'a str),
+    Agent(&'a GuestConnection, &'a str),
 }
 
-/// A process to run in a container, like [`std::process::Command`]. Create
-/// it with [`Container::command`](super::Container::command).
+/// What a [`Command`] starts, and so how it is described.
+#[derive(Clone)]
+enum Kind {
+    /// A Windows process, by a command line.
+    Windows,
+    /// A process of a Linux VM itself, by a list of arguments.
+    Linux,
+    /// The first process of a Linux container, by the container's document.
+    LinuxInit,
+    /// Another process in a Linux container, by the `process` of an OCI runtime
+    /// specification.
+    LinuxExec(Value),
+}
+
+/// A process to run in a container or a VM, like [`std::process::Command`].
+/// Create it with [`Container::command`](super::Container::command),
+/// [`LinuxContainer::command`](super::LinuxContainer::command) or
+/// [`UtilityVm::command`](crate::utility_vm::UtilityVm::command).
 ///
-/// The process sees only the environment of the container and what
-/// [`env`](Self::env) adds, and starts in `C:\`. A standard stream is
-/// [`Stdio::Null`] unless it is set, except in [`output`](Self::output).
+/// A Windows process sees only the environment of the container or VM and what
+/// [`env`](Self::env) adds, and starts in `C:\`. One in a Linux container starts
+/// as the container's first process did, with the same user, environment and
+/// folder. One in a Linux VM itself runs as root, starts in `/`, and has only a
+/// `PATH`.
+///
+/// A standard stream is [`Stdio::Null`] unless it is set, except in
+/// [`output`](Self::output).
 #[derive(Clone)]
 #[must_use = "a command does nothing until it is started"]
 pub struct Command<'a> {
-    host: Host<'a>,
+    runner: Runner<'a>,
+    kind: Kind,
     parameters: ProcessParameters,
-    /// Whether a Linux guest runs it.
-    #[cfg_attr(not(feature = "guest"), allow(dead_code))]
-    linux: bool,
-    /// What a process in a Linux container gets instead.
-    oci: Option<OciProcess>,
+    stdin: Stdio,
     /// `None` is the default of the method that starts it.
     stdout: Option<Stdio>,
     stderr: Option<Stdio>,
+    /// Which of these three need a pipe, also if nobody wants one.
+    needed: [bool; 3],
+    kill_on_drop: bool,
 }
 
 impl fmt::Debug for Command<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let parameters = &self.parameters;
+        let (program, folder): (&dyn fmt::Debug, &dyn fmt::Debug) = match &self.kind {
+            Kind::Windows => (&parameters.command_line, &parameters.working_directory),
+            Kind::LinuxExec(process) => (&process["args"], &process["cwd"]),
+            _ => (&parameters.command_args, &parameters.working_directory),
+        };
         // Not the environment, which often has secrets.
         f.debug_struct("Command")
-            .field("command_line", &self.parameters.command_line)
-            .field("working_directory", &self.parameters.working_directory)
+            .field("program", program)
+            .field("current_dir", folder)
             .finish_non_exhaustive()
-    }
-}
-
-/// How a process in a Linux container is described.
-#[derive(Debug, Clone)]
-enum OciProcess {
-    /// By the container's own document.
-    Init,
-    Exec {
-        /// The container's environment.
-        env: BTreeMap<String, String>,
-    },
-}
-
-impl OciProcess {
-    fn document(&self, parameters: &ProcessParameters) -> Option<Value> {
-        let Self::Exec { env } = self else {
-            return None;
-        };
-        let mut env = env.clone();
-        env.extend(
-            parameters
-                .environment
-                .iter()
-                .map(|(name, value)| (name.clone(), value.clone())),
-        );
-        let mut process = linux::process(
-            &parameters.command_args,
-            &env,
-            &parameters.working_directory,
-        );
-        if !parameters.user.is_empty() {
-            process["user"]["username"] = parameters.user.as_str().into();
-        }
-        if parameters.emulate_console {
-            linux::set_console(&mut process, parameters.console_size);
-        }
-        Some(process)
     }
 }
 
@@ -146,105 +143,78 @@ impl<'a> Command<'a> {
     /// Prepares to run `program` in any compute system that runs Windows
     /// processes.
     pub fn new(system: &'a ComputeSystem, program: &str) -> Self {
-        Self::windows_on(Host::System(system), program)
+        Self::windows_on(Runner::Hcs(system, None), program)
     }
 
-    fn windows_on(host: Host<'a>, program: &str) -> Self {
-        let mut parameters = ProcessParameters {
-            working_directory: r"C:\".to_owned(),
-            ..ProcessParameters::default()
-        };
-        push_arg(&mut parameters.command_line, program);
+    /// Prepares to run `program` in any compute system that is a Linux VM. It
+    /// runs in the VM itself, not in a container.
+    pub fn linux(system: &'a ComputeSystem, program: &str) -> Self {
+        Self::linux_on(Runner::Hcs(system, None), program)
+    }
+
+    /// Prepares to run `program` in any compute system that is a Linux
+    /// container, such as one that [`ComputeSystem::open`] found.
+    ///
+    /// Windows doesn't know how that container's first process was set up. So
+    /// this one runs as root, starts in `/`, and has a `PATH` and the
+    /// capabilities that Docker gives to containers.
+    /// [`configure_oci`](Self::configure_oci) changes that.
+    pub fn in_linux_container(system: &'a ComputeSystem, program: &str) -> Self {
+        Self::exec_on(Runner::Hcs(system, None), program, oci::process())
+    }
+
+    fn on(runner: Runner<'a>, kind: Kind) -> Self {
         Self {
-            host,
-            parameters,
-            linux: false,
-            oci: None,
-            stdout: None,
-            stderr: None,
-        }
-    }
-
-    /// A command for a Linux guest, which gets its arguments as a list.
-    pub(crate) fn linux(system: &'a ComputeSystem, program: &str) -> Self {
-        Self::linux_on(Host::System(system), program)
-    }
-
-    fn linux_on(host: Host<'a>, program: &str) -> Self {
-        Self {
-            host,
-            parameters: ProcessParameters {
-                command_args: vec![program.to_owned()],
-                working_directory: "/".to_owned(),
-                ..ProcessParameters::default()
-            },
-            linux: true,
-            oci: None,
-            stdout: None,
-            stderr: None,
-        }
-    }
-
-    /// A command in a Linux container, with the environment `env`.
-    pub(crate) fn in_linux_container(
-        system: &'a ComputeSystem,
-        program: &str,
-        env: BTreeMap<String, String>,
-    ) -> Self {
-        let mut command = Self::linux(system, program);
-        command.oci = Some(OciProcess::Exec { env });
-        command
-    }
-
-    /// The process that a Linux container's document already describes.
-    pub(crate) fn linux_init(system: &'a ComputeSystem) -> Self {
-        Self::init_on(Host::System(system))
-    }
-
-    fn init_on(host: Host<'a>) -> Self {
-        Self {
-            host,
+            runner,
+            kind,
             parameters: ProcessParameters::default(),
-            linux: true,
-            oci: Some(OciProcess::Init),
+            stdin: Stdio::Null,
             stdout: None,
             stderr: None,
+            needed: [false; 3],
+            kill_on_drop: false,
         }
     }
 
-    /// A command that the agent in a VM runs, in the container `id`.
-    #[cfg(feature = "guest")]
-    pub(crate) fn in_guest(
-        guest: &'a GuestConnection,
-        id: &'a str,
-        program: &str,
-        linux: bool,
-    ) -> Self {
-        let host = Host::Guest(guest, id);
-        if linux {
-            Self::linux_on(host, program)
-        } else {
-            Self::windows_on(host, program)
-        }
-    }
-
-    /// A command that a Linux VM's agent runs in a container.
-    #[cfg(feature = "guest")]
-    pub(crate) fn in_guest_container(
-        guest: &'a GuestConnection,
-        id: &'a str,
-        program: &str,
-    ) -> Self {
-        let mut command = Self::in_guest(guest, id, program, true);
-        let env = BTreeMap::new();
-        command.oci = Some(OciProcess::Exec { env });
+    pub(crate) fn windows_on(runner: Runner<'a>, program: &str) -> Self {
+        let mut command = Self::on(runner, Kind::Windows).current_dir(r"C:\");
+        push_arg(&mut command.parameters.command_line, program);
         command
     }
 
-    /// The process that a Linux container's document already describes.
-    #[cfg(feature = "guest")]
-    pub(crate) fn linux_init_in_guest(guest: &'a GuestConnection, id: &'a str) -> Self {
-        Self::init_on(Host::Guest(guest, id))
+    /// A process of a Linux VM itself.
+    pub(crate) fn linux_on(runner: Runner<'a>, program: &str) -> Self {
+        let mut command = Self::on(runner, Kind::Linux)
+            .current_dir("/")
+            // Otherwise it would have none, and a script would find nothing.
+            .env("PATH", oci::PATH)
+            .arg(program);
+        // Without them, the agent closes all three. The next files that the
+        // process opens take their numbers, and what it prints goes there.
+        command.needed = [true; 3];
+        command
+    }
+
+    /// The first process of a Linux container, which the container's document
+    /// describes as `process`.
+    pub(crate) fn init_on(runner: Runner<'a>, process: &Value) -> Self {
+        let mut command = Self::on(runner, Kind::LinuxInit);
+        command.parameters.emulate_console = process["terminal"] == true;
+        command.needs_output()
+    }
+
+    /// Another process in a Linux container, which starts as `first` did.
+    /// Without pipes, its streams are `/dev/null`.
+    pub(crate) fn exec_on(runner: Runner<'a>, program: &str, mut first: Value) -> Self {
+        first["args"] = json!([program]);
+        first["terminal"] = false.into();
+        Self::on(runner, Kind::LinuxExec(first))
+    }
+
+    /// For a process that fails when it writes to an output that isn't piped.
+    pub(crate) fn needs_output(mut self) -> Self {
+        self.needed = [false, true, true];
+        self
     }
 
     /// Adds an argument, quoted if needed.
@@ -252,10 +222,15 @@ impl<'a> Command<'a> {
     /// `cmd /c` doesn't parse its command the usual way; use
     /// [`raw_arg`](Self::raw_arg) for one with quotes.
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
-        if self.parameters.command_args.is_empty() {
-            push_arg(&mut self.parameters.command_line, arg.as_ref());
-        } else {
-            self.parameters.command_args.push(arg.as_ref().to_owned());
+        let arg = arg.as_ref();
+        match &mut self.kind {
+            Kind::Windows => push_arg(&mut self.parameters.command_line, arg),
+            Kind::LinuxExec(process) => {
+                if let Some(args) = process["args"].as_array_mut() {
+                    args.push(arg.into());
+                }
+            }
+            _ => self.parameters.command_args.push(arg.to_owned()),
         }
         self
     }
@@ -265,9 +240,10 @@ impl<'a> Command<'a> {
         args.into_iter().fold(self, Self::arg)
     }
 
-    /// Adds text to the command line as it is, after a space.
+    /// Adds text to the command line as it is, after a space. Linux has no
+    /// command line, so there this is [`arg`](Self::arg).
     pub fn raw_arg(mut self, text: &str) -> Self {
-        if !self.parameters.command_args.is_empty() {
+        if !matches!(self.kind, Kind::Windows) {
             return self.arg(text);
         }
         self.parameters.command_line.push(' ');
@@ -275,31 +251,51 @@ impl<'a> Command<'a> {
         self
     }
 
-    /// Sets an environment variable.
+    /// Sets an environment variable. Its name can't be empty or have a `=`.
     pub fn env(mut self, name: &str, value: &str) -> Self {
-        self.parameters
-            .environment
-            .insert(name.to_owned(), value.to_owned());
+        let environment = &mut self.parameters.environment;
+        match &mut self.kind {
+            Kind::LinuxExec(process) => {
+                oci::set_env(process, name, value);
+                return self;
+            }
+            // `Path` and `PATH` are the same one there.
+            Kind::Windows => {
+                environment.retain(|known, _| known.to_uppercase() != name.to_uppercase());
+            }
+            _ => {}
+        }
+        environment.insert(name.to_owned(), value.to_owned());
         self
     }
 
     /// The folder to start in, as the container sees it.
     pub fn current_dir(mut self, path: &str) -> Self {
-        path.clone_into(&mut self.parameters.working_directory);
+        match &mut self.kind {
+            Kind::LinuxExec(process) => process["cwd"] = path.into(),
+            _ => path.clone_into(&mut self.parameters.working_directory),
+        }
         self
     }
 
-    /// The container's user to run as, such as `ContainerAdministrator`. In a
-    /// Linux container, a name or a number, and optionally a group after a
-    /// colon.
+    /// The container's user to run as. In a Linux container, a name or a
+    /// number, and optionally a group after a colon. A process of a Linux VM
+    /// itself always runs as root.
+    ///
+    /// Without it, programs run as `ContainerAdministrator` in a Windows
+    /// container, and as `NT AUTHORITY\SYSTEM` in a Windows VM itself. Name
+    /// `ContainerUser` for a program that needs fewer rights.
     pub fn user(mut self, name: &str) -> Self {
-        name.clone_into(&mut self.parameters.user);
+        match &mut self.kind {
+            Kind::LinuxExec(process) => process["user"] = json!({ "username": name }),
+            _ => name.clone_into(&mut self.parameters.user),
+        }
         self
     }
 
     /// Sets the standard input.
     pub fn stdin(mut self, stdio: Stdio) -> Self {
-        self.parameters.create_std_in_pipe = stdio == Stdio::Piped;
+        self.stdin = stdio;
         self
     }
 
@@ -316,22 +312,69 @@ impl<'a> Command<'a> {
     }
 
     /// Gives the process a console of this size, in characters, for
-    /// interactive programs. Its input and output are then a terminal's, with
-    /// VT sequences. Standard error is part of the output, so its own pipe
-    /// isn't used.
+    /// interactive programs. Its standard input and output are then always
+    /// piped, and are a terminal's, with VT sequences. Standard error is part
+    /// of the output.
     ///
-    /// A process in a Linux VM itself, not in a container, gets a
-    /// console without a size: its agent ignores it.
+    /// Read the output as long as the process runs, which stops while the pipe
+    /// is full.
+    ///
+    /// The input of a console has no end. Write what ends the program, such as
+    /// the line `exit` for a shell, or Ctrl+D (`\x04`) for many Linux programs.
+    /// Dropping [`Child::stdin`] ends most programs on Windows Server 2025, and
+    /// changes nothing on Windows Server 2022 or for Linux.
+    ///
+    /// Linux programs learn from the variable `TERM` what the terminal can do.
+    /// It is `xterm`, unless the environment has another one. For a process in
+    /// a Linux VM itself, the VM's agent ignores the size.
     pub fn console(mut self, width: u16, height: u16) -> Self {
-        self.parameters.emulate_console = true;
-        self.parameters.console_size = [height, width];
+        let parameters = &mut self.parameters;
+        parameters.emulate_console = true;
+        parameters.console_size = [height, width];
+        match &mut self.kind {
+            Kind::LinuxExec(process) => oci::set_console(process, width, height),
+            Kind::Linux => {
+                let term = parameters.environment.entry("TERM".to_owned());
+                term.or_insert_with(|| oci::TERM.to_owned());
+            }
+            _ => {}
+        }
+        self
+    }
+
+    /// Whether to stop the process when its [`Child`] is dropped, or the future
+    /// of a method here that starts it. It goes on otherwise.
+    ///
+    /// So async code can limit how long a command takes: put a timeout of its
+    /// runtime around [`output_async`](Self::output_async), for example. The
+    /// drop doesn't wait until the process has ended, and what the process
+    /// started goes on. A process in a Linux VM itself goes on too, as with
+    /// [`Child::kill`].
+    pub fn kill_on_drop(mut self, kill: bool) -> Self {
+        self.kill_on_drop = kill;
         self
     }
 
     /// Changes the process's document directly, for what the other methods
-    /// don't cover.
+    /// don't cover. [`stdin`](Self::stdin), [`stdout`](Self::stdout) and
+    /// [`stderr`](Self::stderr) decide which pipes it has. A process in a Linux
+    /// container has another document, for
+    /// [`configure_oci`](Self::configure_oci).
     pub fn configure(mut self, change: impl FnOnce(&mut ProcessParameters)) -> Self {
         change(&mut self.parameters);
+        self
+    }
+
+    /// Changes how a process in a Linux container starts, for what the other
+    /// methods don't cover, such as its capabilities: the `process` of an
+    /// [OCI runtime specification]. Any other process has none, and this does
+    /// nothing. The limits in `rlimits` are always the container's.
+    ///
+    /// [OCI runtime specification]: https://github.com/opencontainers/runtime-spec/blob/main/config.md#process
+    pub fn configure_oci(mut self, change: impl FnOnce(&mut Value)) -> Self {
+        if let Kind::LinuxExec(process) = &mut self.kind {
+            change(process);
+        }
         self
     }
 
@@ -341,22 +384,32 @@ impl<'a> Command<'a> {
     }
 
     /// Starts the process as [`spawn`](Self::spawn) does.
+    ///
+    /// If the future is dropped before that is done, the process still starts,
+    /// and its [`Child`] is dropped then.
     pub async fn spawn_async(self) -> Result<Child> {
         self.start(Stdio::Null).await
     }
 
-    /// Runs the process and waits for it to exit.
+    /// Runs the process and waits for it to exit. What it writes to a pipe or
+    /// a console is dropped.
     pub fn status(self) -> Result<ExitStatus> {
         block_on(self.status_async())
     }
 
     /// Runs the process as [`status`](Self::status) does.
     pub async fn status_async(self) -> Result<ExitStatus> {
-        self.start(Stdio::Null).await?.wait_async().await
+        let mut child = self.start(Stdio::Null).await?;
+        discard(&mut child.stdout);
+        discard(&mut child.stderr);
+        child.wait_async().await
     }
 
     /// Runs the process, waits for it to exit, and returns what it wrote to
     /// its standard output and error.
+    ///
+    /// This may also wait for other programs, as
+    /// [`Child::wait_with_output`] describes.
     pub fn output(self) -> Result<Output> {
         block_on(self.output_async())
     }
@@ -371,84 +424,127 @@ impl<'a> Command<'a> {
 
     fn document(&self) -> String {
         let parameters = &self.parameters;
-        let document = match &self.oci {
-            None => serde_json::to_value(parameters),
-            // Only a process that isn't the first has an `OciProcess`.
-            Some(oci) => Ok(json!({
-                "CreateStdInPipe": parameters.create_std_in_pipe,
-                "CreateStdOutPipe": parameters.create_std_out_pipe,
-                "CreateStdErrPipe": parameters.create_std_err_pipe,
-                "EmulateConsole": parameters.emulate_console,
-                "ConsoleSize": parameters.console_size,
-                "OciProcess": oci.document(parameters),
-            })),
+        let process = match &self.kind {
+            Kind::Windows | Kind::Linux => return to_json(parameters),
+            Kind::LinuxInit => None,
+            Kind::LinuxExec(process) => Some(process),
         };
-        document.expect("ProcessParameters serializes").to_string()
+        to_json(&json!({
+            "CreateStdInPipe": parameters.create_std_in_pipe,
+            "CreateStdOutPipe": parameters.create_std_out_pipe,
+            "CreateStdErrPipe": parameters.create_std_err_pipe,
+            "OciProcess": process,
+        }))
     }
 
     /// `default` is for the output streams that weren't set.
     async fn start(mut self, default: Stdio) -> Result<Child> {
-        self.parameters.create_std_out_pipe = self.stdout.unwrap_or(default) == Stdio::Piped;
-        self.parameters.create_std_err_pipe =
-            self.stderr.unwrap_or(default) == Stdio::Piped && !self.parameters.emulate_console;
-        // With only one host there is only one pattern.
-        #[cfg_attr(not(feature = "guest"), allow(clippy::infallible_destructuring_match))]
-        let system = match self.host {
-            Host::System(system) => system,
-            #[cfg(feature = "guest")]
-            Host::Guest(guest, id) => return self.start_in_guest(guest, id).await,
+        let console = self.parameters.emulate_console;
+        let [wanted, piped] = if console {
+            // Both ends of a console have to be there: Windows Server 2025 ends
+            // a program whose console has no input, and output that nobody reads
+            // stops it. Standard error is part of the output.
+            [[true, true, false]; 2]
+        } else {
+            let wanted = [
+                Some(&self.stdin),
+                self.stdout.as_ref(),
+                self.stderr.as_ref(),
+            ]
+            .map(|stdio| matches!(stdio.unwrap_or(&default), Stdio::Piped));
+            [wanted, [0, 1, 2].map(|at| wanted[at] || self.needed[at])]
         };
-        let (process, info) = system.create_process_async(&self.document()).await?;
-        Ok(Child::from_system(process, info))
-    }
-
-    /// The standard input, output and error that the process needs a pipe for,
-    /// also if the caller doesn't.
-    #[cfg(feature = "guest")]
-    fn needed_pipes(&self) -> [bool; 3] {
-        match self.oci {
-            _ if !self.linux => [false; 3],
-            // Without a pipe nobody reads the console, and it fills up.
-            _ if self.parameters.emulate_console => [false, true, false],
-            // It gets `/dev/null`.
-            Some(OciProcess::Exec { .. }) => [false; 3],
-            // Linux's agent gives it an input that ends, but an output that is
-            // closed, and the process ends when it writes.
-            Some(OciProcess::Init) => [false, true, true],
-            // For a process of the VM itself the agent closes all three. The
-            // next files that it opens take their numbers, and then what it
-            // prints goes there.
-            None => [true; 3],
-        }
-    }
-
-    /// Lets the agent in a VM start the process, in the container `id`.
-    #[cfg(feature = "guest")]
-    async fn start_in_guest(mut self, guest: &GuestConnection, id: &str) -> Result<Child> {
-        let needed = self.needed_pipes();
-        let parameters = &mut self.parameters;
-        let wanted = [
-            parameters.create_std_in_pipe,
-            parameters.create_std_out_pipe,
-            parameters.create_std_err_pipe,
-        ];
-        let piped = [0, 1, 2].map(|stream| wanted[stream] || needed[stream]);
         [
-            parameters.create_std_in_pipe,
-            parameters.create_std_out_pipe,
-            parameters.create_std_err_pipe,
+            self.parameters.create_std_in_pipe,
+            self.parameters.create_std_out_pipe,
+            self.parameters.create_std_err_pipe,
         ] = piped;
-        let started = GuestProcess::start(guest, id, &self.document(), piped).await?;
-        let (process, (mut stdin, mut stdout, mut stderr)) = started;
-        if let Some(stdin) = stdin.take_if(|_| !wanted[0]) {
-            stdin.finish_detached();
-        }
-        for (output, wanted) in [(&mut stdout, wanted[1]), (&mut stderr, wanted[2])] {
-            if let Some(output) = output.take_if(|_| !wanted) {
-                output.discard();
+        let place = match self.kind {
+            Kind::Windows => Place::Windows,
+            Kind::Linux => Place::LinuxVm,
+            Kind::LinuxInit | Kind::LinuxExec(_) => Place::LinuxContainer,
+        };
+        let kill_on_drop = self.kill_on_drop;
+        let set_up = move |mut child: Child| {
+            child.console = console;
+            if kill_on_drop {
+                child.kill_on_drop();
+            }
+            if !wanted[0] {
+                child.stdin = None;
+            }
+            for (output, wanted) in [
+                (&mut child.stdout, wanted[1]),
+                (&mut child.stderr, wanted[2]),
+            ] {
+                match output {
+                    _ if !wanted => discard(output),
+                    // A process in a VM doesn't get to know that nobody reads
+                    // any more. It would stop once the pipe is full, and its
+                    // exit would never be reported.
+                    Some(output) => output.discard_on_drop(),
+                    None => {}
+                }
+            }
+            child
+        };
+        let document = self.document();
+        match self.runner {
+            Runner::Hcs(system, vm) => {
+                let started = system.start_process(&document)?;
+                let vm = vm.cloned();
+                let child = Start::new(async move {
+                    let (process, info) = started.await?;
+                    Ok(set_up(Child::from_system(process, info, place, vm)))
+                });
+                child.await
+            }
+            #[cfg(feature = "guest")]
+            Runner::Agent(guest, id) => {
+                let started = GuestProcess::start(guest.clone(), id.to_owned(), document, piped);
+                let child = Start::new(async move {
+                    let (process, pipes) = started.await?;
+                    Ok(set_up(Child::from_guest(process, pipes)))
+                });
+                child.await
             }
         }
-        Ok(Child::from_guest(process, stdin, stdout, stderr))
+    }
+}
+
+/// Starts a process or creates a container, also if this is dropped before it
+/// is done. Then the result is dropped as soon as it is there.
+pub(super) struct Start<T: Send + 'static>(Option<Pin<Box<dyn Future<Output = T> + Send>>>);
+
+impl<T: Send + 'static> Start<T> {
+    pub(super) fn new(starting: impl Future<Output = T> + Send + 'static) -> Self {
+        Self(Some(Box::pin(starting)))
+    }
+}
+
+impl<T: Send + 'static> Future for Start<T> {
+    type Output = T;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let starting = self.0.as_mut().expect("it isn't done yet");
+        let started = ready!(starting.as_mut().poll(context));
+        self.0 = None;
+        Poll::Ready(started)
+    }
+}
+
+impl<T: Send + 'static> Drop for Start<T> {
+    fn drop(&mut self) {
+        if let Some(starting) = self.0.take() {
+            detach(async { drop_on_pool(starting.await).await });
+        }
+    }
+}
+
+/// Reads `output` to its end in the background, and throws it away.
+fn discard(output: &mut Option<PipeReader>) {
+    if let Some(output) = output.take() {
+        output.discard();
     }
 }
 

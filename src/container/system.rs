@@ -8,6 +8,7 @@
 
 //! What containers and VMs both do with their compute system.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -15,7 +16,7 @@ use winerror_rs::{Error, Result, codes};
 
 #[cfg(feature = "sockets")]
 use crate::Guid;
-use crate::computecore::{ComputeSystem, Operation, block_on_until};
+use crate::computecore::{ComputeSystem, Operation, block_on_until, on_pool, sleep};
 use crate::error::unexpected;
 use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
@@ -23,6 +24,7 @@ use crate::schema::requests::system::{ModifySettingRequest, PropertyQuery, Prope
 use crate::schema::responses::system::{
     NotificationType, ProcessDetails, Properties, Statistics, SystemExitStatus,
 };
+use crate::sync::race;
 
 /// The property `kind` of `system`, or its basic ones.
 pub(crate) async fn properties(
@@ -104,11 +106,23 @@ pub(crate) fn stopping(result: Result<()>) -> Result<()> {
 
 /// Asks `system` to shut down. HCS only completes the call when the system has
 /// stopped, so nothing waits for that here. The shutdown goes on without it.
-pub(crate) fn shutdown(system: &ComputeSystem) -> Result<()> {
+///
+/// For a container without a VM, HCS doesn't even return from the call before
+/// the container's programs are done. So another thread makes it, and this waits
+/// a moment for an error, such as that the container was never started.
+pub(crate) async fn shutdown(system: &Arc<ComputeSystem>) -> Result<()> {
     // Afterwards, Windows Server 2019 may not say that it has stopped.
     stopping(system.watch_exit())?;
-    let operation = Operation::new()?;
-    stopping(system.shutdown_with(&operation, None))
+    let system = Arc::clone(system);
+    let asked = on_pool(move || {
+        let operation = Operation::new();
+        Ok(operation.and_then(|operation| system.shutdown_with(&operation, None)))
+    });
+    let moment = async {
+        sleep(Duration::from_millis(100)).await;
+        Ok(Ok(()))
+    };
+    stopping(race(asked, moment).await?)
 }
 
 /// Resolves when `system` stops.

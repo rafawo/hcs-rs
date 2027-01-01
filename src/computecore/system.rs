@@ -325,6 +325,10 @@ impl ComputeSystem {
         /// `shutdown_with` and a new operation, which can be dropped at once,
         /// and then [`wait_for_exit`](Self::wait_for_exit).
         ///
+        /// For a container without a VM, even `shutdown_with` and
+        /// `shutdown_async` block their thread until its programs are done, so
+        /// use one of your own. [`terminate`](Self::terminate) ends that.
+        ///
         /// `options` is a
         /// [`ShutdownOptions`](crate::schema::options::ShutdownOptions)
         /// document.
@@ -642,20 +646,29 @@ impl ComputeSystem {
     ///
     /// Dropping the future doesn't stop HCS from starting the process.
     pub async fn create_process_async(&self, parameters: &str) -> Result<(Process, ProcessInfo)> {
+        self.start_process(parameters)?.await
+    }
+
+    /// Starts a process. The future resolves when it has started, and doesn't
+    /// need this handle for that.
+    pub(crate) fn start_process(
+        &self,
+        parameters: &str,
+    ) -> Result<impl Future<Output = Result<(Process, ProcessInfo)>> + Send + use<>> {
         let mut process = None;
         let started = OperationFuture::start(|operation| {
             process = Some(self.create_process_with(operation, parameters)?);
             Ok(())
-        })?
-        .with_process_info()
-        .await;
+        })?;
         let process = process.expect("the call returned a handle");
-        let info = match started {
-            Ok((info, _)) => info,
-            // As in `create_process`.
-            Err(error) => process.info_async().await.map_err(|_| error)?,
-        };
-        Ok((process, info))
+        Ok(async move {
+            let info = match started.with_process_info().await {
+                Ok((info, _)) => info,
+                // As in `create_process`.
+                Err(error) => process.info_async().await.map_err(|_| error)?,
+            };
+            Ok((process, info))
+        })
     }
 
     /// Starts creating a process on `operation`. Once it completes, take the

@@ -46,6 +46,53 @@ pub fn windows_build() -> u32 {
         .unwrap_or_else(|| panic!("no build in {ver:?}"))
 }
 
+/// Runs `test`, an ignored test of this program, as the system account: a
+/// scheduled task can.
+#[cfg(windows)]
+#[allow(dead_code, reason = "not every test file uses it")]
+pub fn run_as_the_system_account(test: &str) {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = temp_dir(&format!("system-{test}"));
+    let (script, log, done) = (dir.join("run.cmd"), dir.join("log"), dir.join("done"));
+    let folder = std::env::current_dir().unwrap();
+    let program = std::env::current_exe().unwrap();
+    let lines = format!(
+        "@echo off\r\n\
+         cd /d \"{}\"\r\n\
+         \"{}\" --exact {test} --ignored --nocapture > \"{}\" 2>&1\r\n\
+         > \"{done}.tmp\" echo %errorlevel%\r\n\
+         move \"{done}.tmp\" \"{done}\"\r\n",
+        folder.display(),
+        program.display(),
+        log.display(),
+        done = done.display()
+    );
+    std::fs::write(&script, lines).unwrap();
+    let task = format!("hcs-rs-test-{test}-{}", std::process::id());
+    let schtasks = |args: &[&str]| {
+        let output = Command::new("schtasks").args(args).output().unwrap();
+        println!("schtasks {args:?}: {output:?}");
+        output.status.success()
+    };
+    let run = format!("\"{}\"", script.display());
+    assert!(schtasks(&[
+        "/create", "/f", "/tn", &task, "/ru", "SYSTEM", "/sc", "once", "/st", "00:00", "/tr", &run,
+    ]));
+    let started = schtasks(&["/run", "/tn", &task]);
+    let deadline = Instant::now() + Duration::from_secs(300);
+    while started && !done.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let code = std::fs::read_to_string(&done);
+    let log = std::fs::read(&log).unwrap_or_default();
+    println!("{}", String::from_utf8_lossy(&log));
+    schtasks(&["/delete", "/f", "/tn", &task]);
+    assert_eq!(code.unwrap().trim(), "0");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Nano Server from the Microsoft Container Registry (about 120 MB),
 /// downloaded once for the tests that use it.
 #[cfg(windows)]
