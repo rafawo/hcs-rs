@@ -35,8 +35,9 @@ use windows_sys::Win32::System::Pipes::{
 };
 use winutils_rs::security::SecurityDescriptor;
 
-use super::{accept_within, failed, stream};
-use crate::computecore::pipe::{Ending, Handle, Pipe, Request, duplex, os_error};
+use super::{accept_within, bound, failed, stream};
+use crate::computecore::pipe::{Ending, Pipe, duplex, os_error};
+use crate::computecore::request::{Handle, Request};
 use crate::computecore::{PipeReader, PipeWriter, block_on, on_pool};
 use crate::ffi::timeout_ms;
 
@@ -155,7 +156,7 @@ impl NamedPipeListener {
             None => self.waiting.insert(self.wait_for_client(false)?),
         };
         let result = ready!(request.poll(context));
-        let pipe = Arc::clone(&request.pipe);
+        let pipe = Pipe::new(Arc::clone(request.handle()));
         // The next instance comes before this client is served, so others
         // find the pipe. If that fails, the next call tries again.
         self.waiting = self.wait_for_client(false).ok();
@@ -207,11 +208,9 @@ impl NamedPipeListener {
         }
         // SAFETY: the handle is new and owned by nobody else.
         let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-        let request = Request::new(bind(handle)?);
-        // SAFETY: the call only uses the `OVERLAPPED`.
-        request.start_with(|handle, _, overlapped| unsafe {
-            ConnectNamedPipe(handle, overlapped) != 0
-        });
+        let request = Request::new(bound(Handle::File(handle))?);
+        // SAFETY: the request is new, and the call only uses the `OVERLAPPED`.
+        unsafe { request.start(|handle, _, overlapped| ConnectNamedPipe(handle, overlapped) != 0) };
         Ok(request)
     }
 }
@@ -231,12 +230,6 @@ impl fmt::Debug for NamedPipeListener {
             .field("path", &path)
             .finish_non_exhaustive()
     }
-}
-
-fn bind(handle: OwnedHandle) -> io::Result<Arc<Pipe>> {
-    Pipe::bind(Handle::File(handle))
-        .map(Arc::new)
-        .map_err(|(error, _)| error)
 }
 
 /// One end of a connected named pipe. Dropping it closes the connection, after
@@ -318,7 +311,7 @@ impl AsRawHandle for NamedPipeStream {
     /// The pipe's handle, for calls such as `GetNamedPipeClientProcessId`.
     /// Reading or writing with it is up to the stream.
     fn as_raw_handle(&self) -> RawHandle {
-        self.pipe.handle.raw()
+        self.pipe.raw()
     }
 }
 
@@ -369,7 +362,8 @@ impl TryFrom<OwnedHandle> for NamedPipeStream {
                 return Err(io::Error::last_os_error());
             }
         }
-        Ok(Self::new(bind(handle)?, message_mode))
+        let pipe = Pipe::new(bound(Handle::File(handle))?);
+        Ok(Self::new(pipe, message_mode))
     }
 }
 

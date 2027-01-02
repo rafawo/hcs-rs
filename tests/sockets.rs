@@ -526,6 +526,153 @@ fn hyper_v_socket_half_that_finishes_loses_nothing() {
     }
 }
 
+/// The reply can be longer than what is read ahead, and its reader can be the one
+/// that waits, or not.
+#[test]
+fn hyper_v_socket_half_reads_on_after_the_other_finished() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Reader {
+        /// It reads before the other half finishes.
+        Waits,
+        Follows,
+        /// What came first has filled everything by then.
+        Late,
+    }
+    for when in [Reader::Waits, Reader::Follows, Reader::Late] {
+        let addr = loopback();
+        let mut listener = HvSocketListener::bind(addr).unwrap();
+        let client = std::thread::spawn(move || {
+            let stream = HvSocketStream::connect(addr, Some(TIMEOUT)).unwrap();
+            let (mut reader, mut writer) = stream.into_split();
+            let (finished, go_on) = std::sync::mpsc::channel();
+            let reply = std::thread::spawn(move || {
+                if when != Reader::Waits {
+                    go_on.recv().unwrap();
+                }
+                if when == Reader::Late {
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+                let mut reply = Vec::new();
+                reader.read_to_end(&mut reply).unwrap();
+                reply
+            });
+            std::thread::sleep(Duration::from_millis(200));
+            writer.write_all(b"request").unwrap();
+            writer.finish().unwrap();
+            let _ = finished.send(());
+            reply.join().unwrap()
+        });
+        let mut server = listener.accept(Some(TIMEOUT)).unwrap();
+        let mut request = Vec::new();
+        server.read_to_end(&mut request).unwrap();
+        assert_eq!(request, b"request");
+        for part in large().chunks(150_000) {
+            server.write_all(part).unwrap();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        drop(server);
+        assert!(client.join().unwrap() == large());
+    }
+}
+
+/// Windows ends the whole connection if a read is cancelled, or if the socket
+/// closes meanwhile. Then the other end doesn't get what it hasn't read yet,
+/// but for the last 16 KiB.
+#[test]
+fn hyper_v_socket_that_reads_no_more_loses_nothing() {
+    #[derive(Debug, Clone, Copy)]
+    enum Read {
+        Nothing,
+        /// It waits for data when it is dropped.
+        Waiting,
+        /// There is data that it never got.
+        Unread,
+    }
+    type End = fn(HvSocketStream);
+    let ends: [(&str, End); 5] = [
+        ("at once", drop),
+        ("the reader first", |stream| {
+            let (reader, writer) = stream.into_split();
+            drop(reader);
+            drop(writer);
+        }),
+        ("the writer first", |stream| {
+            let (reader, writer) = stream.into_split();
+            drop(writer);
+            drop(reader);
+        }),
+        ("the reader, then finish", |stream| {
+            let (reader, writer) = stream.into_split();
+            drop(reader);
+            writer.finish().unwrap();
+        }),
+        ("finish, then the reader", |stream| {
+            let (reader, writer) = stream.into_split();
+            writer.finish().unwrap();
+            drop(reader);
+        }),
+    ];
+    let len = 60_000;
+    for (how, end) in ends {
+        for read in [Read::Nothing, Read::Waiting, Read::Unread] {
+            let addr = loopback();
+            let mut listener = HvSocketListener::bind(addr).unwrap();
+            let client = std::thread::spawn(move || HvSocketStream::connect(addr, Some(TIMEOUT)));
+            let mut server = listener.accept(Some(TIMEOUT)).unwrap();
+            let mut client = client.join().unwrap().unwrap();
+            match read {
+                Read::Nothing => {}
+                Read::Waiting => asynchronous::give_up_reading(&mut client),
+                Read::Unread => server.write_all(b"unread").unwrap(),
+            }
+            let thread = std::thread::spawn(move || {
+                client.write_all(&large()[..len]).unwrap();
+                end(client);
+            });
+            std::thread::sleep(Duration::from_millis(100));
+            let mut data = Vec::new();
+            let result = server.read_to_end(&mut data);
+            println!("{how}, {read:?}: {} bytes, {result:?}", data.len());
+            assert!(data == large()[..len]);
+            assert!(result.is_ok());
+            thread.join().unwrap();
+        }
+    }
+}
+
+/// Windows cancels what a thread has started when it ends, but not if it is
+/// started in the way that this crate does it.
+#[test]
+fn threads_can_end_after_they_waited_for_a_client() {
+    fn wait_elsewhere<L: Send + 'static, S: 'static>(
+        mut listener: L,
+        accept: fn(&mut L, Option<Duration>) -> std::io::Result<S>,
+    ) -> L {
+        let moment = Duration::from_millis(50);
+        let waited = std::thread::spawn(move || {
+            let result = accept(&mut listener, Some(moment)).map(drop);
+            assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+            listener
+        });
+        let listener = waited.join().unwrap();
+        std::thread::sleep(moment);
+        listener
+    }
+
+    let addr = loopback();
+    let listener = HvSocketListener::bind(addr).unwrap();
+    let mut listener = wait_elsewhere(listener, HvSocketListener::accept);
+    let client = std::thread::spawn(move || HvSocketStream::connect(addr, Some(TIMEOUT)));
+    listener.accept(Some(TIMEOUT)).unwrap();
+    client.join().unwrap().unwrap();
+
+    let path = pipe_path("elsewhere");
+    let listener = NamedPipeListener::bind(&path).unwrap();
+    let mut listener = wait_elsewhere(listener, NamedPipeListener::accept);
+    let _client = NamedPipeStream::connect(&path, Some(TIMEOUT)).unwrap();
+    listener.accept(Some(TIMEOUT)).unwrap();
+}
+
 #[test]
 fn hyper_v_socket_that_nobody_listens_on() {
     let addr = loopback();
@@ -543,10 +690,22 @@ fn hyper_v_socket_that_nobody_listens_on() {
 
 /// Apart from the others because `std::io::Read` has methods of the same names.
 mod asynchronous {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::{Context, Waker};
+
     use super::{TIMEOUT, large, loopback, pipe_path, runtime};
     use hcs_rs::sockets::{
         HvSocketListener, HvSocketStream, NamedPipeListener, NamedPipeOptions, NamedPipeStream,
     };
+
+    /// Drops a future that waits for data.
+    pub fn give_up_reading(stream: &mut HvSocketStream) {
+        let mut buffer = [0; 8];
+        let read = pin!(futures_util::AsyncReadExt::read(stream, &mut buffer));
+        let mut context = Context::from_waker(Waker::noop());
+        assert!(read.poll(&mut context).is_pending());
+    }
 
     #[test]
     fn pipe_with_tokio() {

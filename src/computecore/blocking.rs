@@ -39,45 +39,49 @@ pub(crate) async fn run_blocking<T: Send + 'static, E: From<io::Error> + Send + 
 pub(crate) async fn on_pool<T: Send + 'static, E: From<io::Error> + Send + 'static>(
     work: impl FnOnce() -> Result<T, E> + Send + 'static,
 ) -> Result<T, E> {
-    type Job = Box<dyn FnOnce() + Send>;
-
-    unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
-        // SAFETY: the pointer comes from `Box::into_raw` below, once.
-        let job = unsafe { Box::from_raw(context.cast::<Job>()) };
-        // SAFETY: the instance is the one of this callback.
-        unsafe { CallbackMayRunLong(instance) };
-        job();
-    }
-
     let result = Arc::new(Mutex::new(None));
     let done = Promise::new();
     let (output, finished) = (Arc::clone(&result), done.clone());
-    let job: Job = Box::new(move || {
+    let job = Box::new(move |instance| {
+        // SAFETY: the instance is the one of this callback.
+        unsafe { CallbackMayRunLong(instance) };
         let result = catch_unwind(AssertUnwindSafe(work))
             .unwrap_or_else(|_| Err(io::Error::other("the blocking call panicked").into()));
         *lock(&output) = Some(result);
         finished.set(());
     });
-    {
-        let pool = environment();
-        let context = Box::into_raw(Box::new(job));
-        // SAFETY: `run` takes the pointer back, and the pool stays open.
-        if unsafe { TrySubmitThreadpoolCallback(Some(run), context.cast(), &pool) } == 0 {
-            let error = io::Error::last_os_error();
-            // SAFETY: `run` won't be called, so the pointer is ours again.
-            drop(unsafe { Box::from_raw(context) });
-            return Err(error.into());
-        }
-    }
+    submit(job).map_err(|(error, _)| error)?;
     done.wait().await;
     let result = lock(&result).take();
     result.unwrap_or_else(|| unreachable!("it was set before `done`"))
 }
 
-/// Where [`on_pool`] runs its work. Every call to a paused VM can keep a thread
+/// What a thread of the pool does. It must not panic.
+pub(super) type Job = Box<dyn FnOnce(PTP_CALLBACK_INSTANCE) + Send>;
+
+/// Has a thread of the pool run `job`. Gives it back if that isn't possible, which
+/// only a lack of memory can cause.
+pub(super) fn submit(job: Job) -> Result<(), (io::Error, Job)> {
+    unsafe extern "system" fn run(instance: PTP_CALLBACK_INSTANCE, context: *mut c_void) {
+        // SAFETY: the pointer comes from `Box::into_raw` below, once.
+        let job = unsafe { Box::from_raw(context.cast::<Job>()) };
+        job(instance);
+    }
+
+    let pool = environment();
+    let context = Box::into_raw(Box::new(job));
+    // SAFETY: `run` takes the pointer back, and the pool stays open.
+    if unsafe { TrySubmitThreadpoolCallback(Some(run), context.cast(), &pool) } == 0 {
+        let error = io::Error::last_os_error();
+        // SAFETY: `run` won't be called, so the pointer is ours again.
+        return Err((error, *unsafe { Box::from_raw(context) }));
+    }
+    Ok(())
+}
+
+/// Where [`submit`] runs its jobs. Every call to a paused VM can keep a thread
 /// until the VM goes on. The program's own pool has 500 threads at most, which
-/// also report the I/O and the timers here, so this is another one, with enough
-/// for all of them.
+/// others use too, so this is another one, with enough for all of them.
 fn environment() -> TP_CALLBACK_ENVIRON_V3 {
     const THREADS: u32 = 10_000;
     static POOL: OnceLock<PTP_POOL> = OnceLock::new();

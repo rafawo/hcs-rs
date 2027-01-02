@@ -68,7 +68,10 @@ mod object;
 mod operation;
 pub(crate) mod pipe;
 mod process;
+pub(crate) mod request;
 mod service;
+#[cfg(feature = "sockets")]
+pub(crate) mod socket;
 mod system;
 mod timer;
 

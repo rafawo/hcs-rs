@@ -15,6 +15,7 @@ use std::future::Future;
 use std::io::{ErrorKind, Read, Write};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::pin::pin;
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
@@ -230,6 +231,28 @@ fn discards_the_rest() {
     reader.discard();
 }
 
+/// Windows reports to this crate what others do with the same pipe. Here it is
+/// std, which reads two pipes at once.
+#[test]
+fn others_can_use_the_same_pipe() {
+    let (reader, writer) = raw_pipe(FILE_FLAG_OVERLAPPED);
+    let theirs = reader.try_clone().unwrap();
+    let (mut reader, mut writer) = (PipeReader::from(reader), PipeWriter::from(writer));
+    writer.write_all(b"ours").unwrap();
+    reader.read_exact(&mut [0; 4]).unwrap();
+
+    let mut command = std::process::Command::new("cmd");
+    command.args(["/c", "echo other>&2"]).stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    child.stdout = Some(theirs.into());
+    let thread = std::thread::spawn(move || writer.write_all(&big()).unwrap());
+    let output = child.wait_with_output().unwrap();
+    thread.join().unwrap();
+    assert!(output.stdout == big());
+    assert_eq!(output.stderr, b"other\r\n");
+    assert_eq!(reader.read(&mut [0; 4]).unwrap(), 0);
+}
+
 #[test]
 fn handles_without_overlapped_io_are_refused() {
     let (reader, _writer) = raw_pipe(0);
@@ -253,6 +276,7 @@ fn used_pipes_keep_their_handle() {
 mod futures_io_traits {
     use std::pin::pin;
     use std::task::{Context, Waker};
+    use std::time::Duration;
 
     use futures_util::{AsyncReadExt, AsyncWriteExt};
 
@@ -296,6 +320,36 @@ mod futures_io_traits {
             }
             drop(reader);
         }
+    }
+
+    /// Windows cancels what a thread has started when it ends, but not if it is
+    /// started in the way that this crate does it.
+    #[test]
+    fn threads_can_end_while_they_read_or_write() {
+        let (mut reader, mut writer) = pipe();
+        let started = std::thread::spawn(move || {
+            let mut context = Context::from_waker(Waker::noop());
+            assert!(pin!(reader.read(&mut [0])).poll(&mut context).is_pending());
+            reader
+        });
+        let mut reader = started.join().unwrap();
+        // More than the pipe holds, so the write can't be done yet either.
+        let data = vec![7; 60_000];
+        let sent = data.clone();
+        let started = std::thread::spawn(move || {
+            assert_eq!(block_on(writer.write(&sent)).unwrap(), sent.len());
+            writer
+        });
+        let mut writer = started.join().unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+        let mut received = vec![0; data.len()];
+        block_on(reader.read_exact(&mut received)).unwrap();
+        assert!(received == data);
+        block_on(writer.flush()).unwrap();
+
+        std::thread::spawn(move || reader.discard()).join().unwrap();
+        block_on(writer.write_all(&big())).unwrap();
+        block_on(writer.close()).unwrap();
     }
 
     #[test]

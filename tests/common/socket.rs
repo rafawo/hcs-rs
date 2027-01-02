@@ -45,19 +45,55 @@ pub fn copy_program(folder: &Path) {
     }
 }
 
+/// What the host sends before it is gone: more than Windows keeps for a program
+/// that doesn't read yet.
+fn parting() -> Vec<u8> {
+    (0..60_000u32).map(|i| (i % 251) as u8).collect()
+}
+
 /// Runs in the container.
 #[test]
-#[ignore = "for `reaches`"]
-fn echoes() {
+#[ignore = "for `check`"]
+fn serves() {
     let addr = HvSocketAddr::new(vm_id::WILDCARD, SERVICE);
     let mut listener = HvSocketListener::bind(addr).unwrap();
     println!("listening");
     let mut stream = listener.accept(None).unwrap();
     println!("connected by {}", stream.peer_addr());
-    let mut text = String::new();
-    stream.read_to_string(&mut text).unwrap();
-    stream.write_all(text.to_uppercase().as_bytes()).unwrap();
-    stream.close_write().unwrap();
+    let mut text = [0; 5];
+    stream.read_exact(&mut text).unwrap();
+    stream.write_all(&text.to_ascii_uppercase()).unwrap();
+    assert_eq!(stream.read(&mut text).unwrap(), 0);
+
+    let mut stream = listener.accept(None).unwrap();
+    let mut request = Vec::new();
+    stream.read_to_end(&mut request).unwrap();
+    // Each part on its own, and then it closes at once.
+    for part in request.chunks(4) {
+        stream.write_all(part).unwrap();
+    }
+    drop(stream);
+
+    let mut stream = listener.accept(None).unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let mut data = Vec::new();
+    let end = stream.read_to_end(&mut data);
+    println!("{} bytes, then {end:?}", data.len());
+    assert!(end.is_ok() && data == parting());
+    // Nobody reads this any more. A VM still has to stop after it.
+    println!("answered: {:?}", stream.write_all(&data));
+}
+
+/// Drops a future that waits for data.
+#[cfg(feature = "async")]
+fn give_up_reading(stream: &mut HvSocketStream) {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let mut buffer = [0; 8];
+    let read = std::pin::pin!(futures_util::AsyncReadExt::read(stream, &mut buffer));
+    let mut context = Context::from_waker(Waker::noop());
+    assert!(read.poll(&mut context).is_pending());
 }
 
 /// Runs the program, which [`copy_program`] put at `C:\test` in `container`,
@@ -65,7 +101,7 @@ fn echoes() {
 pub fn check(container: &Container) {
     let mut child = container
         .command(r"C:\test\test.exe")
-        .args(["--exact", "socket::echoes", "--ignored", "--nocapture"])
+        .args(["--exact", "socket::serves", "--ignored", "--nocapture"])
         .user("ContainerAdministrator")
         .stdout(Stdio::Piped)
         .spawn()
@@ -79,11 +115,33 @@ pub fn check(container: &Container) {
     println!("the container is {id}");
     assert_eq!(container.socket_id().unwrap(), id);
     let addr = HvSocketAddr::new(id, SERVICE);
-    let mut stream = HvSocketStream::connect(addr, Some(Duration::from_secs(20))).unwrap();
+    let connect = || HvSocketStream::connect(addr, Some(Duration::from_secs(20))).unwrap();
+    let mut stream = connect();
     stream.write_all(b"hello").unwrap();
+    let mut reply = [0; 5];
+    stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"HELLO");
+    drop(stream);
+
+    // If something of the reply still waits when the program closes its end, a VM
+    // doesn't stop any more.
+    let mut stream = connect();
+    stream.write_all(b"send this back").unwrap();
     stream.close_write().unwrap();
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply).unwrap();
-    assert_eq!(reply, "HELLO");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut reply = Vec::new();
+    stream.read_to_end(&mut reply).unwrap();
+    assert_eq!(reply, b"send this back");
+    drop(stream);
+
+    #[allow(unused_mut, reason = "without the `async` feature")]
+    let mut stream = connect();
+    #[cfg(feature = "async")]
+    give_up_reading(&mut stream);
+    stream.write_all(&parting()).unwrap();
+    drop(stream);
+    for line in output {
+        println!("    {}", line.unwrap());
+    }
     assert!(child.wait().unwrap().success());
 }
