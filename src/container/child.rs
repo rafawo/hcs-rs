@@ -550,15 +550,25 @@ impl Child {
     /// [`Command::kill_on_drop`](super::Command::kill_on_drop). Blocking code can
     /// read [`stdout`](Self::stdout) and [`stderr`](Self::stderr) on threads of
     /// its own, and call [`wait_timeout`](Self::wait_timeout).
+    ///
+    /// It keeps all of the output in memory, however much that is. Read the output
+    /// of a program that isn't trusted yourself, up to a limit.
     pub fn wait_with_output(self) -> Result<Output> {
         block_on(self.wait_with_output_async())
     }
 
     /// Collects the output as [`wait_with_output`](Self::wait_with_output)
     /// does.
-    pub async fn wait_with_output_async(mut self) -> Result<Output> {
+    pub async fn wait_with_output_async(self) -> Result<Output> {
+        self.wait_with_last_output(usize::MAX).await
+    }
+
+    /// Like [`wait_with_output_async`](Self::wait_with_output_async), but keeps only
+    /// the last bytes of each output: `limit`, or up to about twice as many.
+    pub(crate) async fn wait_with_last_output(mut self, limit: usize) -> Result<Output> {
         self.end_stdin();
         let mut output = Collect::new(self.stdout.take(), self.stderr.take());
+        output.limit = limit;
         poll_fn(|context| output.poll(context)).await?;
         let status = self.exited().await?;
         Ok(output.output(status))
@@ -570,6 +580,8 @@ pub(super) struct Collect {
     /// `None` at the end.
     readers: [Option<PipeReader>; 2],
     data: [Vec<u8>; 2],
+    /// How much to keep of each at least, if there is more.
+    limit: usize,
 }
 
 impl Collect {
@@ -577,6 +589,7 @@ impl Collect {
         Self {
             readers: [stdout, stderr],
             data: Default::default(),
+            limit: usize::MAX,
         }
     }
 
@@ -589,7 +602,12 @@ impl Collect {
                 match open.poll_read_into(context, &mut buffer) {
                     Poll::Pending => break,
                     Poll::Ready(Ok(0)) => *reader = None,
-                    Poll::Ready(Ok(len)) => data.extend_from_slice(&buffer[..len]),
+                    Poll::Ready(Ok(len)) => {
+                        if data.len() / 2 > self.limit {
+                            data.drain(..data.len() - self.limit);
+                        }
+                        data.extend_from_slice(&buffer[..len]);
+                    }
                     Poll::Ready(Err(error)) => {
                         return Poll::Ready(Err(io_error(error, "could not read the output")));
                     }

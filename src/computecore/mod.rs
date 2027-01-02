@@ -95,6 +95,8 @@ pub use service::{
     grant_vm_group_access, modify_service_settings, processor_compatibility_from_saved_state,
     revoke_vm_access, revoke_vm_group_access, service_properties, submit_wer_report,
 };
+#[cfg(feature = "containers")]
+pub(crate) use service::{grant_access, revoke_access};
 pub use system::ComputeSystem;
 #[cfg(feature = "containers")]
 pub(crate) use timer::sleep;

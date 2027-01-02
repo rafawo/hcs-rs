@@ -28,9 +28,9 @@ use winerror_rs::Result;
 use winutils_rs::mem::LocalMem;
 use winutils_rs::wide;
 
+use crate::access_lists::Turn;
 use crate::error::check_win32;
 use crate::ffi::{WideArg, check_bool};
-use crate::sync::lock_access_lists;
 
 /// The well-known SID of the Virtual Machines group.
 pub(crate) const VM_GROUP_SID: &str = "S-1-5-83-0";
@@ -63,7 +63,13 @@ impl VmAccess {
 /// unlike `HcsGrantVmGroupAccess` (see
 /// [`computecore::grant_vm_group_access`](crate::computecore::grant_vm_group_access)).
 pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
-    update(path, VM_GROUP_SID, GRANT_ACCESS, access.mask())
+    update(
+        &Turn::wait(),
+        path,
+        VM_GROUP_SID,
+        GRANT_ACCESS,
+        access.mask(),
+    )
 }
 
 /// Takes back what [`grant_vm_group_access`] gave to VMs on `path`: removes the
@@ -71,7 +77,7 @@ pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
 /// inherits from its folder, without an error, so revoke access where it was
 /// granted.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
-    update(path, VM_GROUP_SID, REVOKE_ACCESS, 0)
+    update(&Turn::wait(), path, VM_GROUP_SID, REVOKE_ACCESS, 0)
 }
 
 /// The DACL of `path`, which points into the descriptor that comes with it.
@@ -120,13 +126,18 @@ fn set_dacl(path: &Path, dacl: *const ACL) -> Result<()> {
 }
 
 /// Changes the entries for `sid` in the DACL of `path`.
-pub(crate) fn update(path: &Path, sid: &str, mode: ACCESS_MODE, mask: u32) -> Result<()> {
+pub(crate) fn update(
+    _turn: &Turn,
+    path: &Path,
+    sid: &str,
+    mode: ACCESS_MODE,
+    mask: u32,
+) -> Result<()> {
     let sid_text = wide::to_wide(sid);
     let mut sid = LocalMem::<c_void>::null();
     // SAFETY: the string is NUL-terminated and `sid` is a valid out pointer.
     check_bool(unsafe { ConvertStringSidToSidW(sid_text.as_ptr(), sid.as_out_ptr()) })?;
 
-    let _changing = lock_access_lists();
     let (dacl, _descriptor) = dacl(path)?;
     if dacl.is_null() {
         // Everyone has access, and only an entry would take it from them.

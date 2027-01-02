@@ -16,6 +16,9 @@ use winerror_rs::Result;
 
 use super::child::{Child, ExitStatus, Output, Place};
 use super::oci;
+use super::quoting::{
+    cmd_line, is_batch_file, program_in_command, push_arg, push_batch_arg, usual_form,
+};
 use crate::computecore::{ComputeSystem, PipeReader, block_on, to_the_end};
 #[cfg(feature = "guest")]
 use crate::guest::{GuestConnection, GuestProcess};
@@ -50,6 +53,9 @@ pub(crate) enum Runner<'a> {
 enum Kind {
     /// A Windows process, by a command line.
     Windows,
+    /// A batch file, by its name and a line with its arguments. `cmd.exe` runs it,
+    /// which has rules of its own for both.
+    BatchFile(String),
     /// A process of a Linux VM itself, by a list of arguments.
     Linux,
     /// The first process of a Linux container, by the container's document.
@@ -90,8 +96,13 @@ pub struct Command<'a> {
 impl fmt::Debug for Command<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let parameters = &self.parameters;
+        let batch_file;
         let (program, folder): (&dyn fmt::Debug, &dyn fmt::Debug) = match &self.kind {
             Kind::Windows => (&parameters.command_line, &parameters.working_directory),
+            Kind::BatchFile(name) => {
+                batch_file = format!("{name}{}", parameters.command_line);
+                (&batch_file, &parameters.working_directory)
+            }
             Kind::LinuxExec(process) => (&process["args"], &process["cwd"]),
             _ => (&parameters.command_args, &parameters.working_directory),
         };
@@ -101,39 +112,6 @@ impl fmt::Debug for Command<'_> {
             .field("current_dir", folder)
             .finish_non_exhaustive()
     }
-}
-
-/// Adds `arg` to `line`, quoted so that the C runtime's parser, which most
-/// programs use, gets it back unchanged.
-pub(super) fn push_arg(line: &mut String, arg: &str) {
-    if !line.is_empty() {
-        line.push(' ');
-    }
-    if arg.is_empty() || arg.contains([' ', '\t', '\n', '\u{b}', '"']) {
-        push_quoted(line, arg);
-    } else {
-        line.push_str(arg);
-    }
-}
-
-/// Adds `arg` in quotes, as [`push_arg`] does if it has to.
-pub(super) fn push_quoted(line: &mut String, arg: &str) {
-    line.push('"');
-    let mut backslashes = 0;
-    for char in arg.chars() {
-        match char {
-            '\\' => backslashes += 1,
-            // Backslashes only count before a quote, where they are doubled.
-            '"' => {
-                line.extend(std::iter::repeat_n('\\', backslashes + 1));
-                backslashes = 0;
-            }
-            _ => backslashes = 0,
-        }
-        line.push(char);
-    }
-    line.extend(std::iter::repeat_n('\\', backslashes));
-    line.push('"');
 }
 
 impl<'a> Command<'a> {
@@ -174,8 +152,17 @@ impl<'a> Command<'a> {
     }
 
     pub(crate) fn windows_on(runner: Runner<'a>, program: &str) -> Self {
-        let mut command = Self::on(runner, Kind::Windows).current_dir(r"C:\");
-        push_arg(&mut command.parameters.command_line, program);
+        // Windows ignores dots and spaces at the end of a file's name.
+        let name = program.trim_end_matches(['.', ' ']);
+        let (kind, line) = if is_batch_file(name) {
+            (Kind::BatchFile(usual_form(name)), String::new())
+        } else {
+            let mut line = String::new();
+            push_arg(&mut line, program);
+            (Kind::Windows, line)
+        };
+        let mut command = Self::on(runner, kind).current_dir(r"C:\");
+        command.parameters.command_line = line;
         command
     }
 
@@ -218,10 +205,17 @@ impl<'a> Command<'a> {
     ///
     /// `cmd /c` doesn't parse its command the usual way; use
     /// [`raw_arg`](Self::raw_arg) for one with quotes.
+    ///
+    /// A batch file, whose name ends in `.bat` or `.cmd`, runs in `cmd.exe`. As with
+    /// [`std::process::Command`], its arguments get quotes that keep cmd from
+    /// running anything in them. Starting it fails with `E_INVALIDARG` if they
+    /// have line breaks, or if the whole command has more than 8,191 characters.
     pub fn arg(mut self, arg: impl AsRef<str>) -> Self {
         let arg = arg.as_ref();
+        let line = &mut self.parameters.command_line;
         match &mut self.kind {
-            Kind::Windows => push_arg(&mut self.parameters.command_line, arg),
+            Kind::Windows => push_arg(line, arg),
+            Kind::BatchFile(_) => push_batch_arg(line, arg),
             Kind::LinuxExec(process) => {
                 if let Some(args) = process["args"].as_array_mut() {
                     args.push(arg.into());
@@ -240,7 +234,7 @@ impl<'a> Command<'a> {
     /// Adds text to the command line as it is, after a space. Linux has no
     /// command line, so there this is [`arg`](Self::arg).
     pub fn raw_arg(mut self, text: &str) -> Self {
-        if !matches!(self.kind, Kind::Windows) {
+        if !matches!(self.kind, Kind::Windows | Kind::BatchFile(_)) {
             return self.arg(text);
         }
         self.parameters.command_line.push(' ');
@@ -257,7 +251,7 @@ impl<'a> Command<'a> {
                 return self;
             }
             // `Path` and `PATH` are the same one there.
-            Kind::Windows => {
+            Kind::Windows | Kind::BatchFile(_) => {
                 environment.retain(|known, _| known.to_uppercase() != name.to_uppercase());
             }
             _ => {}
@@ -343,10 +337,10 @@ impl<'a> Command<'a> {
     /// of a method here that starts it. It goes on otherwise.
     ///
     /// So async code can limit how long a command takes: put a timeout of its
-    /// runtime around [`output_async`](Self::output_async), for example. The
-    /// drop doesn't wait until the process has ended, and what the process
-    /// started goes on. A process in a Linux VM itself goes on too, as with
-    /// [`Child::kill`].
+    /// runtime around [`output_async`](Self::output_async), for example. That
+    /// doesn't limit how much output it keeps until then. The drop doesn't wait
+    /// until the process has ended, and what the process started goes on. A
+    /// process in a Linux VM itself goes on too, as with [`Child::kill`].
     pub fn kill_on_drop(mut self, kill: bool) -> Self {
         self.kill_on_drop = kill;
         self
@@ -405,8 +399,8 @@ impl<'a> Command<'a> {
     /// Runs the process, waits for it to exit, and returns what it wrote to
     /// its standard output and error.
     ///
-    /// This may also wait for other programs, as
-    /// [`Child::wait_with_output`] describes.
+    /// This may also wait for other programs, and keeps all of the output in
+    /// memory, as [`Child::wait_with_output`] describes.
     pub fn output(self) -> Result<Output> {
         block_on(self.output_async())
     }
@@ -422,7 +416,7 @@ impl<'a> Command<'a> {
     fn document(&self) -> String {
         let parameters = &self.parameters;
         let process = match &self.kind {
-            Kind::Windows | Kind::Linux => return to_json(parameters),
+            Kind::Windows | Kind::BatchFile(_) | Kind::Linux => return to_json(parameters),
             Kind::LinuxInit => None,
             Kind::LinuxExec(process) => Some(process),
         };
@@ -456,8 +450,13 @@ impl<'a> Command<'a> {
             self.parameters.create_std_out_pipe,
             self.parameters.create_std_err_pipe,
         ] = piped;
-        let place = match self.kind {
+        let place = match &self.kind {
             Kind::Windows => Place::Windows,
+            Kind::BatchFile(name) => {
+                let line = &mut self.parameters.command_line;
+                *line = cmd_line(&format!("{}{line}", program_in_command(name)?))?;
+                Place::Windows
+            }
             Kind::Linux => Place::LinuxVm,
             Kind::LinuxInit | Kind::LinuxExec(_) => Place::LinuxContainer,
         };
@@ -513,27 +512,5 @@ impl<'a> Command<'a> {
 fn discard(output: &mut Option<PipeReader>) {
     if let Some(output) = output.take() {
         output.discard();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn arguments_are_quoted_when_needed() {
-        for (arg, expected) in [
-            ("plain", "plain"),
-            ("", r#""""#),
-            ("two words", r#""two words""#),
-            (r"C:\a\", r"C:\a\"),
-            (r"C:\a b\", r#""C:\a b\\""#),
-            (r#"say "hi""#, r#""say \"hi\"""#),
-            (r#"a\"b"#, r#""a\\\"b""#),
-        ] {
-            let mut line = String::new();
-            push_arg(&mut line, arg);
-            assert_eq!(line, expected);
-        }
     }
 }

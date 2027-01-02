@@ -1135,6 +1135,27 @@ fn an_export_has_a_limit_for_its_memory() {
     export.open(&dir, 0).unwrap();
 }
 
+/// Folders can have the same blocks on a damaged disk, and nothing of them or of
+/// sockets gets into the archive.
+#[test]
+fn an_export_has_a_limit_for_what_nobody_sees() {
+    let mut layer = Writer::new(Cursor::new(Vec::new()), 1 << 20).unwrap();
+    let folder = layer.directory(ROOT, b"folder", Metadata::default());
+    let socket = layer.special(Metadata::default(), Kind::Socket).unwrap();
+    layer.link(folder.unwrap(), b"socket", socket).unwrap();
+    let (_, disk) = layer.finish().unwrap();
+
+    // The top folder, the one in it, and the socket.
+    for (left, fits) in [(3 * 4096, true), (3 * 4096 - 1, false), (4096, false)] {
+        let disk = Reader::open(disk.clone()).unwrap();
+        let mut export = Export::new(disk, io::sink());
+        export.unwritten = MAX_UNWRITTEN - left;
+        let root = export.disk.root().unwrap();
+        export.open(&root, 0).unwrap();
+        assert_eq!(export.walk().is_ok(), fits, "{left}");
+    }
+}
+
 #[test]
 fn only_folders_can_be_exported() {
     let (_, disk) = import(&tar(&[

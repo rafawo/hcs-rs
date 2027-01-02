@@ -13,7 +13,7 @@ use std::path::Path;
 use winerror_rs::Result;
 
 use super::ffi::{self, LocalString, WideArg, check, check_with_document};
-use crate::sync::lock_access_lists;
+use crate::access_lists::Turn;
 
 /// The HCS service's properties, as a
 /// [`ServiceProperties`](crate::schema::responses::service::ServiceProperties)
@@ -50,14 +50,16 @@ pub fn submit_wer_report(settings: &str) -> Result<()> {
     check(unsafe { ffi::HcsSubmitWerReport(settings.as_ptr()) }?)
 }
 
-/// Creates an empty guest state file (`.vmgs`) for a new VM.
+/// Creates an empty guest state file (`.vmgs`) for a new VM. It replaces a file that
+/// is there.
 pub fn create_empty_guest_state_file(path: &Path) -> Result<()> {
     let path = WideArg::path(path)?;
     // SAFETY: `path` is NUL-terminated.
     check(unsafe { ffi::HcsCreateEmptyGuestStateFile(path.as_ptr()) }?)
 }
 
-/// Creates an empty runtime state file (`.vmrs`) for a new VM.
+/// Creates an empty runtime state file (`.vmrs`) for a new VM. It replaces a file that
+/// is there.
 pub fn create_empty_runtime_state_file(path: &Path) -> Result<()> {
     let path = WideArg::path(path)?;
     // SAFETY: `path` is NUL-terminated.
@@ -67,18 +69,26 @@ pub fn create_empty_runtime_state_file(path: &Path) -> Result<()> {
 /// Lets the VM `vm_id` open `path`, by adding the VM's SID to the file's
 /// access list.
 pub fn grant_vm_access(vm_id: &str, path: &Path) -> Result<()> {
+    grant_access(&Turn::wait(), vm_id, path)
+}
+
+/// What [`grant_vm_access`] does in its turn.
+pub(crate) fn grant_access(_turn: &Turn, vm_id: &str, path: &Path) -> Result<()> {
     let vm_id = WideArg::new(vm_id)?;
     let path = WideArg::path(path)?;
-    let _changing = lock_access_lists();
     // SAFETY: the strings are NUL-terminated.
     check(unsafe { ffi::HcsGrantVmAccess(vm_id.as_ptr(), path.as_ptr()) }?)
 }
 
 /// Undoes [`grant_vm_access`].
 pub fn revoke_vm_access(vm_id: &str, path: &Path) -> Result<()> {
+    revoke_access(&Turn::wait(), vm_id, path)
+}
+
+/// What [`revoke_vm_access`] does in its turn.
+pub(crate) fn revoke_access(_turn: &Turn, vm_id: &str, path: &Path) -> Result<()> {
     let vm_id = WideArg::new(vm_id)?;
     let path = WideArg::path(path)?;
-    let _changing = lock_access_lists();
     // SAFETY: the strings are NUL-terminated.
     check(unsafe { ffi::HcsRevokeVmAccess(vm_id.as_ptr(), path.as_ptr()) }?)
 }
@@ -87,7 +97,7 @@ pub fn revoke_vm_access(vm_id: &str, path: &Path) -> Result<()> {
 /// access list. Added in Windows Server 2022.
 pub fn grant_vm_group_access(path: &Path) -> Result<()> {
     let path = WideArg::path(path)?;
-    let _changing = lock_access_lists();
+    let _turn = Turn::wait();
     // SAFETY: `path` is NUL-terminated.
     check(unsafe { ffi::HcsGrantVmGroupAccess(path.as_ptr()) }?)
 }
@@ -95,7 +105,7 @@ pub fn grant_vm_group_access(path: &Path) -> Result<()> {
 /// Undoes [`grant_vm_group_access`]. Added in Windows Server 2022.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     let path = WideArg::path(path)?;
-    let _changing = lock_access_lists();
+    let _turn = Turn::wait();
     // SAFETY: `path` is NUL-terminated.
     check(unsafe { ffi::HcsRevokeVmGroupAccess(path.as_ptr()) }?)
 }

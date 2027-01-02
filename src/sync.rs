@@ -27,14 +27,6 @@ pub(crate) fn lock<T: ?Sized>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Keeps other threads from changing the access lists of files meanwhile.
-/// Windows reads a list and writes it back with the change, so of two changes to
-/// one file at the same time, one fails or gets lost.
-pub(crate) fn lock_access_lists() -> MutexGuard<'static, ()> {
-    static CHANGES: Mutex<()> = Mutex::new(());
-    lock(&CHANGES)
-}
-
 /// Keeps other threads from attaching the storage filter of a layer meanwhile.
 /// Windows sometimes times out if several do at once, which is why hcsshim lets
 /// only one do it too.

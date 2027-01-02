@@ -17,12 +17,12 @@ use winerror_rs::{Error, Result};
 
 use super::backup_api::BackupStream;
 use super::child::ChildLayer;
-use super::files::{Open, Root, set_basic_info};
+use super::files::{Open, Root, create_private_folder, set_basic_info};
 use super::format::BasicInfo;
 use super::layer_data;
 use super::privileges::with_backup_privileges;
 use super::unpack::{NewFile, Output, Target, unpack};
-use crate::error::{invalid, is_not_found};
+use crate::error::invalid;
 use crate::json::to_json;
 use crate::{computestorage, storage};
 
@@ -104,8 +104,8 @@ impl LayerImport {
             };
             let imported = unpack(archive, &mut target)?;
             restore_directory_times(&target.root, &target.directories)?;
-            refuse_links(&target.root, "Files")?;
-            refuse_links(&target.root, "UtilityVM/Files")?;
+            storage::refuse_links(layer)?;
+            storage::refuse_links(&layer.join(storage::UTILITY_VM_FOLDER))?;
             Ok(imported)
         })?;
         if self.prepare {
@@ -130,7 +130,7 @@ impl LayerImport {
         };
         let parent_data = to_json(&layer_data(parents)?);
         std::fs::create_dir_all(layer).map_err(|error| io_error(error, layer))?;
-        let staging = Staging::new(layer, "import")?;
+        let staging = Staging::for_import(layer)?;
 
         let imported = with_backup_privileges(|| {
             let mut target = ChildLayer::open(layer, &staging.path, parents)?;
@@ -140,7 +140,7 @@ impl LayerImport {
             computestorage::import_layer(layer, &staging.path, &parent_data)
                 .map_err(|error| error.context("HcsImportLayer failed"))?;
             target.finish_layer()?;
-            refuse_links(target.root(), "UtilityVM/Files")?;
+            storage::refuse_links(&layer.join(storage::UTILITY_VM_FOLDER))?;
             Ok(imported)
         })
         .map_err(|error| {
@@ -205,7 +205,22 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn new(layer: &Path, purpose: &str) -> Result<Self> {
+    pub(super) fn for_import(layer: &Path) -> Result<Self> {
+        let path = Self::path(layer, "import")?;
+        std::fs::create_dir(&path).map_err(|error| io_error(error, &path))?;
+        Ok(Self { path })
+    }
+
+    /// With access for the system and administrators only, as Windows protects a
+    /// sandbox too: what HCS exports there has none of the access lists that the
+    /// files had.
+    pub(super) fn for_export(layer: &Path) -> Result<Self> {
+        let path = Self::path(layer, "export")?;
+        create_private_folder(&path)?;
+        Ok(Self { path })
+    }
+
+    fn path(layer: &Path, purpose: &str) -> Result<PathBuf> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = layer
@@ -216,8 +231,7 @@ impl Staging {
         let path = layer.with_file_name(staging);
         // An older process can have had the same ID.
         let _ = std::fs::remove_dir_all(&path);
-        std::fs::create_dir(&path).map_err(|error| io_error(error, &path))?;
-        Ok(Self { path })
+        Ok(path)
     }
 }
 
@@ -233,26 +247,6 @@ pub(super) fn split(name: &str) -> Vec<&str> {
 
 pub(super) fn io_error(error: io::Error, path: &Path) -> Error {
     crate::error::io_error(error, path.display())
-}
-
-/// Refuses links where HCS opens files by their paths when it sets up the
-/// Windows in `files`: the registry's hives, and the boot configuration, which
-/// it changes. They could lead it out of the layer.
-fn refuse_links(layer: &Root, files: &str) -> Result<()> {
-    for folder in ["Windows/System32/config", "EFI/Microsoft/Boot"] {
-        let folder = format!("{files}/{folder}");
-        let entries = match layer.list(&split(&folder)) {
-            Err(error) if is_not_found(&error) => continue,
-            entries => entries?,
-        };
-        if let Some(link) = entries.iter().find(|entry| entry.is_link()) {
-            return Err(invalid(format!(
-                "{folder}/{} is a link, which HCS could follow",
-                link.name
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Sets the times of folders again, innermost first: they change as the

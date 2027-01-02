@@ -307,6 +307,12 @@ impl Request {
     }
 }
 
+/// How many threads may work on reports at the same time. Windows would give nobody
+/// else a report while so many do, and one can be busy for as long as it wants. There
+/// are only as many as [`take_reports`] starts, so this is a number that they never
+/// reach.
+const THREADS: u32 = 1 << 20;
+
 /// The completion port that all handles report to. It is never closed.
 fn port() -> io::Result<HANDLE> {
     static PORT: Mutex<Option<usize>> = Mutex::new(None);
@@ -314,8 +320,8 @@ fn port() -> io::Result<HANDLE> {
     if let Some(port) = *known {
         return Ok(port as HANDLE);
     }
-    // SAFETY: this creates a new port, for one thread at a time.
-    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, 1) };
+    // SAFETY: this creates a new port.
+    let port = unsafe { CreateIoCompletionPort(INVALID_HANDLE_VALUE, ptr::null_mut(), 0, THREADS) };
     if port.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -331,9 +337,9 @@ fn port() -> io::Result<HANDLE> {
 
 /// Starts a thread that takes reports from the port.
 ///
-/// Whoever it wakes may do anything, such as wait for another request. Windows
-/// gives the next report to another thread then, so there is always one that
-/// waits for it: the last one that stops waiting starts the next.
+/// Whoever it wakes may do anything, such as wait for another request. Another thread
+/// takes the next report then, so there is always one that waits for it: the last one
+/// that stops waiting starts the next.
 fn take_reports(port: usize) -> io::Result<()> {
     static WAITING: Mutex<u32> = Mutex::new(0);
 
@@ -395,37 +401,49 @@ fn report(address: usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use core::future::poll_fn;
+    use std::fs::File;
     use std::io::Write;
     use std::os::windows::io::FromRawHandle;
-    use std::time::Duration;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::task::Wake;
+    use std::time::{Duration, Instant};
 
-    use windows_sys::Win32::Storage::FileSystem::{
-        FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND, ReadFile,
-    };
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, PIPE_ACCESS_INBOUND};
     use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
     use windows_sys::Win32::System::Pipes::CreateNamedPipeW;
 
     use super::super::future::block_on;
+    use super::super::pipe::start_read;
     use super::*;
+
+    /// A new pipe for the test `name`: the end to read from, which was opened for
+    /// overlapped I/O, and the other one.
+    pub(in super::super) fn pipe(name: &str) -> (OwnedHandle, File) {
+        let path = format!(r"\\.\pipe\hcs-rs-{name}-{}", std::process::id());
+        let wide: Vec<u16> = path.encode_utf16().chain([0]).collect();
+        let access = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED;
+        // SAFETY: the name is NUL-terminated, and the handle is checked and owned
+        // by nobody else.
+        let reader = unsafe {
+            let handle = CreateNamedPipeW(wide.as_ptr(), access, 0, 1, 0, 4096, 0, ptr::null());
+            assert_ne!(handle, INVALID_HANDLE_VALUE);
+            OwnedHandle::from_raw_handle(handle)
+        };
+        (reader, File::options().write(true).open(&path).unwrap())
+    }
+
+    fn request(reader: OwnedHandle) -> Arc<Request> {
+        Request::new(Handle::File(reader).bind().unwrap())
+    }
 
     /// The address of somebody else's `OVERLAPPED` can have been, or become, the
     /// one of a request here.
     #[test]
     fn a_report_is_only_a_hint() {
-        let path = format!(r"\\.\pipe\hcs-rs-hint-{}", std::process::id());
-        let name: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        let access = PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED;
-        // SAFETY: the name is NUL-terminated, and the handle is checked and owned
-        // by nobody else.
-        let reader = unsafe {
-            let handle = CreateNamedPipeW(name.as_ptr(), access, 0, 1, 0, 0, 0, ptr::null());
-            assert_ne!(handle, INVALID_HANDLE_VALUE);
-            OwnedHandle::from_raw_handle(handle)
-        };
-        let mut writer = std::fs::File::options().write(true).open(&path).unwrap();
-        let request = Request::new(Handle::File(reader).bind().unwrap());
+        let (reader, mut writer) = pipe("hint");
+        let request = request(reader);
         let address = request.overlapped.get();
         let report = |address: *mut OVERLAPPED| {
             // SAFETY: nobody looks at what is at the address, unless it is the
@@ -434,14 +452,7 @@ mod tests {
             assert_ne!(posted, 0);
         };
         for data in [&b"first"[..], b"second"] {
-            let read = |handle, buffer: &mut Vec<u8>, overlapped| {
-                buffer.resize(100, 0);
-                let data = buffer.as_mut_ptr();
-                // SAFETY: the handle is open, and the request keeps the rest.
-                unsafe { ReadFile(handle, data, 100, ptr::null_mut(), overlapped) != 0 }
-            };
-            // SAFETY: the request is idle, and this makes one call as described.
-            unsafe { request.start(read) };
+            start_read(&request, 100);
             for address in [address, ptr::dangling_mut(), address] {
                 report(address);
             }
@@ -455,5 +466,46 @@ mod tests {
             assert!(!lock(&PENDING).contains_key(&(address as usize)));
             report(address);
         }
+    }
+
+    /// Whoever wakes up can be busy for long, without ever waiting for anything.
+    #[test]
+    fn a_busy_waker_holds_up_nobody() {
+        const LIMIT: Duration = Duration::from_secs(20);
+
+        #[derive(Default)]
+        struct Busy {
+            began: AtomicBool,
+            is_over: AtomicBool,
+        }
+        impl Wake for Busy {
+            fn wake(self: Arc<Self>) {
+                self.began.store(true, Ordering::Release);
+                let start = Instant::now();
+                while !self.is_over.load(Ordering::Acquire) && start.elapsed() < LIMIT {
+                    core::hint::spin_loop();
+                }
+            }
+        }
+
+        let [(reader, mut writer), (other_reader, mut other_writer)] = ["busy", "other"].map(pipe);
+        let [first, second] = [reader, other_reader].map(request);
+        for request in [&first, &second] {
+            start_read(request, 100);
+        }
+        let busy = Arc::new(Busy::default());
+        let waker = Waker::from(Arc::clone(&busy));
+        assert!(first.poll(&mut Context::from_waker(&waker)).is_pending());
+        writer.write_all(b"1").unwrap();
+        while !busy.began.load(Ordering::Acquire) {
+            std::thread::yield_now();
+        }
+        let start = Instant::now();
+        other_writer.write_all(b"2").unwrap();
+        let result = block_on(poll_fn(|context| second.poll(context)));
+        let took = start.elapsed();
+        busy.is_over.store(true, Ordering::Release);
+        assert_eq!(result, Some((0, 1)));
+        assert!(took < LIMIT / 2, "{took:?}");
     }
 }

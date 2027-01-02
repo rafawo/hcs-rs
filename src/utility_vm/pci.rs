@@ -18,6 +18,7 @@ use super::resources::{Addition, in_guest, on_host, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::Guid;
 use crate::computecore::{Held, block_on};
+use crate::container::Stdio;
 use crate::json::to_value;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
@@ -281,7 +282,10 @@ impl UtilityVm {
                     command("/bin/install-drivers").args([writable, disk])
                 }
             };
-            let output = command.output_async().await?;
+            let command = command.stdout(Stdio::Piped).stderr(Stdio::Piped);
+            let child = command.spawn_async().await?;
+            // Who controls the VM can let this print without an end.
+            let output = child.wait_with_last_output(1 << 16).await?;
             let code = output.status.code();
             let nothing_newer = self.machine.guest == Guest::Windows && code == ERROR_NO_MORE_ITEMS;
             if code != 0 && !nothing_newer {

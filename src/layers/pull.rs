@@ -80,9 +80,21 @@ fn download(
     // The folder is an OCI image layout.
     let digest = image.manifest().config.digest;
     let path = downloads.folder().join("blobs/sha256").join(digest.hex());
-    let config = std::fs::read(&path).and_then(|json| Ok(serde_json::from_slice(&json)?));
-    let config = config.map_err(|error| io_error(error, path.display()))?;
-    Ok((image, config))
+    let json = std::fs::read(&path).map_err(|error| io_error(error, path.display()))?;
+    Ok((image, parse_config(&json)?))
+}
+
+/// Parses an image's configuration. Whoever made the image decides what is in it, and
+/// once it is parsed, it can take a hundred times as much memory as its text. Real ones
+/// have a few KiB.
+fn parse_config(json: &[u8]) -> Result<Value> {
+    const MAX_LEN: usize = 1 << 20;
+    let what = "the image's configuration";
+    if json.len() > MAX_LEN {
+        let detail = format!("{what} has {} bytes, which is too long", json.len());
+        return Err(Error::with_detail(codes::ERROR_INVALID_DATA, detail));
+    }
+    serde_json::from_slice(json).map_err(|error| io_error(error.into(), what))
 }
 
 fn check_layers(image: &Image, is_unpacked: impl Fn(&Layer) -> bool) -> Result<()> {
@@ -620,6 +632,10 @@ mod tests {
         let name = setup.add_image("wrong", "linux", &layers);
         registry.set(&layers[0].digest.to_string(), 200, &[1; 1024]);
         assert_eq!(code_for(&name), codes::ERROR_CRC);
+
+        let comment = "x".repeat(1 << 20);
+        let name = registry.add_image("long", &json!({ "comment": comment }), &[]);
+        assert_eq!(code_for(&name), codes::ERROR_INVALID_DATA);
 
         let pull = setup.start(&name).cancel_on(Arc::new(true.into()));
         let error = download(pull, &setup.downloads, |_| false).unwrap_err();

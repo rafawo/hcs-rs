@@ -61,6 +61,7 @@ use crate::error::{check_win32, invalid, is_not_found};
 use crate::ffi::WideArg;
 use crate::schema::common::resources::{Layer, PathType};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
+use crate::storage;
 
 static OFFREG: Dll = Dll::new("offreg.dll", "Windows");
 
@@ -82,6 +83,11 @@ const HIVES: [(&str, &str); 5] = [
     ("SECURITY", "SECURITY"),
     ("DEFAULT", "DEFAULTUSER"),
 ];
+
+/// Where a base layer has the registry hive `file`.
+fn hive_path(file: &str) -> String {
+    format!(r"Files\Windows\System32\config\{file}")
+}
 
 /// A registry hive in a file, not loaded in the registry.
 struct Hive(ORHKEY);
@@ -155,6 +161,9 @@ struct CimLayer<'a> {
 impl Target for CimLayer<'_> {
     fn create(&mut self, file: &NewFile<'_>) -> Result<Option<Output>> {
         let name = file.components.join("\\");
+        if !file.reparse_data.is_empty() {
+            self.refuse_hive(&name)?;
+        }
         self.added.insert(name.to_lowercase());
         let time = |time| Some(system_time(time));
         let metadata = FileMetadata {
@@ -196,6 +205,7 @@ impl Target for CimLayer<'_> {
 
     fn link(&mut self, name: &[&str], target: &[&str]) -> Result<()> {
         let (name, target) = (name.join("\\"), target.join("\\"));
+        self.refuse_hive(&name)?;
         if let Parent::Merged(_) = self.parent {
             self.links.push((target, name));
             return Ok(());
@@ -261,14 +271,18 @@ fn copy_uncached(from: &Path, to: &Path) -> Result<()> {
 /// Only the layers that change a hive have one.
 fn copy_hive(images: &[MountedImage], name: &str, to: &Path) -> Result<()> {
     for image in images {
-        match copy_uncached(&image.path().join(name), to) {
+        // Anybody can have made the image, and copying follows links.
+        storage::refuse_link(&image.path().join("Hives"))?;
+        let hive = image.path().join("Hives").join(name);
+        storage::refuse_link(&hive)?;
+        match copy_uncached(&hive, to) {
             Err(error) if is_not_found(&error) => {}
             result => return result,
         }
     }
     Err(Error::with_detail(
         codes::ERROR_FILE_NOT_FOUND,
-        format!("no parent layer has {name}"),
+        format!(r"no parent layer has Hives\{name}"),
     ))
 }
 
@@ -286,6 +300,17 @@ impl<'a> CimLayer<'a> {
 
     fn has_parent(&self) -> bool {
         !matches!(self.parent, Parent::None)
+    }
+
+    /// Refuses a link `name` that takes the place of a registry hive in a base
+    /// layer. `finish_base` would put it into `Hives` too, where HCS and the
+    /// import of other layers open it.
+    fn refuse_hive(&self, name: &str) -> Result<()> {
+        let is = |(file, _): &(&str, &str)| name.eq_ignore_ascii_case(&hive_path(file));
+        if !self.has_parent() && HIVES.iter().any(is) {
+            return Err(invalid(format!("{name} is a link, which HCS could follow")));
+        }
+        Ok(())
     }
 
     /// Unpacks `archive` and finishes the image.
@@ -329,7 +354,7 @@ impl<'a> CimLayer<'a> {
             image.add_directory("Hives", &added_metadata())?;
         }
         for (file, hive) in HIVES {
-            let file = format!(r"Files\Windows\System32\config\{file}");
+            let file = hive_path(file);
             if self.added.contains(&file.to_lowercase()) {
                 image.add_hard_link(&file, &format!(r"Hives\{hive}_BASE"))?;
             }
@@ -349,10 +374,11 @@ impl<'a> CimLayer<'a> {
         }
         let parents = mount()?;
         for hive in &self.deltas {
-            let name = format!(r"Hives\{hive}_BASE");
+            let name = format!("{hive}_BASE");
             let staged = |kind: &str| self.staging.path.join(format!("{hive}_{kind}"));
             let base = staged("BASE");
             copy_hive(&parents, &name, &base)?;
+            let name = format!(r"Hives\{name}");
             let merged = Hive::open(&base)?.merge(&Hive::open(&staged("DELTA"))?)?;
             let path = staged("MERGED");
             merged.save(&path)?;
@@ -387,7 +413,7 @@ pub fn import_layer(
         Some(parent) => ImageWriter::fork(folder, parent, name)?,
         None => ImageWriter::create(folder, name)?,
     };
-    let staging = Staging::new(&folder.join(name), "import")?;
+    let staging = Staging::for_import(&folder.join(name))?;
     let parent = match parent {
         Some(name) => Parent::Forked { folder, name },
         None => Parent::None,
@@ -454,7 +480,7 @@ fn import_block(
     if let Some(folder) = path.parent() {
         std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder))?;
     }
-    let staging = Staging::new(path, "import")?;
+    let staging = Staging::for_import(path)?;
     let writer = match verified {
         true => image.create_verified()?,
         false => image.create()?,

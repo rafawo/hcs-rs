@@ -594,7 +594,8 @@ impl GuestConnection {
     /// `internal/gcs/prot`, such as `0x0020_0101` to change the settings of a
     /// service in a Windows guest. `container` is the ID of the container that
     /// it is about, or `None` for the VM itself. `body` is an object. The IDs
-    /// that every request has are added to it.
+    /// that every request has are added to it. Fails if the response has more than
+    /// 1 MiB.
     pub fn request(&self, call: u32, container: Option<&str>, body: &Value) -> Result<Value> {
         block_on(self.request_async(call, container, body))
     }
@@ -716,7 +717,8 @@ impl GuestConnection {
     /// What the agent's threads are doing, to find out why it hangs. The guest
     /// must have `DumpStacksSupported` in its
     /// [`guest_defined_capabilities`](GuestCapabilities::guest_defined_capabilities),
-    /// as Linux's agent does.
+    /// as Linux's agent does. Fails if they take more than 1 MiB, which needs
+    /// hundreds of processes.
     pub fn dump_stacks(&self) -> Result<String> {
         block_on(self.dump_stacks_async())
     }

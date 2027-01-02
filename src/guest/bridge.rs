@@ -14,6 +14,7 @@ use core::task::{Poll, Waker};
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::guid::Guid;
@@ -26,9 +27,12 @@ use crate::sync::{Promise, Wait, lock, race};
 pub(super) const VM: &str = "00000000-0000-0000-0000-000000000000";
 
 pub(super) const HEADER_LEN: usize = 16;
-/// hcsshim's limit is 64 KiB; the guest doesn't enforce one. This only keeps
-/// a broken guest from using up the host's memory.
-const MAX_LEN: usize = 16 << 20;
+
+/// How long the JSON of a message can be. This keeps a guest that is broken, or
+/// worse, from using up the host's memory: once it is parsed, a document can take a
+/// hundred times as much as its text. hcsshim's limit is 64 KiB, and the guest
+/// doesn't have one.
+pub(super) const MAX_LEN: usize = 1 << 20;
 
 /// How many exits are remembered, and how long the containers' IDs can be, for
 /// the same reason.
@@ -142,8 +146,8 @@ pub(super) fn parse_header(
     let len = u32::from_le_bytes(len.try_into().expect("4 bytes")) as usize;
     let id = u64::from_le_bytes(id.try_into().expect("8 bytes"));
     match len.checked_sub(HEADER_LEN) {
-        Some(len) if len <= MAX_LEN => Ok((kind, len, id)),
-        _ => Err(format!("a message has the invalid length {len}")),
+        Some(len) => Ok((kind, len, id)),
+        None => Err(format!("a message has the invalid length {len}")),
     }
 }
 
@@ -215,30 +219,59 @@ async fn read(reader: &mut PipeReader, mut buffer: &mut [u8]) -> core::result::R
     Ok(())
 }
 
+/// Reads `len` bytes that nobody needs, or returns why it can't.
+async fn skip(reader: &mut PipeReader, mut len: usize) -> core::result::Result<(), String> {
+    let mut buffer = [0; 1024];
+    while len > 0 {
+        let piece = len.min(buffer.len());
+        read(reader, &mut buffer[..piece]).await?;
+        len -= piece;
+    }
+    Ok(())
+}
+
+/// What the guest says when a container exited.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct Notification {
+    #[serde(rename = "ContainerId")]
+    container: String,
+}
+
 async fn receive(mut reader: PipeReader, state: &Mutex<State>) -> Ended {
     loop {
         let mut header = [0; HEADER_LEN];
         read(&mut reader, &mut header).await?;
         let (kind, len, id) = parse_header(&header)?;
-        let mut body = vec![0; len];
-        read(&mut reader, &mut body).await?;
         match kind & KIND_MASK {
             RESPONSE => {
-                let response = parse_response(&body);
+                // Nobody has to have asked for it. Such a response costs nothing.
+                let is_expected = lock(state).calls.contains_key(&id);
+                let response = if is_expected && len <= MAX_LEN {
+                    let mut body = vec![0; len];
+                    read(&mut reader, &mut body).await?;
+                    parse_response(&body)
+                } else {
+                    skip(&mut reader, len).await?;
+                    let detail = format!("the guest's response is too long: {len} bytes");
+                    Err(unexpected(detail))
+                };
                 let call = lock(state).finish_call(id, response.is_ok());
                 if let Some(call) = call {
                     call.set(response);
                 }
             }
-            NOTIFICATION => {
-                // The only kind is that a container exited.
-                let body: Value = serde_json::from_slice(&body).unwrap_or_default();
-                let id = body["ContainerId"].as_str().unwrap_or_default();
-                let exit = lock(state).finish_container(id);
+            // The only kind is that a container exited.
+            NOTIFICATION if len <= MAX_LEN => {
+                let mut body = vec![0; len];
+                read(&mut reader, &mut body).await?;
+                let body: Notification = serde_json::from_slice(&body).unwrap_or_default();
+                let exit = lock(state).finish_container(&body.container);
                 if let Some(exit) = exit {
                     exit.set(Ok(()));
                 }
             }
+            NOTIFICATION => return Err(format!("a message is too long: {len} bytes")),
             _ => return Err(format!("a message has the unknown type {kind:#x}")),
         }
     }
@@ -373,15 +406,13 @@ mod tests {
     #[test]
     fn headers() {
         let kind = REQUEST | Call::NEGOTIATE.0;
-        let header = header(kind, 2, 7);
+        let mut header = header(kind, 2, 7);
         let expected = [1, 0x0b, 0x10, 0x10, 18, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0];
         assert_eq!(header, expected);
         assert_eq!(parse_header(&header), Ok((kind, 2, 7)));
-        for len in [15u32, u32::MAX] {
-            let mut header = header;
-            header[4..8].copy_from_slice(&len.to_le_bytes());
-            assert!(parse_header(&header).is_err());
-        }
+        // The length is the header's too.
+        header[4..8].copy_from_slice(&15u32.to_le_bytes());
+        assert!(parse_header(&header).is_err());
     }
 
     #[test]

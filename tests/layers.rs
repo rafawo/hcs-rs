@@ -80,13 +80,17 @@ fn entry(
     builder.append(&header, data).unwrap();
 }
 
+fn archive(build: impl FnOnce(&mut tar::Builder<Vec<u8>>)) -> Vec<u8> {
+    let mut builder = tar::Builder::new(Vec::new());
+    build(&mut builder);
+    builder.into_inner().unwrap()
+}
+
 fn import(
     name: &str,
     build: impl FnOnce(&mut tar::Builder<Vec<u8>>),
 ) -> (PathBuf, hcs_rs::Result<layers::ImportedLayer>) {
-    let mut builder = tar::Builder::new(Vec::new());
-    build(&mut builder);
-    let archive = builder.into_inner().unwrap();
+    let archive = archive(build);
     let layer = temp_dir(name).join("layer");
     let result = LayerImport::new()
         .prepare_images(false)
@@ -204,9 +208,30 @@ fn refuses_to_write_through_a_link() {
     assert!(layer.join(r"Files\out").exists());
 }
 
-/// HCS might follow them when it sets up the layer.
+/// HCS might follow them when it sets up the layer, or starts a container on it.
 #[test]
 fn refuses_links_to_the_registry_and_the_boot_configuration() {
+    let folders = |b: &mut tar::Builder<Vec<u8>>, name: &str| {
+        for (end, _) in name.match_indices('/') {
+            entry(b, EntryType::Directory, &name[..=end], None, b"");
+        }
+    };
+    let symlink = |b: &mut tar::Builder<Vec<u8>>, name: &str, attributes: &str| {
+        folders(b, name);
+        pax(b, &[("MSWINDOWS.fileattr", attributes)]);
+        entry(b, EntryType::Symlink, name, Some("C:/Windows"), b"");
+    };
+    // A hard link to a symbolic one is one, too.
+    let hard_link = |b: &mut tar::Builder<Vec<u8>>, name: &str| {
+        folders(b, name);
+        symlink(b, "UtilityVM/link", "1024");
+        entry(b, EntryType::Link, name, Some("UtilityVM/link"), b"");
+    };
+    let check = |result: hcs_rs::Result<layers::ImportedLayer>| {
+        let error = result.unwrap_err();
+        println!("{error:#}");
+        assert!(error.detail().unwrap().contains("is a link"), "{error:#}");
+    };
     for (name, attributes) in [
         ("Hives/System_Delta", "1024"), // REPARSE_POINT
         ("Hives", "1040"),              // DIRECTORY too
@@ -214,16 +239,24 @@ fn refuses_links_to_the_registry_and_the_boot_configuration() {
         ("UtilityVM/Files/EFI", "1040"),
         ("UtilityVM/Files/EFI/Microsoft/Boot/BCD", "1024"),
     ] {
-        let (_, result) = import("link-for-hcs", |b| {
-            for (end, _) in name.match_indices('/') {
-                entry(b, EntryType::Directory, &name[..=end], None, b"");
-            }
-            pax(b, &[("MSWINDOWS.fileattr", attributes)]);
-            entry(b, EntryType::Symlink, name, Some("C:/Windows"), b"");
-        });
-        let error = result.unwrap_err();
-        println!("{error:#}");
-        assert!(error.detail().unwrap().contains("is a link"), "{error:#}");
+        check(import("link-for-hcs", |b| symlink(b, name, attributes)).1);
+    }
+    check(import("link-for-hcs", |b| hard_link(b, "Hives/SAM_BASE")).1);
+
+    #[cfg(feature = "cimfs")]
+    {
+        let images = temp_dir("links-in-cimfs");
+        let hive = "Files/windows/system32/config/SAM";
+        for layer in [
+            archive(|b| symlink(b, "Hives/SAM_BASE", "1024")),
+            archive(|b| hard_link(b, "Hives/SAM_BASE")),
+            archive(|b| symlink(b, hive, "1024")),
+            archive(|b| hard_link(b, hive)),
+        ] {
+            let layer = layer.as_slice();
+            check(layers::cim::import_layer(&images, "layer.cim", None, layer));
+        }
+        std::fs::remove_dir_all(&images).unwrap();
     }
 }
 
@@ -262,6 +295,31 @@ fn gzipped_archives_are_detected() {
         std::fs::read(layer.join(r"Files\z.txt")).unwrap(),
         b"zipped"
     );
+}
+
+/// An archive that looks who has access to what HCS exports next to a sandbox in
+/// `folder`.
+struct Watched<'a> {
+    archive: Vec<u8>,
+    folder: &'a Path,
+    access: String,
+}
+
+impl Write for Watched<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if self.access.is_empty() {
+            let mut files = std::fs::read_dir(self.folder)?.map(|file| file.unwrap().path());
+            let exported = files.find(|path| path.display().to_string().contains(".export-"));
+            let mut command = std::process::Command::new("icacls");
+            let output = command.arg(exported.unwrap()).arg("/t").output()?;
+            self.access = String::from_utf8_lossy(&output.stdout).into_owned();
+        }
+        self.archive.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// The entries of an exported archive: name, kind, link target and data.
@@ -636,9 +694,20 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
 
     mounted.unmount().unwrap();
 
-    let mut changes = Vec::new();
+    let mut changes = Watched {
+        archive: Vec::new(),
+        folder: dir,
+        access: String::new(),
+    };
     let exported = layers::export_sandbox(&sandbox, &parents, &mut changes).unwrap();
     println!("sandbox: {exported:?}");
+    // As for the sandbox itself, nobody else has access to its files meanwhile.
+    let access = changes.access;
+    let count = |account: &str| access.matches(&format!("{account}:(")).count();
+    let allowed = [r"NT AUTHORITY\SYSTEM", r"BUILTIN\Administrators"].map(count);
+    assert!(allowed[0] > 0, "{access}");
+    assert_eq!(count(""), allowed[0] + allowed[1], "{access}");
+    let changes = changes.archive;
     let found = entries(&changes);
     for (name, kind, link, data) in found.iter().take(100) {
         println!("{kind:?} {name} {link} {}", data.len());

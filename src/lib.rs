@@ -40,6 +40,8 @@
 //!
 //! [README]: https://github.com/rafawo/hcs-rs#features
 
+#[cfg(windows)]
+mod access_lists;
 #[cfg(all(windows, feature = "cimfs"))]
 pub mod cimfs;
 #[cfg(windows)]

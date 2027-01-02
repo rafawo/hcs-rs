@@ -25,6 +25,7 @@ use self::process::signaled;
 use self::user::Account;
 use super::CLOSE_TIMEOUT;
 use super::job::Job;
+use super::quoting::usual_form;
 use super::system::within;
 use crate::computecore::{Held, run_blocking};
 use crate::dll::{Dll, dll_functions};
@@ -187,15 +188,6 @@ fn full_path(path: &Path) -> Result<String> {
         })
         .map_err(|error| io_error(error, format!("could not find {}", path.display())))?;
     Ok(usual_form(&full.display().to_string()))
-}
-
-/// `path` with backslashes, and without `\\?\` if it is on a drive.
-fn usual_form(path: &str) -> String {
-    let path = path.replace('/', r"\");
-    match path.strip_prefix(r"\\?\") {
-        Some(rest) if rest.get(1..2) == Some(":") => rest.to_owned(),
-        _ => path,
-    }
 }
 
 /// Shows `target` at `path` to the processes in `job`.
