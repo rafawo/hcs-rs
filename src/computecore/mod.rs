@@ -70,9 +70,10 @@ pub(crate) mod pipe;
 mod process;
 mod service;
 mod system;
+mod timer;
 
 #[cfg(feature = "containers")]
-pub(crate) use background::{Held, sleep, to_the_end};
+pub(crate) use background::{Held, to_the_end};
 #[cfg(any(feature = "containers", feature = "sockets"))]
 pub(crate) use blocking::on_pool;
 #[cfg(feature = "containers")]
@@ -83,6 +84,8 @@ pub use future::OperationFuture;
 pub(crate) use future::{block_on, block_on_until};
 pub use operation::{Operation, OperationType, ProcessInfo, ResourceType};
 pub use pipe::{PipeReader, PipeWriter};
+#[cfg(feature = "containers")]
+pub(crate) use process::GONE;
 pub use process::Process;
 pub use service::{
     create_empty_guest_state_file, create_empty_runtime_state_file, grant_vm_access,
@@ -90,6 +93,8 @@ pub use service::{
     revoke_vm_access, revoke_vm_group_access, service_properties, submit_wer_report,
 };
 pub use system::ComputeSystem;
+#[cfg(feature = "containers")]
+pub(crate) use timer::sleep;
 
 pub use crate::handle::{Borrowed, RawHcsHandle};
 

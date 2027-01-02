@@ -8,60 +8,15 @@
 
 //! What goes on in the background, also when nobody waits for it any more.
 
-use core::ffi::c_void;
 use core::future::Future;
 use core::ops::{Deref, DerefMut};
 use core::pin::Pin;
 use core::task::{Context, Poll, ready};
-use std::time::Duration;
 
-use windows_sys::Win32::Foundation::FILETIME;
-use windows_sys::Win32::System::Threading::{
-    CloseThreadpoolTimer, CreateThreadpoolTimer, PTP_CALLBACK_INSTANCE, PTP_TIMER,
-    SetThreadpoolTimer,
-};
 use winerror_rs::Result;
 
 use super::blocking::drop_on_pool;
-use crate::sync::{Promise, detach};
-
-/// Resolves after `time`. No thread waits for that. Dropping the future
-/// doesn't stop the timer, which then does nothing.
-pub(crate) async fn sleep(time: Duration) {
-    unsafe extern "system" fn ring(
-        _: PTP_CALLBACK_INSTANCE,
-        context: *mut c_void,
-        timer: PTP_TIMER,
-    ) {
-        // SAFETY: the pointer comes from `Box::into_raw` below, and the
-        // timer rings once.
-        let over = unsafe { Box::from_raw(context.cast::<Promise<()>>()) };
-        // SAFETY: nobody else has the timer. Windows frees it after this.
-        unsafe { CloseThreadpoolTimer(timer) };
-        over.set(());
-    }
-
-    let over = Promise::<()>::new();
-    {
-        let context = Box::into_raw(Box::new(over.clone()));
-        // SAFETY: `ring` takes the pointer back.
-        let timer = unsafe { CreateThreadpoolTimer(Some(ring), context.cast(), core::ptr::null()) };
-        if timer == 0 {
-            // SAFETY: `ring` won't be called, so the pointer is ours again.
-            drop(unsafe { Box::from_raw(context) });
-            return std::thread::sleep(time);
-        }
-        // In units of 100 ns. A negative time counts from now.
-        let due = -i64::try_from(time.as_nanos() / 100).unwrap_or(i64::MAX);
-        let due = FILETIME {
-            dwLowDateTime: due as u32,
-            dwHighDateTime: (due >> 32) as u32,
-        };
-        // SAFETY: the timer is open until it rings.
-        unsafe { SetThreadpoolTimer(timer, &due, 0, 0) };
-    }
-    over.wait().await;
-}
+use crate::sync::detach;
 
 /// Resolves as `work` does, which goes on in the background if this is dropped
 /// before. Then its result is dropped as soon as it is there, on another thread.
@@ -154,12 +109,13 @@ mod tests {
     use core::task::Waker;
     use std::sync::mpsc;
     use std::thread::{self, ThreadId};
-    use std::time::Instant;
+    use std::time::Duration;
 
     use winerror_rs::codes;
 
     use super::*;
     use crate::computecore::block_on;
+    use crate::sync::Promise;
 
     /// Tells which thread drops it.
     struct Tell(mpsc::Sender<ThreadId>);
@@ -219,29 +175,5 @@ mod tests {
         assert_ne!(dropped.recv_timeout(minute).unwrap(), here);
         drop(block_on(waited_for));
         assert_eq!(dropped.try_recv(), Ok(here));
-    }
-
-    #[test]
-    fn many_sleep_at_the_same_time() {
-        let time = Duration::from_millis(300);
-        let start = Instant::now();
-        // More than the program's pool has threads.
-        let sleeping: Vec<_> = (0..1000)
-            .map(|_| {
-                let awake = Promise::new();
-                let wake = awake.clone();
-                detach(async move {
-                    sleep(time).await;
-                    wake.set(start.elapsed());
-                });
-                awake
-            })
-            .collect();
-        // Windows's clock for timers ticks every 16 ms at most.
-        let tick = Duration::from_millis(16);
-        for awake in sleeping {
-            let slept = block_on(awake.wait());
-            assert!(slept + tick >= time, "{slept:?}");
-        }
     }
 }

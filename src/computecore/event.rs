@@ -21,7 +21,7 @@ use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide;
 
 use crate::handle::RawHcsHandle;
-use crate::sync::{Promise, Registration, Registry, lock};
+use crate::sync::{Promise, Registration, Registry, lock, race};
 
 /// What an [`Event`] is about.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -323,11 +323,13 @@ impl Events {
 
     /// Waits for the exit event. The event may have come before HCS had a
     /// callback to report it to, so `already_exited` is awaited once, after
-    /// registering, for the exit document.
+    /// registering, for the exit document. `lost` resolves if the event won't
+    /// come any more, to what everybody who waits for it gets then.
     pub(crate) async fn exit(
         &self,
         register: impl FnOnce(EventOptions, *const c_void) -> Result<()>,
         already_exited: impl Future<Output = Result<Option<String>>>,
+        lost: impl Future<Output = Error>,
     ) -> Result<String> {
         match self.watch(register) {
             Err(error) if says_exited(&error) => return Ok(String::new()),
@@ -347,7 +349,11 @@ impl Events {
                 Err(_) => {}
             }
         }
-        shared.exit.wait().await
+        let lost = async {
+            shared.exit.set(Err(lost.await));
+            shared.exit.wait().await
+        };
+        race(shared.exit.wait(), lost).await
     }
 
     /// Leaves the callback registered for good, because HCS may still use
@@ -472,6 +478,7 @@ pub(crate) unsafe extern "system" fn event_callback(
 
 #[cfg(test)]
 pub(super) mod tests {
+    use core::future::{pending, ready};
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
@@ -501,6 +508,7 @@ pub(super) mod tests {
                     Ok(())
                 },
                 async { Ok(None) },
+                pending(),
             ));
             let mut task = Context::from_waker(Waker::noop());
             assert!(exit.as_mut().poll(&mut task).is_pending());
@@ -518,7 +526,8 @@ pub(super) mod tests {
 
         // Every later wait gets the same document, without asking HCS.
         for _ in 0..2 {
-            let exit = pin!(events.exit(|_, _| unreachable!(), async { unreachable!() }));
+            let exit = events.exit(|_, _| unreachable!(), async { unreachable!() }, pending());
+            let exit = pin!(exit);
             let mut task = Context::from_waker(Waker::noop());
             assert_eq!(exit.poll(&mut task), Poll::Ready(Ok("{}".to_owned())));
         }
@@ -527,9 +536,29 @@ pub(super) mod tests {
     #[test]
     fn exit_before_registering_is_found() {
         let events = Events::default();
-        let exit = pin!(events.exit(|_, _| Ok(()), async { Ok(Some("done".to_owned())) }));
+        let done = async { Ok(Some("done".to_owned())) };
+        let exit = pin!(events.exit(|_, _| Ok(()), done, pending()));
         let mut task = Context::from_waker(Waker::noop());
         assert_eq!(exit.poll(&mut task), Poll::Ready(Ok("done".to_owned())));
+    }
+
+    #[test]
+    fn a_lost_exit_ends_every_wait() {
+        let events = Events::default();
+        let mut task = Context::from_waker(Waker::noop());
+        let wait = || events.exit(|_, _| Ok(()), async { Ok(None) }, pending());
+        let mut before = pin!(wait());
+        assert!(before.as_mut().poll(&mut task).is_pending());
+        {
+            let lost = ready(Error::new(codes::E_ABORT));
+            let noticed = pin!(events.exit(|_, _| Ok(()), async { Ok(None) }, lost));
+            let error = Error::new(codes::E_ABORT);
+            assert_eq!(noticed.poll(&mut task), Poll::Ready(Err(error)));
+        }
+        for wait in [before, pin!(wait())] {
+            let error = Error::new(codes::E_ABORT);
+            assert_eq!(wait.poll(&mut task), Poll::Ready(Err(error)));
+        }
     }
 
     #[test]
