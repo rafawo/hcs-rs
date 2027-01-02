@@ -74,7 +74,7 @@ Images and layers:
 - New feature `pull`: pulls Windows and Linux images from registries, with their configuration, and checks what is in their layers against the images' digests. The feature `dkreg` does the same without a TLS library, for programs that bring their own.
 - New feature `storage`: sets up base images, and the disks that containers and VMs write to.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
-- New feature `images`: reads, applies and captures WIM files, and installs one as a utility VM's image.
+- New feature `images`: reads, applies and captures WIM files, names the images in them, and installs one as a utility VM's image.
 
 Project:
 

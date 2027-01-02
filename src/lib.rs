@@ -27,8 +27,8 @@
 //! # What the modules have in common
 //!
 //! Every error is an [`Error`]. Its detail is what HCS or HCN said about it,
-//! if they said anything, and its code can be compared with those in
-//! [`codes`].
+//! if they said anything, which `{error:#}` prints too. Its code can be
+//! compared with those in [`codes`].
 //!
 //! Handles close on drop; `handle` has the ways to pass them to and from other
 //! code. What HCS answers later blocks, and has an `*_async` form that can be

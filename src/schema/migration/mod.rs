@@ -34,15 +34,19 @@ pub struct MigrationInitializeOptions {
     )]
     pub memory_transfer_throttle_params: Option<MemoryMigrationTransferThrottleParams>,
 
-    /// How to compress the memory that is sent.
+    /// How to compress the memory that is sent. The migration fails if only one
+    /// side has this.
     #[serde(rename = "CompressionSettings", skip_serializing_if = "is_default")]
     pub compression_settings: Option<MigrationCompressionSettings>,
 
-    /// Whether checksums verify the memory that was sent.
+    /// Whether checksums verify the memory that was sent. Where this was tried,
+    /// Windows Server 2025 didn't support it: the migration fails when the VM is
+    /// already paused.
     #[serde(rename = "ChecksumVerification", skip_serializing_if = "is_default")]
     pub checksum_verification: Option<bool>,
 
-    /// Whether to trace how the migration performs.
+    /// Whether to trace how the migration performs. The migration fails if only
+    /// one side has this.
     #[serde(rename = "PerfTracingEnabled", skip_serializing_if = "is_default")]
     pub perf_tracing_enabled: Option<bool>,
 

@@ -28,7 +28,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use serde_json::Value;
-use winerror_rs::{Result, codes};
+use winerror_rs::{Error, Result, codes};
 
 use super::{CLOSE_TIMEOUT, Guest, Machine, socket_service_path};
 use crate::Guid;
@@ -144,8 +144,14 @@ pub(super) fn on_host(
 #[derive(Debug)]
 enum Undo {
     Request(ModifySettingRequest),
-    /// Ends what is left of a Linux container.
-    Container(String),
+    /// Ends what is left of a Linux container. Without `force`, only one that
+    /// was never started.
+    Container {
+        id: String,
+        force: bool,
+    },
+    /// Lets another container have a namespace's ID in a Linux guest.
+    Namespace(Key, String),
     /// Stops using what containers share, which the last one removes.
     Shared(Key),
     /// Lets others add it again, now that it is removed.
@@ -307,14 +313,36 @@ impl Resources {
     }
 
     /// Remembers that the container `id` exists, which has to go before what it
-    /// uses. Don't call this if creating it failed: another one may have the
-    /// ID.
+    /// uses.
     pub(crate) fn container_created(&mut self, id: &str) {
         // Windows's agent knows itself when a container is gone.
         if self.machine.guest == Guest::Linux {
-            self.begin(format!("the container {id}"));
-            self.current().undo.push(Undo::Container(id.to_owned()));
+            for added in &mut self.added {
+                // The agent never gives a namespace to another one.
+                added
+                    .undo
+                    .retain(|undo| !matches!(undo, Undo::Namespace(..)));
+            }
+            self.end_later(id, true);
         }
+    }
+
+    /// Remembers that creating the container `id` failed. If a Linux agent can't
+    /// give it its network, it forgets a container that is there already.
+    pub(crate) fn container_failed(&mut self, id: &str, error: &Error) {
+        // These are the agent's codes for a step that failed. With any other, such
+        // as for a wrong document, an older container may have the ID.
+        let by_agent = matches!(error.code(), codes::E_FAIL | codes::ERROR_NOT_FOUND);
+        if by_agent && self.machine.guest == Guest::Linux {
+            self.end_later(id, false);
+        }
+    }
+
+    /// Ends the Linux container `id` before anything else is removed.
+    fn end_later(&mut self, id: &str, force: bool) {
+        self.begin(format!("the container {id}"));
+        let id = id.to_owned();
+        self.current().undo.push(Undo::Container { id, force });
     }
 
     /// Reserves the folder `path` in the guest to mount something there.
@@ -448,12 +476,17 @@ impl Resources {
                         return Err(error.context(format!("{what} stays attached to the VM")));
                     }
                 }
-                Undo::Container(id) => {
+                Undo::Container { id, force } => {
                     // If the caller stops waiting, a later call does it again.
-                    self.added[index].undo.push(Undo::Container(id.clone()));
-                    machine.end_container(&id).await;
+                    let again = Undo::Container {
+                        id: id.clone(),
+                        force,
+                    };
+                    self.added[index].undo.push(again);
+                    machine.end_container(&id, force).await;
                     self.added[index].undo.pop();
                 }
+                Undo::Namespace(key, id) => machine.sharing.give_path(&key, id),
                 Undo::Shared(key) => {
                     if let Some(undo) = machine.sharing.stop_using(&key) {
                         let steps = &mut self.added[index].undo;
@@ -580,8 +613,10 @@ impl Machine {
     /// doesn't tell the agent. So a container that was never started still has
     /// its first process, which waits to be started and keeps the container's
     /// disks in use, and `runc` still knows all others.
-    async fn end_container(&self, id: &str) {
-        let delete = Command::linux(&self.system, "runc").args(["delete", "--force", id]);
+    async fn end_container(&self, id: &str, force: bool) {
+        let force = force.then_some("--force");
+        let delete = Command::linux(&self.system, "runc").arg("delete");
+        let delete = delete.args(force).arg(id);
         // If it fails, so does unmounting the disks, which says why.
         let _ = delete.status_async().await;
     }

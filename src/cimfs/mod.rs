@@ -137,6 +137,10 @@ pub struct ImageWriter {
     seal: Option<PathBuf>,
 }
 
+// SAFETY: CimFS doesn't tie its handles to threads, and every method that uses
+// them borrows the writer mutably.
+unsafe impl Send for ImageWriter {}
+
 impl ImageWriter {
     fn open(folder: &Path, existing: Option<&str>, new: Option<&str>) -> Result<Self> {
         let folder_arg = WideArg::path(folder)?;
@@ -383,6 +387,7 @@ impl Drop for ImageWriter {
 /// in the next run, and take it over there with
 /// [`from_volume_id`](Self::from_volume_id).
 #[derive(Debug)]
+#[must_use = "dropping it dismounts the image"]
 pub struct MountedImage {
     /// `None` once dismounted.
     volume: Option<Guid>,

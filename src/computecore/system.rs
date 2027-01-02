@@ -709,6 +709,9 @@ impl ComputeSystem {
     }
 
     /// Opens the process `process_id` in the compute system, with all access.
+    ///
+    /// Of one that had ended before, HCS mostly doesn't know the exit code. Then
+    /// its status has the `ExitCode` 0 and the `LastWaitResult` 0x80070490.
     pub fn open_process(&self, process_id: u32) -> Result<Process> {
         // SAFETY: the handle is open and `process` receives the handle.
         let process = object::open(|process| unsafe {

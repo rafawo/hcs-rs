@@ -391,15 +391,12 @@ impl GuestListener {
 
     /// Waits as [`accept`](Self::accept) does, for an agent that was connected
     /// before: in a VM that was restored, cloned or migrated, or after the
-    /// connection was lost or [closed](GuestConnection::close). A
-    /// [pause](UtilityVm::pause) doesn't end it.
+    /// connection was [closed](GuestConnection::close). If the last connection
+    /// is still open, as it is after a [pause](UtilityVm::pause), this returns
+    /// it.
     ///
-    /// The processes in a VM that was restored, cloned or migrated lost their
-    /// streams. A Linux process that prints more to a pipe then ends, or stops
-    /// until it is killed. So does the first process of a container, and a
-    /// process of the VM itself, if its output is
-    /// [`Null`](crate::container::Stdio::Null). To let one go on, redirect the
-    /// output in its command, such as `sh -c "server > /dev/null 2>&1"`.
+    /// Call it at once. Until it returns, a Linux VM can
+    /// [crash](UtilityVm#what-the-programs-in-it-lose).
     ///
     /// While this waits, a program in a Linux VM that may use vsock sockets
     /// could connect in the agent's place, also one in a container.
@@ -411,7 +408,11 @@ impl GuestListener {
     /// Resolves when the agent has connected, as
     /// [`accept_again`](Self::accept_again) describes.
     pub async fn accept_again_async(&mut self) -> Result<GuestConnection> {
-        self.connected(None).await
+        match self.last.get() {
+            // The agent doesn't make another one.
+            Ok(guest) => Ok(guest),
+            Err(_) => self.connected(None).await,
+        }
     }
 
     async fn connected(&mut self, config: Option<Value>) -> Result<GuestConnection> {
@@ -464,18 +465,15 @@ struct Inner {
     next_port: AtomicU32,
 }
 
-/// A connection to the agent in a VM. Clones share it, and it closes when
-/// they, and the containers and processes from it, are dropped. That doesn't
-/// stop anything in the VM, unless it is a confidential Windows VM. The agent
-/// of one connects only once, and Windows crashes when that connection ends, so
-/// keep a clone for as long as the VM runs.
-///
-/// [`UtilityVm::disk`] and the methods like it use the last connection that was
-/// accepted, and don't keep it open.
+/// A connection to the agent in a VM. Clones share it, and the
+/// [`UtilityVm`] has one: [`disk`](UtilityVm::disk) and the methods like it use
+/// the connection that was accepted last. So it stays open until the VM stops,
+/// also if it is dropped here. Only [`close`](Self::close) ends it before.
 ///
 /// Requests have no timeout. In async code, a runtime's timeout can drop the
 /// future of one. The guest still does what it was asked to. In blocking code,
-/// [`close`](Self::close) ends them from another thread.
+/// `close` ends them from another thread.
+///
 #[derive(Clone)]
 pub struct GuestConnection {
     inner: Arc<Inner>,
@@ -491,30 +489,23 @@ impl fmt::Debug for GuestConnection {
     }
 }
 
-/// The connection that a VM's agent made last, for what the crate itself asks
-/// the agent. This doesn't keep it open.
+/// The connection that a VM's agent made last. The VM has this, so it stays
+/// open for as long as the VM runs.
 #[derive(Debug, Default)]
-pub(crate) struct LastConnection(Mutex<Option<(Weak<Inner>, Arc<GuestCapabilities>)>>);
+pub(crate) struct LastConnection(Mutex<Option<GuestConnection>>);
 
 impl LastConnection {
     fn set(&self, guest: &GuestConnection) {
-        let inner = Arc::downgrade(&guest.inner);
-        *lock(&self.0) = Some((inner, Arc::clone(&guest.capabilities)));
+        let earlier = lock(&self.0).replace(guest.clone());
+        drop(earlier);
     }
 
     /// Fails if there is none, or if it has closed.
     pub(crate) fn get(&self) -> Result<GuestConnection> {
         let last = lock(&self.0).clone();
-        let guest = last.and_then(|(inner, capabilities)| {
-            let inner = inner.upgrade()?;
-            Some(GuestConnection {
-                inner,
-                capabilities,
-            })
-        });
-        let guest = guest.ok_or_else(|| {
-            let detail = "the guest's agent is needed for this, and the VM has no open \
-                          `GuestConnection`: accept one with a `GuestListener`, and keep it";
+        let guest = last.ok_or_else(|| {
+            let detail = "the guest's agent is needed for this, and the VM has no \
+                          `GuestConnection`: accept one with a `GuestListener`";
             Error::with_detail(codes::HCS_E_CONNECTION_CLOSED, detail)
         })?;
         guest.inner.bridge.check()?;
@@ -746,10 +737,14 @@ impl GuestConnection {
         Ok(Child::from_guest(process, Pipes::default()))
     }
 
-    /// Closes the connection, also for its clones, as dropping all of them
-    /// does. Everything that waits for the guest fails with
-    /// `HCS_E_CONNECTION_CLOSED`, and so does what comes later.
-    /// [`GuestListener::accept_again`] gets a new connection.
+    /// Closes the connection, also for its clones. Everything that waits for
+    /// the guest fails with `HCS_E_CONNECTION_CLOSED`, and so does what comes
+    /// later. [`GuestListener::accept_again`] gets a new connection.
+    ///
+    /// Only do this if nothing runs in the VM any more. Microsoft's agent for
+    /// Linux crashes, and the VM with it, if it loses the connection, and then a
+    /// process ends or a request is done before it has another one. Windows in
+    /// a confidential VM crashes at once, as its agent connects only one time.
     pub fn close(&self) {
         self.inner.bridge.close();
     }

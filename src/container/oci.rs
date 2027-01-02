@@ -49,7 +49,6 @@ pub(crate) fn process() -> Value {
             "effective": CAPABILITIES,
             "permitted": CAPABILITIES,
         },
-        "noNewPrivileges": true,
     })
 }
 

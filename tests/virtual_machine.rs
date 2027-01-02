@@ -48,6 +48,8 @@ use hcs_rs::schema::virtual_machines::resources::storage::{
 use hcs_rs::sockets::{NamedPipeOptions, NamedPipeStream};
 use hcs_rs::storage;
 use hcs_rs::utility_vm::{CpuGroup, DiskSlot, UtilityVm};
+#[cfg(feature = "guest")]
+use hcs_rs::{guest::GuestConnection, utility_vm::UtilityVmBuilder};
 use nat::Nat;
 use winutils_rs::guid::Guid;
 
@@ -663,6 +665,16 @@ fn runs_linux_containers() {
         "echo made > /made.txt; chown 1:2 /made.txt; rm /etc/motd; rm -r /srv; sync",
     );
     one.close().unwrap();
+    // The agent would fail to put these together, and delete the changes.
+    let colon = vm.disk(&base).read_only().guest_path("/layers/alpine:3");
+    let mut colon = colon.attach().unwrap();
+    for layers in [&[][..], &[base.as_path()]] {
+        let refused = LinuxContainer::builder(&format!("{id}-refused"));
+        let error = refused.create_in(&vm, &scratch, layers).unwrap_err();
+        println!("{error:?}");
+        assert_eq!(error.code(), codes::E_INVALIDARG);
+    }
+    colon.detach().unwrap();
     let mut archive = Vec::new();
     let exported = linux::export_scratch(&scratch, &mut archive).unwrap();
     println!("{exported:?}");
@@ -758,7 +770,10 @@ fn sets_up_linux_processes() {
         .stdout(Stdio::Piped)
         .stderr(Stdio::Piped)
         .processor_count(1)
-        .configure(|spec| spec["process"]["capabilities"] = serde_json::json!({}))
+        .configure(|spec| {
+            spec["process"]["capabilities"] = serde_json::json!({});
+            spec["process"]["noNewPrivileges"] = true.into();
+        })
         .create_in(&vm, &scratch, &[&base])
         .unwrap();
     let owned = ComputeSystem::enumerate(Some(r#"{"Owners":["hcs-rs-test-owner"]}"#));
@@ -1270,11 +1285,19 @@ fn connects_a_container_to_two_endpoints() {
     let adapters = adapters.adapter(second_id, Guid::new().unwrap());
     let mut adapters = adapters.attach().unwrap();
 
-    let container = LinuxContainer::builder(&format!("{id}-container"))
-        .command(["sleep", "600"])
-        .network_namespace(nat.namespace)
-        .create_in(&vm, &scratch, &[&layer])
-        .unwrap();
+    let create = |name: &str, program: &str| {
+        LinuxContainer::builder(&format!("{id}-{name}"))
+            .command([program, "600"])
+            .network_namespace(nat.namespace)
+            .create_in(&vm, &scratch, &[&layer])
+    };
+    // One that can't be created leaves nothing, and the adapters for the next.
+    println!("{:?}", create("wrong", "no-such-program").unwrap_err());
+    let output = vm.command("runc").arg("list").output().unwrap();
+    let list = text(&output.stdout);
+    println!("{list}");
+    assert!(output.status.success() && !list.contains(&id), "{output:?}");
+    let container = create("container", "sleep").unwrap();
     container.start().unwrap();
     let run = |line: &str| {
         let output = container.command("sh").args(["-c", line]).output().unwrap();
@@ -1371,6 +1394,13 @@ fn talks_to_the_agent_without_hcs() {
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("{guest:?}");
+
+    // The VM keeps the connection open. Without it, the agent would crash when
+    // this program ends, and the VM with it.
+    drop(guest.command("sleep").arg("1").spawn().unwrap());
+    drop(guest);
+    std::thread::sleep(Duration::from_secs(2));
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
 
     let disk = vm.disk(&layer).read_only().guest_path("/layer");
     let mut disk = disk.attach().unwrap();
@@ -1571,7 +1601,8 @@ fn talks_to_the_agent_without_hcs() {
     // Without the VM, everything that waits ends.
     let sleep = guest.command("sleep").arg("1000").spawn().unwrap();
     std::thread::scope(|scope| {
-        let accepting = scope.spawn(|| listener.accept_again(Some(TIMEOUT)).unwrap_err());
+        // The agent makes no second connection while it has this one.
+        let accepting = scope.spawn(|| listener.accept(Some(TIMEOUT)).unwrap_err());
         std::thread::sleep(short);
         vm.close().unwrap();
         let error = accepting.join().unwrap();
@@ -1816,12 +1847,39 @@ const COUNTER: &str =
     "echo was here > /marker; i=0; while true; do i=$((i+1)); echo $i > /count; sleep 0.1; done";
 
 #[cfg(feature = "guest")]
-fn count(guest: &hcs_rs::guest::GuestConnection) -> u64 {
+fn count(guest: &GuestConnection) -> u64 {
     // The file is empty for a moment.
     let script = "while ! grep . /count; do :; done";
     let output = guest.command("sh").args(["-c", script]).output().unwrap();
     text(&output.stdout).parse().unwrap()
 }
+
+#[cfg(feature = "guest")]
+fn run(guest: &GuestConnection, script: &str) -> String {
+    let output = guest.command("sh").args(["-c", script]).output().unwrap();
+    text(&output.stdout)
+}
+
+/// Describes a VM with the disk that another one got at the LUN 5 while it ran.
+#[cfg(feature = "guest")]
+fn with_disk(vm: UtilityVmBuilder, disk: &Path) -> UtilityVmBuilder {
+    use hcs_rs::schema::virtual_machines::resources::storage::Attachment;
+
+    let data = Attachment {
+        path: disk.to_string_lossy().into_owned(),
+        ..Attachment::default()
+    };
+    vm.configure(|vm| {
+        for controller in vm.devices.scsi.values_mut() {
+            controller.attachments.insert(5, data.clone());
+        }
+    })
+}
+
+/// Writes to a file on a disk, and reads it from there.
+#[cfg(feature = "guest")]
+const APPEND: &str = "echo after >> /data/file && sync && \
+                      echo 3 > /proc/sys/vm/drop_caches && cat /data/file";
 
 /// Pauses a Linux VM, saves it to a file, and starts it again from there.
 #[cfg(feature = "guest")]
@@ -1830,7 +1888,6 @@ fn saves_and_restores_a_linux_vm() {
     use hcs_rs::computecore::{grant_vm_access, processor_compatibility_from_saved_state};
     use hcs_rs::guest::GuestListener;
     use hcs_rs::schema::processors::VmProcessorRequirements;
-    use hcs_rs::schema::virtual_machines::resources::storage::Attachment;
 
     let Some(folder) = linux_guest() else { return };
     let dir = temp_dir("saved-vm");
@@ -1850,10 +1907,6 @@ fn saves_and_restores_a_linux_vm() {
     vm.start().unwrap();
     let guest = listener.accept(Some(TIMEOUT)).unwrap();
     println!("booted in {:?}", booting.elapsed());
-    let run = |guest: &hcs_rs::guest::GuestConnection, script: &str| {
-        let output = guest.command("sh").args(["-c", script]).output().unwrap();
-        text(&output.stdout)
-    };
     // A disk that it gets while it runs.
     let disk = dir.join("data.vhdx");
     storage::create_linux_scratch(&disk, 1 << 30).unwrap();
@@ -1909,19 +1962,8 @@ fn saves_and_restores_a_linux_vm() {
         std::fs::copy(&disk, &copy).unwrap();
         grant_vm_access(&id(name), &copy).unwrap();
         let restoring = std::time::Instant::now();
-        let vm = describe(name)
-            .configure(|vm| {
-                let data = Attachment {
-                    path: copy.to_string_lossy().into_owned(),
-                    ..Attachment::default()
-                };
-                for controller in vm.devices.scsi.values_mut() {
-                    controller.attachments.insert(5, data.clone());
-                }
-            })
-            .restored_from(&state)
-            .create()
-            .unwrap();
+        let vm = with_disk(describe(name), &copy).restored_from(&state);
+        let vm = vm.create().unwrap();
         let log = Log::default();
         let mut listener = GuestListener::bind_with_log(&vm, log.clone()).unwrap();
         vm.start().unwrap();
@@ -1929,10 +1971,7 @@ fn saves_and_restores_a_linux_vm() {
         let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
         println!("{name} answers after {:?}", restoring.elapsed());
         assert_eq!(run(&guest, "cat /marker"), "was here");
-        // Without the cache, this needs the disk.
-        let script = "echo after >> /data/file && sync && \
-                      echo 3 > /proc/sys/vm/drop_caches && cat /data/file";
-        assert_eq!(run(&guest, script), "before\nafter");
+        assert_eq!(run(&guest, APPEND), "before\nafter");
         let now = count(&guest);
         println!("{name}: {before} to {now}");
         assert!((before..before + 200).contains(&now));
@@ -1985,10 +2024,6 @@ fn clones_a_linux_vm() {
         .collect();
     // The clones keep it.
     drop(template);
-    let run = |guest: &hcs_rs::guest::GuestConnection, script: &str| {
-        let output = guest.command("sh").args(["-c", script]).output().unwrap();
-        text(&output.stdout)
-    };
     for (name, _, guest) in &clones {
         assert!(count(guest) >= before);
         assert_eq!(run(guest, "cat /marker"), "was here");
@@ -2132,67 +2167,100 @@ fn saves_and_restores_a_windows_vm() {
 #[cfg(feature = "guest")]
 #[test]
 fn migrates_a_running_vm() {
+    use hcs_rs::computecore::grant_vm_access;
     use hcs_rs::guest::GuestListener;
-    use hcs_rs::schema::migration::MigrationFinalOperation;
+    use hcs_rs::schema::migration::{
+        MigrationCompressionSettings, MigrationEvent, MigrationFinalOperation,
+        MigrationInitializeOptions, MigrationResult, OperationSystemMigrationNotificationInfo,
+    };
     use hcs_rs::utility_vm::MigrationInfo;
-    use std::net::{Shutdown, TcpListener, TcpStream};
 
     let Some(folder) = linux_guest() else { return };
-    let describe = |name: &str| {
-        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
-        UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
-            .memory_mb(512)
-            .external_guest_connection()
-            .migratable()
+    // What is reported of a VM's migration, for as long as the first value lives.
+    let watch = |vm: &UtilityVm| {
+        let (seen, events) = mpsc::channel();
+        let mut system = ComputeSystem::open(vm.id()).unwrap();
+        let options = EventOptions::LIVE_MIGRATION;
+        let set = system.set_callback(options, move |event| {
+            if let (EventKind::LiveMigration, Some(data)) = (event.kind(), event.data()) {
+                println!("{data}");
+                let info: OperationSystemMigrationNotificationInfo =
+                    serde_json::from_str(data).unwrap();
+                let _ = seen.send((info.event, info.result));
+            }
+        });
+        set.unwrap();
+        (system, events)
     };
-    let mut vm = describe("source").create().unwrap();
-    let mut listener = GuestListener::bind(&vm).unwrap();
-    vm.start().unwrap();
-    let mut guest = listener.accept(Some(TIMEOUT)).unwrap();
-    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
-    std::thread::sleep(Duration::from_secs(1));
+    let (mut vm, mut guest, counter) = start_counting(migratable("source", &folder));
     if common::windows_build() < 26100 {
         let error = vm.prepare_migration().unwrap_err();
         assert_eq!(error.code(), codes::ERROR_PROC_NOT_FOUND);
         vm.close().unwrap();
         return;
     }
+    // A disk that it gets while it runs, and that both hosts reach.
+    let dir = temp_dir("migrated-vm");
+    let disk = dir.join("data.vhdx");
+    storage::create_linux_scratch(&disk, 1 << 30).unwrap();
+    let data = vm.disk(&disk).format().lun(5).guest_path("/data");
+    let mut data = Some(data.attach().unwrap());
+    run(&guest, "echo before > /data/file");
+    let mut written = "before".to_owned();
 
     for name in ["destination", "next-destination"] {
         let before = count(&guest);
         let started = std::time::Instant::now();
-        let info = vm.prepare_migration().unwrap();
+        // Both sides have to compress, or nothing is sent.
+        let compression = MigrationCompressionSettings {
+            throttle_worker_count: Some(1),
+        };
+        let options = MigrationInitializeOptions {
+            compression_settings: (name == "destination").then_some(compression),
+            ..MigrationInitializeOptions::default()
+        };
+        let info = vm.prepare_migration_with(&options).unwrap();
         // On another host, this and the connection would go over the network.
         let info = serde_json::to_string(&info).unwrap();
         let info: MigrationInfo = serde_json::from_str(&info).unwrap();
-        let destination = describe(name).migrated_from(&info).create().unwrap();
+        let destination = with_disk(migratable(name, &folder), &disk).migrated_from(&info);
+        let destination = destination.create().unwrap();
+        grant_vm_access(destination.id(), &disk).unwrap();
+        let watches = [watch(&vm), watch(&destination)];
         let mut listener = GuestListener::bind(&destination).unwrap();
-        let network = TcpListener::bind("127.0.0.1:0").unwrap();
-        let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
-        let (far, _) = network.accept().unwrap();
+        let (near, far) = connected();
         std::thread::scope(|scope| {
             let receiving = scope.spawn(|| destination.receive(&far, &info));
             let sent = vm.send(&near, &info);
             if sent.is_err() {
-                // The other side would wait forever.
-                near.shutdown(Shutdown::Both).unwrap();
+                // It doesn't notice, and would wait for five minutes.
+                destination.terminate().unwrap();
             }
             let received = receiving.join().unwrap();
             println!("sent: {sent:?}, received: {received:?}");
             sent.and(received).unwrap();
         });
-        vm.finish_migration(MigrationFinalOperation::Stop).unwrap();
+        let done = (
+            Some(MigrationEvent::MigrationDone),
+            Some(MigrationResult::Success),
+        );
+        for (_, events) in &watches {
+            while events.recv_timeout(TIMEOUT).unwrap() != done {}
+        }
         destination
             .finish_migration(MigrationFinalOperation::Resume)
             .unwrap();
+        vm.finish_migration(MigrationFinalOperation::Stop).unwrap();
         println!("moved in {:?}", started.elapsed());
         vm.close().unwrap();
+        drop(data.take());
 
         // The same programs still run.
         vm = destination;
         guest = listener.accept_again(Some(TIMEOUT)).unwrap();
-        let output = guest.command("cat").arg("/marker").output().unwrap();
-        assert_eq!(text(&output.stdout), "was here");
+        assert_eq!(run(&guest, "cat /marker"), "was here");
+        written += "\nafter";
+        assert_eq!(run(&guest, APPEND), written);
         let after = count(&guest);
         println!("counted to {before}, then {after}");
         assert!(after >= before);
@@ -2207,32 +2275,48 @@ fn migrates_a_running_vm() {
     guest.command("kill").arg("-9").arg(&id).status().unwrap();
     assert!(counter.wait_timeout(TIMEOUT).unwrap().is_some());
     vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A Linux VM that can move to another host.
+#[cfg(feature = "guest")]
+fn migratable(name: &str, folder: &Path) -> UtilityVmBuilder {
+    let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+    UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+        .memory_mb(512)
+        .external_guest_connection()
+        .migratable()
+}
+
+/// Starts a Linux VM with a [`COUNTER`].
+#[cfg(feature = "guest")]
+fn start_counting(vm: UtilityVmBuilder) -> (UtilityVm, GuestConnection, Child) {
+    let vm = vm.create().unwrap();
+    let mut listener = hcs_rs::guest::GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept(Some(TIMEOUT)).unwrap();
+    let counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
+    std::thread::sleep(Duration::from_secs(1));
+    (vm, guest, counter)
+}
+
+/// Both ends of a connection, as if they were on two hosts.
+#[cfg(feature = "guest")]
+fn connected() -> (std::net::TcpStream, std::net::TcpStream) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    (near, listener.accept().unwrap().0)
 }
 
 /// A running Linux VM with a [`COUNTER`] that couldn't be sent to another host.
 /// It must not have moved before: if its migration fails then, the Host Compute
 /// Service crashes when it ends.
 #[cfg(feature = "guest")]
-fn fail_to_send(id: &str, folder: &Path) -> (UtilityVm, hcs_rs::guest::GuestConnection) {
-    use hcs_rs::guest::GuestListener;
-    use std::net::{Shutdown, TcpListener, TcpStream};
-
-    let vm = UtilityVm::linux(id, &folder.join("kernel"), &folder.join("initrd.img"))
-        .memory_mb(512)
-        .external_guest_connection()
-        .migratable()
-        .create()
-        .unwrap();
-    let mut listener = GuestListener::bind(&vm).unwrap();
-    vm.start().unwrap();
-    let guest = listener.accept(Some(TIMEOUT)).unwrap();
-    let _counter = guest.command("sh").args(["-c", COUNTER]).spawn().unwrap();
-    std::thread::sleep(Duration::from_secs(1));
-
+fn fail_to_send(name: &str, folder: &Path) -> (UtilityVm, GuestConnection) {
+    let (vm, guest, _) = start_counting(migratable(name, folder));
     let info = vm.prepare_migration().unwrap();
-    let network = TcpListener::bind("127.0.0.1:0").unwrap();
-    let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
-    near.shutdown(Shutdown::Both).unwrap();
+    let (near, _) = connected();
+    near.shutdown(std::net::Shutdown::Both).unwrap();
     println!("not sent: {:#}", vm.send(&near, &info).unwrap_err());
     (vm, guest)
 }
@@ -2247,16 +2331,95 @@ fn a_vm_that_was_not_sent_can_only_be_closed() {
     if common::windows_build() < 26100 {
         return;
     }
-    let id = format!("hcs-rs-test-not-sent-{}", std::process::id());
-    let (vm, guest) = fail_to_send(&id, &folder);
-    let resumed = vm.finish_migration(MigrationFinalOperation::Resume);
-    assert_eq!(resumed.unwrap_err().code(), codes::HCS_E_INVALID_STATE);
+    let (vm, guest) = fail_to_send("not-sent", &folder);
+    for refused in [
+        vm.finish_migration(MigrationFinalOperation::Resume),
+        vm.pause(),
+        vm.resume(),
+        vm.save_as_template(),
+        vm.prepare_migration().map(drop),
+    ] {
+        assert_eq!(refused.unwrap_err().code(), codes::HCS_E_INVALID_STATE);
+    }
     let canceled = vm.cancel_migration().unwrap_err();
     assert_eq!(canceled.code(), codes::ERROR_PROC_NOT_FOUND);
     let before = count(&guest);
     std::thread::sleep(Duration::from_secs(1));
     assert!(count(&guest) > before);
     vm.close().unwrap();
+}
+
+/// If the destination fails once it has everything, Windows can't go on with the VM.
+/// But it can be saved, and its programs go on in a VM that starts from there.
+#[cfg(feature = "guest")]
+#[test]
+fn saves_a_vm_whose_move_failed_at_the_end() {
+    use hcs_rs::guest::GuestListener;
+    use hcs_rs::schema::migration::MigrationFinalOperation;
+
+    let Some(folder) = linux_guest() else { return };
+    if common::windows_build() < 26100 {
+        return;
+    }
+    let dir = temp_dir("stranded");
+    let state = dir.join("state.vmrs");
+    let (vm, guest, _) = start_counting(migratable("stranded", &folder));
+    let before = count(&guest);
+    let info = vm.prepare_migration().unwrap();
+    assert_eq!(
+        vm.save(&state).unwrap_err().code(),
+        codes::HCS_E_INVALID_STATE
+    );
+    // Windows Server 2025 can't do this, and only says so at the end.
+    let destination = migratable("stranded-destination", &folder)
+        .migrated_from(&info)
+        .configure(|vm| {
+            let options = vm.migration_options.as_mut().unwrap();
+            options.checksum_verification = Some(true);
+        })
+        .create()
+        .unwrap();
+    let (near, far) = connected();
+    let sent = std::thread::scope(|scope| {
+        let receiving = scope.spawn(|| destination.receive(&far, &info));
+        let sent = vm.send(&near, &info);
+        // It doesn't notice, and would wait for five minutes.
+        destination.terminate().unwrap();
+        println!("received: {:?}", receiving.join().unwrap());
+        sent
+    });
+    destination.close().unwrap();
+    let Err(error) = sent else {
+        println!("this version of Windows has checksums");
+        return;
+    };
+    println!("not sent: {error:#}");
+    assert_eq!(error.code(), codes::E_FAIL);
+    for refused in [
+        vm.finish_migration(MigrationFinalOperation::Resume),
+        vm.resume(),
+    ] {
+        let error = refused.unwrap_err();
+        assert_eq!(error.code(), codes::HCS_E_INVALID_STATE);
+        assert!(error.detail().unwrap().contains("save the VM"), "{error:?}");
+    }
+    let saving = std::time::Instant::now();
+    vm.save(&state).unwrap();
+    vm.close().unwrap();
+
+    let vm = migratable("stranded-restored", &folder).restored_from(&state);
+    let vm = vm.create().unwrap();
+    let mut listener = GuestListener::bind(&vm).unwrap();
+    vm.start().unwrap();
+    let guest = listener.accept_again(Some(TIMEOUT)).unwrap();
+    println!("it runs again after {:?}", saving.elapsed());
+    let after = count(&guest);
+    println!("counted to {before}, then {after}");
+    assert!(after >= before);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(count(&guest) > after);
+    vm.close().unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// If the Host Compute Service ends, containers on the host end with it, and VMs
@@ -2293,7 +2456,7 @@ fn closes_what_outlives_the_service() {
     let ping = containers[0].command("ping").args(["-t", "127.0.0.1"]);
     let ping = ping.spawn().unwrap();
     let vms = ["closed", "dropped"].map(|name| start_linux_vm(&id(name), &folder));
-    let (not_sent, guest) = fail_to_send(&id("not-sent"), &folder);
+    let (not_sent, guest) = fail_to_send("service-not-sent", &folder);
 
     // `finish_migration` doesn't make this call, as the service crashes. With
     // "Stop", this VM would end.

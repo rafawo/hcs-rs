@@ -389,6 +389,7 @@ impl DoorbellMatch {
 /// `write` fail with `E_HANDLE` from then on, as they do once the host is torn
 /// down.
 #[derive(Debug)]
+#[must_use = "dropping it removes the mapping"]
 pub struct GuestMemoryAperture {
     device: DeviceInstance,
     /// The device's teardowns before this aperture was created.

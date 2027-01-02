@@ -122,6 +122,7 @@ pub struct ExportedLinuxLayer {
 
 /// Options for importing a Linux layer. [`import_layer`] uses the defaults.
 #[derive(Debug, Clone)]
+#[must_use = "options do nothing until they are used"]
 pub struct LinuxLayerImport {
     max_disk_size: u64,
     #[cfg(any(windows, feature = "dkreg"))]

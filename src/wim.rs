@@ -68,6 +68,7 @@ dll_functions! {
     fn WIMSetTemporaryPath(wim: HANDLE, path: PCWSTR) -> BOOL;
     fn WIMGetImageCount(wim: HANDLE) -> u32;
     fn WIMGetImageInformation(image: HANDLE, information: *mut *mut c_void, size: *mut u32) -> BOOL;
+    fn WIMSetImageInformation(image: HANDLE, information: *const c_void, size: u32) -> BOOL;
     fn WIMLoadImage(wim: HANDLE, index: u32) -> HANDLE;
     fn WIMApplyImage(image: HANDLE, path: PCWSTR, flags: u32) -> BOOL;
     fn WIMCaptureImage(wim: HANDLE, path: PCWSTR, flags: u32) -> HANDLE;
@@ -122,6 +123,10 @@ bitflags::bitflags! {
 /// A WIM file or an image in one. The image must close first.
 #[derive(Debug)]
 struct WimHandle(HANDLE);
+
+// SAFETY: Windows doesn't tie these handles to threads. It isn't known whether
+// two threads can use one at the same time, so they aren't `Sync`.
+unsafe impl Send for WimHandle {}
 
 impl WimHandle {
     fn new(handle: HANDLE) -> Result<Self> {
@@ -269,6 +274,7 @@ unsafe extern "system" fn on_message(
 #[derive(Debug)]
 pub struct WimFile {
     wim: WimHandle,
+    writable: bool,
 }
 
 impl WimFile {
@@ -291,7 +297,8 @@ impl WimFile {
                 path.display()
             ))
         })?;
-        let wim = Self { wim };
+        let writable = access & GENERIC_WRITE != 0;
+        let wim = Self { wim, writable };
         wim.set_temporary_folder(&std::env::temp_dir())?;
         Ok(wim)
     }
@@ -301,7 +308,7 @@ impl WimFile {
         Self::open_with(path, GENERIC_READ, OPEN_EXISTING, 0)
     }
 
-    /// Opens a WIM file to add images to it.
+    /// Opens a WIM file to add images to it, or to describe those in it.
     pub fn append(path: &Path) -> Result<Self> {
         Self::open_with(path, GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, 0)
     }
@@ -348,6 +355,45 @@ impl WimFile {
     /// The XML document that describes the image `index`, from 1.
     pub fn image_information(&self, index: u32) -> Result<String> {
         self.load(index)?.information()
+    }
+
+    /// Changes the XML document that describes the image `index`, from 1. That
+    /// gives it a name, for example:
+    ///
+    /// ```no_run
+    /// # fn main() -> hcs_rs::Result<()> {
+    /// use std::path::Path;
+    ///
+    /// use hcs_rs::wim::WimFile;
+    ///
+    /// let wim = WimFile::append(Path::new(r"C:\images\vm.wim"))?;
+    /// let name = "<NAME>Nano Server</NAME><DESCRIPTION>For tests</DESCRIPTION>";
+    /// wim.set_image_information(1, &format!("<IMAGE>{name}</IMAGE>"))?;
+    /// wim.close()?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The document replaces everything but what Windows adds itself, such as
+    /// sizes and times. To keep the rest, change what
+    /// [`image_information`](Self::image_information) returns. Its outermost element
+    /// has to be `IMAGE`, which Windows doesn't check.
+    pub fn set_image_information(&self, index: u32, information: &str) -> Result<()> {
+        // Windows would report success, and leave the file as it is.
+        if !self.writable {
+            return Err(invalid("the WIM file is only open for reading"));
+        }
+        let image = self.load(index)?;
+        // Windows expects the byte order mark that it writes itself.
+        let text: Vec<u16> = "\u{feff}"
+            .encode_utf16()
+            .chain(information.encode_utf16())
+            .collect();
+        let size = u32::try_from(size_of_val(&*text))
+            .map_err(|_| invalid("the description is too long"))?;
+        // SAFETY: the image is open, and the text has the size passed.
+        check_bool(unsafe { WIMSetImageInformation(image.0, text.as_ptr().cast(), size) }?)
+            .map_err(|error| error.context(format_args!("could not describe image {index}")))
     }
 
     fn load(&self, index: u32) -> Result<WimHandle> {

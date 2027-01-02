@@ -201,6 +201,7 @@ bitflags::bitflags! {
 /// the teardown must run on the thread that initialized the host, so
 /// `DeviceHost` is neither `Send` nor `Sync`. Its devices, and the
 /// [`DeviceInstance`]s they get, can be used from any thread.
+#[must_use = "dropping it stops its devices"]
 pub struct DeviceHost {
     handle: RawHcsHandle,
     /// Whether to tear the host down.

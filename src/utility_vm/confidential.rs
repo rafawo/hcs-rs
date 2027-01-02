@@ -54,7 +54,9 @@
 //! ```
 //!
 //! What is attached to the VM, such as with [`UtilityVm::disk`], goes through
-//! that connection too. What needs HCS's own one fails: [`UtilityVm::command`],
+//! that connection too. A Windows VM makes a new file system (ReFS) on every disk
+//! that it mounts, which needs 30 GB or more, and only mounts disks that it can
+//! write to. What needs HCS's own connection fails: [`UtilityVm::command`],
 //! and creating a [`Container`](crate::container::Container) or
 //! [`LinuxContainer`](crate::container::LinuxContainer) in the VM. Use
 //! [`GuestConnection`](crate::guest::GuestConnection)'s functions.
@@ -150,6 +152,110 @@
 //! - The order at the end matters. Once the agent fails to unmount something, it
 //!   refuses every change to disks and containers.
 //!
+//! # Containers in a Windows VM
+//!
+//! Microsoft's agent for Windows takes the layers as verified CimFS images, each
+//! in a file of its own ([`import_verified_block_layer`]), and an image that
+//! merges them ([`BlockImage::merge_verified`]). This runs a container:
+//!
+//! ```no_run
+//! use std::path::Path;
+//!
+//! use hcs_rs::Guid;
+//! use hcs_rs::container::ExitStatus;
+//! use hcs_rs::guest::GuestConnection;
+//! use hcs_rs::utility_vm::UtilityVm;
+//! use serde_json::{Value, json};
+//!
+//! /// `spec` is an OCI runtime specification that the policy allows. Its process
+//! /// has the arguments `args` and the folder `C:\`, and no user. `images` has the
+//! /// file and the name of the merged image, and then those of the layers, from the
+//! /// topmost down.
+//! fn run(
+//!     vm: &UtilityVm,
+//!     guest: &GuestConnection,
+//!     id: &str,
+//!     spec: &Value,
+//!     args: &[&str],
+//!     images: &[(&Path, &str)],
+//! ) -> hcs_rs::Result<ExitStatus> {
+//!     let change = |resource: &str, request: &str, settings: &Value| {
+//!         guest.modify(&json!({
+//!             "ResourceType": resource,
+//!             "RequestType": request,
+//!             "Settings": settings,
+//!         }))
+//!     };
+//!     let (mut disks, mut cims) = (Vec::new(), Vec::new());
+//!     for (file, name) in images {
+//!         let disk = vm.disk(file).controller(0).read_only().unmounted();
+//!         let disk = disk.attach()?;
+//!         let lun = disk.disk_slot().map(|slot| slot.lun);
+//!         cims.push(json!({ "CimName": name, "Lun": lun }));
+//!         disks.push(disk);
+//!     }
+//!     let volume = Guid::new()?;
+//!     let mounted = json!({
+//!         "BlockCIMs": cims,
+//!         "VolumeGUID": volume,
+//!         // The images are in files, without a file system around them.
+//!         "MountFlags": 0x10,
+//!         "ContainerID": id,
+//!     });
+//!     change("WCOWBlockCims", "Add", &mounted)?;
+//!     // The agent accepts the folder that is picked for it.
+//!     let mut scratch = vm.disk(Path::new(r"C:\scratch.vhdx")).attach()?;
+//!     let layers = format!(r"\\?\Volume{{{volume}}}\");
+//!     let root = json!({
+//!         "ContainerID": id,
+//!         "CombinedLayers": {
+//!             "ContainerRootPath": scratch.guest_path(),
+//!             "Layers": [{ "Id": volume, "Path": format!("{layers}Files") }],
+//!             "FilterType": "UnionFS",
+//!         },
+//!     });
+//!     change("CWCOWCombinedLayers", "Add", &root)?;
+//!
+//!     let document = json!({
+//!         "Spec": spec,
+//!         "CWCOWHostedSystem": {
+//!             "SchemaVersion": { "Major": 2, "Minor": 1 },
+//!             "Container": {
+//!                 "Storage": {
+//!                     "Layers": [{ "Id": volume, "Path": layers }],
+//!                     "Path": scratch.guest_path(),
+//!                 },
+//!             },
+//!         },
+//!     });
+//!     let container = guest.create_container(id, &document)?;
+//!     container.start()?;
+//!     // The agent takes no other program first.
+//!     let first = container.command(args[0]).args(&args[1..]);
+//!     let status = first.current_dir(r"C:\").status()?;
+//!     container.shutdown()?;
+//!     container.wait(None)?;
+//!
+//!     change("CWCOWCombinedLayers", "Remove", &root)?;
+//!     scratch.detach()?;
+//!     change("WCOWBlockCims", "Remove", &mounted)?;
+//!     for disk in disks.iter_mut().rev() {
+//!         disk.detach()?;
+//!     }
+//!     Ok(status)
+//! }
+//! ```
+//!
+//! - The policy has the root hashes of the images, which
+//!   [`BlockImage::root_hash`] reads.
+//! - Set up one container at a time. The agent works on several requests at once,
+//!   and hcsshim found that the VM restarts then.
+//! - Here too, the agent refuses every change once it failed to unmount
+//!   something.
+//!
+//! [`BlockImage::merge_verified`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/cimfs/struct.BlockImage.html#method.merge_verified
+//! [`BlockImage::root_hash`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/cimfs/struct.BlockImage.html#method.root_hash
+//! [`import_verified_block_layer`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/cim/fn.import_verified_block_layer.html
 //! [`LinuxLayerImport::dm_verity`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/struct.LinuxLayerImport.html#method.dm_verity
 
 use std::collections::BTreeMap;
@@ -451,8 +557,9 @@ impl UtilityVm {
     /// tested on real hardware**.
     ///
     /// Give the agent the same `policy` when it connects, with
-    /// [`GuestConnection::set_security_policy`]. Keep the connection for as long
-    /// as the VM runs: Windows crashes when its agent loses it.
+    /// [`GuestConnection::set_security_policy`]. Don't
+    /// [close](crate::guest::GuestConnection::close) the connection: Windows
+    /// crashes when its agent loses it.
     ///
     /// [`GuestConnection::set_security_policy`]: crate::guest::GuestConnection::set_security_policy
     pub fn confidential_windows(

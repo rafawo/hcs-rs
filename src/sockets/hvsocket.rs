@@ -438,19 +438,26 @@ impl HvSocketStream {
     /// Stops writing, so the other end reads the end of the data. This end
     /// can still read.
     ///
-    /// **Avoid this while a program in a VM still has something to send.** Rather
-    /// say how long a message is, or mark its end, and drop the whole stream when
-    /// everything is done. After this, Windows Server 2022 and 2025 have two bugs:
+    /// **Avoid this while the other end still has something to send.** Rather say how
+    /// long a message is, or mark its end, and drop the whole stream when
+    /// everything is done. After this, Windows Server 2022 and 2025 have two bugs
+    /// with VMs:
     ///
-    /// - If the program closes its socket before all that it sent has been taken
-    ///   here, its VM can't stop any more, not even by terminating it, until the
-    ///   host restarts. So from now on, up to 64 pieces of 4 KiB are read ahead,
-    ///   which is enough for short answers.
+    /// - If a program in a VM closes its socket before all that it sent has been
+    ///   taken here, its VM can't stop any more, not even by terminating it, until
+    ///   the host restarts. So from now on, up to 64 pieces of 4 KiB are read ahead.
+    ///   That is enough for short answers, but not for one that a program sends in
+    ///   hundreds of small pieces.
     /// - Of an answer from a Windows VM that is longer than 16 KiB, the rest can get
     ///   lost. Up to 6 in 1,000 connections end like that, with an error.
     ///
     /// A program of your own in the VM avoids both if it waits a moment before it
     /// closes its socket, such as 100 milliseconds, or on Windows sets `SO_LINGER`.
+    ///
+    /// Connections within the computer, such as to [`vm_id::LOOPBACK`], don't have
+    /// these. But if several of them do this at the same time, and get their answers
+    /// in many pieces, Windows Server 2022 can freeze completely, often within a
+    /// second.
     ///
     /// If the stream is dropped after this, its socket stays open until the other
     /// end closes too, or has sent more than what is read ahead.
