@@ -202,6 +202,11 @@ impl Running {
         }
     }
 
+    /// Whether the process has exited, as far as this program knows by now.
+    pub(super) fn has_exited(&self) -> bool {
+        block_on_until(self.exited(), Some(Instant::now())).is_some()
+    }
+
     /// Resolves when the process has exited.
     async fn exited(&self) -> Result<ExitStatus> {
         match self {
@@ -328,6 +333,11 @@ impl Child {
             overdue: OnceLock::new(),
             killer: None,
         }
+    }
+
+    /// The process without its streams.
+    pub(super) fn running(&self) -> Running {
+        self.process.clone()
     }
 
     pub(super) fn kill_on_drop(&mut self) {

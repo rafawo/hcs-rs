@@ -135,6 +135,19 @@ pub(crate) fn wait(system: &ComputeSystem, timeout: Option<Duration>) -> Result<
     within(timeout, stopped(system))
 }
 
+/// Waits for `system` to stop by itself, but not for long.
+pub(crate) async fn let_it_stop(system: &ComputeSystem) {
+    /// On busy machines, a container stopped 20 ms after its last process had
+    /// ended, at most.
+    const LIMIT: Duration = Duration::from_millis(500);
+    let stopped = async {
+        if system.watch_exit().is_ok() {
+            let _ = stopped(system).await;
+        }
+    };
+    race(stopped, sleep(LIMIT)).await;
+}
+
 /// Stops `system` at once, and resolves when it has stopped.
 pub(crate) async fn stop(system: &ComputeSystem) -> Result<()> {
     // Afterwards, Windows Server 2019 may not say that it has.

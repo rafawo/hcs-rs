@@ -499,10 +499,16 @@ impl LinuxContainer {
     /// Starts the container and its first process, which it returns. The
     /// process goes on if that is dropped, unless it waits for its input.
     ///
-    /// The container ends with this process. Very rarely, HCS gets that news
-    /// before the exit code, and then loses the code: waiting for the process
-    /// fails with `E_ABORT`. The containers of a `GuestConnection`, which the
-    /// `guest` feature has, don't go through HCS and always report it.
+    /// The container stops with this process. If HCS hears that before the exit code,
+    /// it forgets the code, and waiting for the process fails with `E_ABORT`. In a
+    /// test, this happened to 1 of 47,000 containers. Those of a `GuestConnection`,
+    /// which the `guest` feature has, don't go through HCS and always report it.
+    ///
+    /// Once the process is known to have ended, this type makes no request until the
+    /// container has stopped. If HCS works on one at that moment, it may never hear
+    /// from the VM's agent again, and nothing in the VM can be reached any more. So
+    /// don't ask for something all the time, such as the [`processes`](Self::processes),
+    /// while the process may end. In a test, that lost the VM with 1 of 200 containers.
     pub fn start(&self) -> Result<Child> {
         block_on(self.start_async())
     }
@@ -510,12 +516,14 @@ impl LinuxContainer {
     /// Starts the container as [`start`](Self::start) does.
     pub async fn start_async(&self) -> Result<Child> {
         self.container.start_async().await?;
-        Command::init_on(self.container.runner(), &self.process)
+        let first = Command::init_on(self.container.runner(), &self.process)
             .stdin(self.stdin.clone())
             .stdout(self.stdout.clone())
             .stderr(self.stderr.clone())
             .spawn_async()
-            .await
+            .await?;
+        self.container.stops_with(&first, None);
+        Ok(first)
     }
 
     /// Prepares to run `program` in the container, besides its first
@@ -564,7 +572,8 @@ impl LinuxContainer {
             request_type: ModifyRequestType::Update,
             settings: json!({ "Linux": resources }),
         };
-        self.system().modify_async(&to_json(&request)).await
+        let system = self.container.settled().await?;
+        system.modify_async(&to_json(&request)).await
     }
 
     /// Sends SIGTERM to the container's first process, so that it can
@@ -572,12 +581,12 @@ impl LinuxContainer {
     /// they are a container's first process: [`wait`](Self::wait) with a
     /// limit, and [`terminate`](Self::terminate) the container after that.
     pub fn shutdown(&self) -> Result<()> {
-        self.container.shutdown()
+        block_on(self.shutdown_async())
     }
 
     /// Sends the signal as [`shutdown`](Self::shutdown) does.
     pub async fn shutdown_async(&self) -> Result<()> {
-        self.container.shutdown_async().await
+        self.container.ask_to_shut_down().await
     }
 
     /// Stops the container at once.
