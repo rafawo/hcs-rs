@@ -20,6 +20,7 @@
 //! use hcs_rs::storage;
 //! use hcs_rs::wim::{Compression, WimFile};
 //!
+//! std::fs::create_dir_all(r"C:\images")?;
 //! let path = Path::new(r"C:\images\vm.wim");
 //! let wim = WimFile::create(path, Compression::Lzx)?;
 //! wim.capture(Path::new(r"C:\layers\nanoserver\UtilityVM\Files"))?;
@@ -495,13 +496,15 @@ impl WimFile {
     /// layer. Those on installation media aren't: they have no boot files, which
     /// this only finds out after applying the image.
     ///
-    /// `target` is created if needed, and can't have `Files` yet. If this
-    /// fails, delete it with [`storage::remove_image`].
+    /// `target` can't have `Files` yet. If it isn't there, it is created, for
+    /// [administrators only](storage#who-has-access). If this fails, delete it with
+    /// [`storage::remove_image`].
     pub fn install(&self, index: u32, target: &Path) -> Result<()> {
         let files = target.join("Files");
         if files.exists() {
             return Err(invalid(format!("{} already exists", files.display())));
         }
+        storage::create_private_folders(target)?;
         self.apply(index, &files)?;
         storage::prepare_utility_vm_image(target, storage::UTILITY_VM_BASE_VHD_SIZE)
     }

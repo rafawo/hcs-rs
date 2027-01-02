@@ -370,6 +370,12 @@ impl UtilityVmBuilder {
 /// the VM runs on the destination, since that can still fail. Never let both of them
 /// run, as they have the same disks.
 ///
+/// **Use a network that you trust**, such as one that only the hosts are on, or
+/// IPsec. Windows takes the connection as it is. It doesn't encrypt what it sends,
+/// which has all of the VM's memory with its passwords and keys, and it doesn't
+/// check who is at the other end. So whoever connects to the destination first
+/// decides what runs there, with its disks.
+///
 /// Only the VM's memory and state are sent. What else it has:
 ///
 /// - **Disks:** The destination has to be created with all of them, also with
@@ -427,7 +433,7 @@ impl UtilityVmBuilder {
 ///   can't go on, but it isn't lost. [Save](Self::save) it, [close](Self::close)
 ///   it, and start it again with
 ///   [`restored_from`](UtilityVmBuilder::restored_from). Its programs go on after
-///   about a second. In the other cases, saving fails at once.
+///   about a second. In the two cases above, saving fails at once.
 /// - **[`send`](Self::send) worked, but the destination can't go on:** Close the
 ///   destination, and take the source back, with
 ///   [`finish_migration(Resume)`](Self::finish_migration). Its programs go on, but

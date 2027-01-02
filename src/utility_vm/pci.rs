@@ -72,8 +72,10 @@ impl UtilityVmBuilder {
 
 /// A PCI device of the host that a VM uses, from
 /// [`UtilityVm::assign_device`]. The VM gives it back when this is dropped,
-/// or with [`remove`](Self::remove), which returns errors. Until then, it keeps
-/// the VM running, as a container in it does.
+/// or with [`remove`](Self::remove), which returns errors. The thread that drops it
+/// waits for that, so async code should call
+/// [`remove_async`](Self::remove_async) before. Until then, it keeps the VM running,
+/// as a container in it does.
 ///
 /// A Linux container in the VM doesn't get the device's files. Add them to
 /// `linux.devices` and `linux.resources.devices` with
@@ -134,8 +136,9 @@ impl AssignedDevice {
 
 /// Drivers from [`UtilityVm::install_drivers`]. Keep it for as long as the
 /// VM uses them: dropping it takes their files away, as
-/// [`remove`](Self::remove) does, which returns errors. Until then, it keeps
-/// the VM running, as a container in it does.
+/// [`remove`](Self::remove) does, which returns errors. The thread waits for that,
+/// so async code should call [`remove_async`](Self::remove_async) before. Until
+/// then, it keeps the VM running, as a container in it does.
 #[derive(Debug)]
 #[must_use = "dropping it takes the drivers' files from the VM"]
 pub struct InstalledDrivers {

@@ -31,7 +31,6 @@ use windows_sys::Win32::System::IO::OVERLAPPED;
 use winerror_rs::{Error, Result, codes};
 
 use super::decompressed;
-use super::files::create_private_folder;
 use super::hash::{Hashed, Sha256};
 use super::import::{LayerImport, io_error};
 use super::unpack::archive_error;
@@ -142,24 +141,12 @@ pub fn chain_id(diff_id: &str, parent: Option<&str>) -> Result<String> {
 }
 
 impl LayerStore {
-    /// Opens the store in the folder `root`, creating it if needed.
-    ///
-    /// Who can write to the folder decides what containers and VMs run. So if
-    /// `open` creates it, only the system and administrators have access to it,
-    /// and to the folders above it that were missing. Containers and VMs need no
-    /// more. A folder that exists keeps its access list. Make sure that it lets
-    /// nobody else write: by default, all users can change what was created in
-    /// `C:\`.
-    ///
-    /// The files of a layer keep the access lists that they have in the image, and
-    /// to open a file, Windows doesn't look at those of the folders above it. In
-    /// Microsoft's images, all users can add files to some folders, such as
-    /// `ProgramData`. So whoever can run programs on this computer can add files
-    /// there to what containers and VMs run.
+    /// Opens the store in the folder `root`. If it isn't there, it is created, for
+    /// [administrators only](crate::storage#who-has-access).
     pub fn open(root: &Path) -> Result<Self> {
         // HCS needs absolute paths.
         let root = std::path::absolute(root).map_err(|error| io_error(error, root))?;
-        create_private_folders(&root)?;
+        storage::create_private_folders(&root)?;
         Ok(Self {
             root,
             import: LayerImport::new(),
@@ -504,7 +491,8 @@ impl StoredLayer {
     }
 
     /// The folder of the utility VM image for containers on this layer: its
-    /// own or the nearest one below. `None` if the image has none.
+    /// own or the nearest one below. `None` if the image has none. It is set up,
+    /// for `UtilityVm::windows`.
     pub fn utility_vm(&self) -> Option<PathBuf> {
         let layer = self.chain.iter().find(|layer| layer.has_utility_vm)?;
         Some(self.path_of(layer).join(storage::UTILITY_VM_FOLDER))
@@ -525,8 +513,9 @@ impl StoredLayer {
         layer_data(&self.paths())
     }
 
-    /// Creates a sandbox VHD at `vhd` for a container on this layer. Mount
-    /// it with [`layer_data`](Self::layer_data). It can grow to 20 GiB, or to the
+    /// Creates a sandbox VHD at `vhd` for a container on this layer, as
+    /// [`Sandbox::create`] does. Mount it with
+    /// [`layer_data`](Self::layer_data). It can grow to 20 GiB, or to the
     /// [size](LayerImport::container_vhd_size) that the base layer was imported
     /// with. To let it grow further, [expand](Sandbox::expand) it.
     pub fn create_sandbox(&self, vhd: &Path) -> Result<Sandbox> {
@@ -538,20 +527,6 @@ impl StoredLayer {
         let hex = layer.chain_id.trim_start_matches("sha256:");
         self.root.join(hex)
     }
-}
-
-/// Creates the folder `path`, and those above it that don't exist, as
-/// [`create_private_folder`] does.
-fn create_private_folders(path: &Path) -> Result<()> {
-    let missing = path.ancestors().take_while(|folder| !folder.is_dir());
-    for folder in missing.collect::<Vec<_>>().into_iter().rev() {
-        let created = create_private_folder(folder);
-        // Another program can have created it in the meantime.
-        if !folder.is_dir() {
-            created?;
-        }
-    }
-    Ok(())
 }
 
 /// Added to a layer's name before it is deleted.

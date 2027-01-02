@@ -47,9 +47,15 @@ fn tar(entries: &[Entry<'_>]) -> Vec<u8> {
         header.set_uid(1000);
         header.set_gid(100);
         header.set_mtime(1_600_000_000);
-        if matches!(kind, EntryType::Char | EntryType::Block) {
-            header.set_device_major(259).unwrap();
-            header.set_device_minor(700).unwrap();
+        // Linux writes numbers below 256 in another way.
+        let device = match kind {
+            EntryType::Block => Some((259, 700)),
+            EntryType::Char => Some((1, 3)),
+            _ => None,
+        };
+        if let Some((major, minor)) = device {
+            header.set_device_major(major).unwrap();
+            header.set_device_minor(minor).unwrap();
         }
         header.set_cksum();
         builder.append(&header, content).unwrap();
@@ -178,7 +184,9 @@ fn every_kind_of_file_survives_import_and_export() {
     let long_name = "n".repeat(255);
     let long_path = format!("dir/{long_name}");
     let big: Vec<u8> = (0..1_000_000u32).flat_map(u32::to_le_bytes).collect();
-    let acl = acl();
+    // With the group 2000, after the group of the file.
+    let mut acl = acl();
+    acl.splice(28..28, [8, 0, 5, 0, 0xD0, 7, 0, 0]);
     let archive = tar(&[
         ("dir/", EntryType::Directory, "", b"", &[]),
         ("dir/big", EntryType::Regular, "", &big, &[]),
@@ -194,6 +202,7 @@ fn every_kind_of_file_survives_import_and_export() {
             &[
                 ("mtime", b"1600000000.25"),
                 ("uid", b"3000000"),
+                ("gid", b"3000001"),
                 // With a newline, which doesn't end the record.
                 (
                     "SCHILY.xattr.security.capability",
@@ -239,7 +248,19 @@ fn every_kind_of_file_survives_import_and_export() {
     let (imported, disk) = import(&archive);
     assert_eq!(imported.files, 14);
     assert_eq!(imported.deleted, 0);
+    // How Linux has an ACL: with a version of its own, and IDs only where a user or
+    // a group has a name. That begins at a multiple of four.
+    let acl_on_disk = [
+        1, 0, 0, 0, 1, 0, 6, 0, 2, 0, 4, 0, 0xE8, 3, 0, 0, 4, 0, 4, 0, 8, 0, 5, 0, 0xD0, 7, 0, 0,
+        16, 0, 4, 0, 32, 0, 0, 0,
+    ];
+    let mut places = (0..disk.len()).step_by(4);
+    assert!(places.any(|place| disk[place..].starts_with(&acl_on_disk)));
 
+    let counted = export_layer(Cursor::new(&disk), "", io::sink()).unwrap();
+    assert_eq!(counted.files, 14);
+    assert_eq!(counted.bytes, 4_000_000 + 7 + 4);
+    assert_eq!(counted.deleted, 0);
     let exported = export(&disk, "");
     assert!(exported.ends_with(&[0; 1024]));
     let mut expected = entries(&archive);
@@ -280,6 +301,7 @@ fn every_kind_of_file_survives_import_and_export() {
     for record in [
         format!("mtime={}", hex::encode("1600000000.25")),
         format!("uid={}", hex::encode("3000000")),
+        format!("gid={}", hex::encode("3000001")),
         format!("SCHILY.xattr.system.posix_acl_access={}", hex::encode(&acl)),
         "SCHILY.xattr.security.capability=010000020a040000".to_owned(),
         "SCHILY.xattr.user.empty= ".to_owned(),
@@ -291,6 +313,47 @@ fn every_kind_of_file_survives_import_and_export() {
             file.4
         );
     }
+}
+
+/// Who appends to an archive writes such layers.
+#[test]
+fn a_folder_keeps_its_files_wherever_its_entry_is() {
+    use EntryType::{Directory, Regular};
+
+    let (_, disk) = import(&tar(&[
+        ("d/file", Regular, "", b"first", &[]),
+        ("d/", Directory, "", b"", &[]),
+        ("made/file", Regular, "", b"made", &[("mtime", b"7")]),
+        ("twice/", Directory, "", b"", &[("uid", b"5")]),
+        ("twice/a", Regular, "", b"a", &[]),
+        ("twice/", Directory, "", b"", &[("mtime", b"9")]),
+        ("twice/b", Regular, "", b"b", &[]),
+    ]));
+    let found = entries(&export(&disk, ""));
+    let found: Vec<_> = found
+        .iter()
+        .map(|(path, _, _, content, numbers)| {
+            let content = std::str::from_utf8(content).unwrap();
+            (path.as_str(), content, numbers.as_str())
+        })
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("d/", "", "755 1000 100 1600000000"),
+            ("d/file", "first", "4640 1000 100 1600000000"),
+            // Without an entry, a folder belongs to root, and is as old as its file.
+            ("made/", "", "755 0 0 7"),
+            ("made/file", "made", "4640 1000 100 7"),
+            ("twice/", "", "755 1000 100 9"),
+            ("twice/a", "a", "4640 1000 100 1600000000"),
+            ("twice/b", "b", "4640 1000 100 1600000000"),
+        ]
+    );
+    // So does the root folder.
+    let root = Reader::open(Cursor::new(&disk)).unwrap().root().unwrap();
+    let Metadata { mode, uid, gid, .. } = root.metadata;
+    assert_eq!((mode, uid, gid), (0o755, 0, 0));
 }
 
 #[test]
@@ -525,13 +588,14 @@ impl Seek for SparseDisk {
 /// An extent has up to 128 MiB, and the inode has room for four of them.
 #[test]
 fn large_files_take_several_extents() {
-    // Each extent starts with a block that isn't empty.
-    let contents = [2, 5].map(|extents| {
+    // Each extent starts with a block that isn't empty. The last file has more than
+    // 4 GiB.
+    let contents = [2, 5, 33].map(|extents| {
         let block = |extent: u64| (extent * 32768, vec![extent as u8 + 1; 4096]);
         (0..extents).map(block).collect::<BTreeMap<_, _>>()
     });
     let mut layer = Writer::new(SparseDisk::default(), u64::MAX).unwrap();
-    for (name, blocks) in [b"2", b"5"].into_iter().zip(contents.clone()) {
+    for (name, blocks) in [b"a", b"b", b"c"].into_iter().zip(contents.clone()) {
         let size = (blocks.len() as u64 - 1) * (128 << 20) + 4096;
         let content = SparseDisk { blocks, at: 0 };
         let file = layer.file(Metadata::default(), size, content).unwrap();
@@ -549,7 +613,7 @@ fn large_files_take_several_extents() {
         check_file(&path);
     }
     let mut disk = Reader::open(disk).unwrap();
-    for (inode, content) in [12, 13].into_iter().zip(contents) {
+    for (inode, content) in [12, 13, 14].into_iter().zip(contents) {
         let inode = disk.inode(inode).unwrap();
         let mut file = SparseDisk::default();
         disk.copy(&inode, &mut file).unwrap();
@@ -941,6 +1005,8 @@ fn reads_what_mkfs_writes() {
     for (name, options) in [
         ("default", &[][..]),
         ("small", &["-b1024", "-I128", "-Obigalloc", "-C16384"]),
+        // So many that their list takes several blocks.
+        ("groups", &["-b1024", "-g512", "-N4096"]),
     ] {
         let path = temp_file(name);
         let output = Command::new("mkfs.ext4")

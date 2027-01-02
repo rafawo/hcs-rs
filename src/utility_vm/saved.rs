@@ -21,6 +21,7 @@ use crate::json::{host_path, to_json};
 use crate::schema::options::{PauseNotification, PauseOptions, PauseReason, SaveOptions, SaveType};
 use crate::schema::responses::system::State;
 use crate::schema::virtual_machines::RestoreState;
+use crate::storage::create_folder_of;
 
 fn pause_options(reason: PauseReason) -> String {
     to_json(&PauseOptions {
@@ -96,7 +97,8 @@ impl UtilityVmBuilder {
 }
 
 /// Pausing and saving. A VM that will be saved must be
-/// [`savable`](UtilityVmBuilder::savable). **Not tested** with containers in it.
+/// [`savable`](UtilityVmBuilder::savable). Saving one with containers in it is
+/// **not tested**.
 ///
 /// # What the programs in it lose
 ///
@@ -114,7 +116,11 @@ impl UtilityVmBuilder {
 /// - **The end of a process in a Linux VM:** Microsoft's agent for Linux connects
 ///   to the host again, which takes 0.1 seconds or more. If a process ends before
 ///   that, the agent crashes, and the VM with it. This happens if one prints to a
-///   pipe all the time.
+///   pipe all the time. Then [`start`](Self::start) fails with
+///   `HCS_E_UNEXPECTED_EXIT`. In about one of 100 such cases, it never returns, as
+///   Windows waits for the agent without a limit. Only the end of the VM ends the
+///   wait, so give [`start_async`](Self::start_async) a limit of your own, and
+///   [`close`](Self::close) the VM after that.
 ///
 /// HCS connects to the agent of a restored or cloned VM again. A program that
 /// talks to the agent itself does that with
@@ -145,6 +151,9 @@ impl UtilityVm {
     ///
     /// Hyper-V corrects the guest's clock then. That of a Linux guest without
     /// `chronyd` can stay a part of a second behind.
+    ///
+    /// Fails with `HCS_E_INVALID_STATE` while a [migration](Self::send) of the VM
+    /// isn't over, because Windows gets stuck then.
     pub fn pause(&self) -> Result<()> {
         block_on(self.pause_async())
     }
@@ -155,7 +164,8 @@ impl UtilityVm {
         self.system().pause_async(None).await
     }
 
-    /// Continues after [`pause`](Self::pause), or after saving failed.
+    /// Continues after [`pause`](Self::pause), or after saving failed. Fails while
+    /// a migration isn't over, as `pause` does.
     pub fn resume(&self) -> Result<()> {
         block_on(self.resume_async())
     }
@@ -178,6 +188,10 @@ impl UtilityVm {
     /// again. There is no file then, **not even one that was there before**. To keep
     /// an older state until the new one is complete, save to another name, and
     /// rename the file.
+    ///
+    /// Whoever can read the file has all that was in the VM's memory, such as
+    /// passwords and keys. If its folder isn't there, it is created for
+    /// [administrators only](crate::storage#who-has-access).
     pub fn save(&self, state: &Path) -> Result<()> {
         block_on(self.save_async(state))
     }
@@ -193,6 +207,7 @@ impl UtilityVm {
         };
         let (vm, path) = (self.id().to_owned(), state.to_owned());
         let create = move || {
+            create_folder_of(&path)?;
             create_empty_runtime_state_file(&path)?;
             // The VM's own account writes it.
             let access = Access::grant(&vm, &path);

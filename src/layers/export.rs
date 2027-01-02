@@ -85,7 +85,7 @@ pub fn export_layer<P: AsRef<Path>>(
             "a layer without parents is a base layer; use export_base_layer",
         ));
     }
-    let staging = Staging::for_export(layer)?;
+    let staging = Staging::new(layer, "export")?;
     let staged = stage(layer, &staging, &layer_data(parents)?, false);
     with_backup_privileges(|| {
         let layer = Root::open(layer)?;
@@ -122,7 +122,7 @@ pub fn export_sandbox<P: AsRef<Path>>(
     }
     let layers = layer_data(parents)?;
     let export = || -> Result<Staging> {
-        let staging = Staging::for_export(sandbox.vhd())?;
+        let staging = Staging::new(sandbox.vhd(), "export")?;
         // With the storage filter attached, the parents' files look like the
         // sandbox's own and would all be exported.
         sandbox.with_volume(|volume| stage(volume, &staging, &layers, true))?;

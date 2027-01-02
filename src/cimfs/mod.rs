@@ -23,6 +23,7 @@
 //! use hcs_rs::cimfs::{FileMetadata, ImageWriter, MountedImage};
 //!
 //! let folder = Path::new(r"C:\images");
+//! std::fs::create_dir_all(folder)?;
 //! let mut image = ImageWriter::create(folder, "tools.cim")?;
 //! image.add_directory("docs", &FileMetadata::default())?;
 //! image.add_file(r"docs\hello.txt", 5, &FileMetadata::default())?;

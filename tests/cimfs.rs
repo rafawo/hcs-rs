@@ -118,7 +118,26 @@ fn writes_forks_and_mounts_images() {
     remove_image(&folder, "top.cim").unwrap();
     remove_image(&folder, "base.cim").unwrap();
     let left: Vec<_> = std::fs::read_dir(&folder).unwrap().collect();
-    println!("left: {left:?}");
+    assert!(left.is_empty(), "{left:?}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// This works with any file, as it doesn't look into the image.
+#[test]
+fn the_file_of_an_image_can_be_a_virtual_disk() {
+    let folder = temp_dir("cim-in-vhd");
+    let image = BlockImage::file(folder.join("image.vhd"), "image.cim");
+    assert!(image.append_vhd_footer().is_err());
+    std::fs::write(image.path(), vec![7; 4 << 20]).unwrap();
+    for _ in 0..2 {
+        image.append_vhd_footer().unwrap();
+    }
+    let disk = virtdisk_rs::VirtualDisk::open(image.path()).open().unwrap();
+    assert_eq!(disk.size().unwrap().virtual_size, 4 << 20);
+    drop(disk);
+
+    let on_disk = BlockImage::device(r"\\.\PhysicalDrive99", "image.cim");
+    assert!(on_disk.append_vhd_footer().is_err());
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
@@ -184,6 +203,8 @@ fn merges_and_verifies_block_images() {
         if verified {
             merged.merge_verified(&sources).unwrap();
             let hash = sources[1].root_hash().unwrap();
+            sources[1].append_vhd_footer().unwrap();
+            assert_eq!(hash, sources[1].root_hash().unwrap());
             assert_ne!(hash, merged.root_hash().unwrap());
             let base = MountOptions::new().hash(hash).mount(&sources[1]).unwrap();
             let kept = std::fs::read(base.path().join("kept.txt")).unwrap();
@@ -243,7 +264,7 @@ fn run(sandbox: &Sandbox, layers: &LayerData, commands: &[&str]) -> Vec<String> 
 /// Runs each of `rounds` in a container on the image `name`, all of them with
 /// the same sandbox.
 fn run_from_image(folder: &Path, name: &str, rounds: &[&[&str]]) -> Vec<String> {
-    let vhd = folder.join(format!("{name}.vhdx"));
+    let vhd = folder.with_file_name(format!("{name}.vhdx"));
     let sandbox = Sandbox::create_blank(&vhd, 20 << 30).unwrap();
     let volume = Guid::new().unwrap();
     let mut outputs = Vec::new();
@@ -325,6 +346,8 @@ fn runs_containers_from_images() {
 
     remove_image(&images, "top.cim").unwrap();
     remove_image(&images, "base.cim").unwrap();
+    let left: Vec<_> = std::fs::read_dir(&images).unwrap().collect();
+    assert!(left.is_empty(), "{left:?}");
     store.remove(&base).unwrap();
     std::fs::remove_dir_all(&folder).unwrap();
 }

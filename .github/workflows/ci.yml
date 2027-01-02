@@ -5,6 +5,9 @@ on:
     branches: [master, refresh]
   pull_request:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # Until winerror-rs 0.1, winutils-rs 0.3, virtdisk-rs 3.0 and dkreg 0.1 are on
@@ -24,8 +27,10 @@ jobs:
     name: Test (ubuntu-latest)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
       - run: cargo test $PATCH --all-features --all-targets
 
   linux-guest:
@@ -33,15 +38,17 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: linux-guest
           key: linux-guest-${{ hashFiles('scripts/linux-guest.sh') }}
       - if: steps.cache.outputs.cache-hit != 'true'
         run: scripts/linux-guest.sh linux-guest
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: linux-guest
           path: linux-guest
@@ -60,9 +67,11 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: linux-guest
           path: linux-guest
@@ -74,25 +83,28 @@ jobs:
         env:
           TEST_MINUTES: 3
           HCS_RS_LINUX_GUEST: ${{ github.workspace }}\linux-guest
+      - run: scripts/test-on-windows.sh $PATCH --all-features --test layers -- --ignored --nocapture deletes_what_the_tests_keep
       - run: cargo test $PATCH --all-features --doc
 
   lint:
     name: Format, clippy and docs
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          components: rustfmt, clippy
-          targets: x86_64-pc-windows-msvc
+          persist-credentials: false
+      - run: >-
+          rustup toolchain install stable --profile minimal
+          --component rustfmt,clippy --target x86_64-pc-windows-msvc
+          && rustup default stable
       - run: cargo fmt --check
       - run: cargo clippy $PATCH --all-features --all-targets -- -D warnings
       - run: cargo clippy $PATCH --all-features --all-targets --target x86_64-pc-windows-msvc -- -D warnings
-      - run: cargo clippy $PATCH --no-default-features --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo clippy $PATCH --no-default-features --all-targets --target x86_64-pc-windows-msvc -- -D warnings
       - name: Each feature on its own
         run: |
           for feature in schema storage layers cimfs pull containers images sockets guest confidential async tokio; do
-            cargo clippy $PATCH --no-default-features --features $feature --target x86_64-pc-windows-msvc -- -D warnings
+            cargo clippy $PATCH --no-default-features --features $feature --all-targets --target x86_64-pc-windows-msvc -- -D warnings
           done
       - run: cargo doc $PATCH --no-deps --all-features --target x86_64-pc-windows-msvc
         env:
@@ -104,7 +116,7 @@ jobs:
         env:
           # The JSON output isn't stable yet.
           RUSTC_BOOTSTRAP: 1
-          RUSTDOCFLAGS: -Z unstable-options --output-format json
+          RUSTDOCFLAGS: -Z unstable-options --output-format json --cfg docsrs
 
   msrv:
     name: MSRV (1.85)
@@ -114,6 +126,10 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install 1.85 --profile minimal && rustup default 1.85
       - run: scripts/test-on-windows.sh $PATCH --all-features --all-targets
+        env:
+          HCS_RS_LINUX_GUEST: none

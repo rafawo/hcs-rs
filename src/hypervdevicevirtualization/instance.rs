@@ -179,6 +179,9 @@ impl DeviceInstance {
     /// To read a structure, read its bytes and decode them, for example
     /// with `u32::from_le_bytes`, or a crate such as `zerocopy` or
     /// `bytemuck`.
+    ///
+    /// While the VM starts, its memory may not be there yet, and this fails. So
+    /// wait until the guest has told the device where to look.
     pub fn read_guest_memory(&self, guest_physical_address: u64, buffer: &mut [u8]) -> Result<()> {
         let len = u32::try_from(buffer.len()).map_err(|_| too_long(buffer.len()))?;
         self.with_handle(|handle| {
@@ -190,7 +193,8 @@ impl DeviceInstance {
     }
 
     /// Writes `buffer` to guest RAM at `guest_physical_address`
-    /// (`HdvWriteGuestMemory`).
+    /// (`HdvWriteGuestMemory`). It may fail while the VM starts, as
+    /// [`read_guest_memory`](Self::read_guest_memory) does.
     pub fn write_guest_memory(&self, guest_physical_address: u64, buffer: &[u8]) -> Result<()> {
         let len = u32::try_from(buffer.len()).map_err(|_| too_long(buffer.len()))?;
         self.with_handle(|handle| {
@@ -204,7 +208,8 @@ impl DeviceInstance {
     /// Maps `len` bytes of guest RAM, from `guest_physical_address`, into
     /// this process (`HdvCreateGuestMemoryAperture`). With
     /// `write_protected`, the mapping is read-only. It ends with the VM, see
-    /// [`GuestMemoryAperture`].
+    /// [`GuestMemoryAperture`]. It may fail while the VM starts, as
+    /// [`read_guest_memory`](Self::read_guest_memory) does.
     pub fn create_guest_memory_aperture(
         &self,
         guest_physical_address: u64,

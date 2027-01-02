@@ -176,6 +176,9 @@ fn set_option(socket: &OwnedSocket, option: u32, value: u32) -> io::Result<()> {
 }
 
 /// A Hyper-V socket that listens for connections.
+///
+/// A connection ends when its VM is paused, by any program, as it also is to
+/// save it.
 pub struct HvSocketListener {
     addr: HvSocketAddr,
     socket: Arc<Handle>,
@@ -373,6 +376,9 @@ impl fmt::Debug for HvSocketListener {
 /// The other end still gets everything that was written. But if it sends more than
 /// was read here, Windows may end the connection, and it loses what it hasn't read
 /// by then, as with TCP. So read to the end of its data first, if that matters.
+///
+/// It also ends when the VM is paused, by any program, as it also is to save it.
+/// Connect again after that.
 #[derive(Debug)]
 pub struct HvSocketStream {
     peer: HvSocketAddr,

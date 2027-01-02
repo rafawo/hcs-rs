@@ -293,9 +293,14 @@ fn opens_a_process() {
     let mut screen = String::new();
     info.stdout.unwrap().read_to_string(&mut screen).unwrap();
     assert!(screen.contains("\r\nhello\r\n"), "{screen}");
-    let gone = codes::HCS_E_PROCESS_ALREADY_STOPPED;
-    assert_eq!(opened.info().unwrap_err().code(), gone);
-    assert_eq!(opened.close_stdin().unwrap_err().code(), gone);
+    // For a moment after the end, HCS doesn't find it instead.
+    let gone = [codes::HCS_E_PROCESS_ALREADY_STOPPED, codes::ERROR_NOT_FOUND];
+    for error in [
+        opened.info().unwrap_err(),
+        opened.close_stdin().unwrap_err(),
+    ] {
+        assert!(gone.contains(&error.code()), "{error:#}");
+    }
 
     // This one never ends by itself. It writes once it runs.
     let document = r#"{"CommandLine":"ping -t 127.0.0.1","CreateStdOutPipe":true}"#;
@@ -311,6 +316,8 @@ fn opens_a_process() {
     let operation = Operation::new().unwrap();
     let document = r#"{"CommandLine":"cmd /c exit","CreateStdOutPipe":true}"#;
     let process = system.create_process_with(&operation, document).unwrap();
+    assert_eq!(operation.process().unwrap(), Some(process.as_raw()));
+    assert_eq!(operation.compute_system().unwrap(), Some(system.as_raw()));
     let (info, _) = operation.wait_with_process_info(Some(TIMEOUT)).unwrap();
     assert!(info.stdout.is_some());
     let error = operation.result_with_process_info().unwrap_err();

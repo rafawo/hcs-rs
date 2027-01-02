@@ -187,6 +187,60 @@ fn pipe_clients_cant_take_the_servers_place() {
     assert_eq!(error.kind(), ErrorKind::PermissionDenied);
 }
 
+/// A server can act as its client, with all rights of its user, unless the client
+/// forbids that.
+#[test]
+fn pipe_servers_cant_act_as_their_clients() {
+    use windows_sys::Win32::Foundation::ERROR_CANT_OPEN_ANONYMOUS;
+    use windows_sys::Win32::Security::{RevertToSelf, TOKEN_QUERY};
+    use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
+    use windows_sys::Win32::System::Threading::{GetCurrentThread, OpenThreadToken};
+
+    let path = pipe_path("clients-rights");
+    let mut listener = NamedPipeListener::bind(&path).unwrap();
+    // Whether the server gets the token of its client, which has sent something.
+    let mut impersonate = |mut client: Box<dyn Write>| {
+        let mut server = listener.accept(Some(TIMEOUT)).unwrap();
+        client.write_all(b"x").unwrap();
+        server.read_exact(&mut [0]).unwrap();
+        let mut token = null_mut();
+        // SAFETY: the pipe is open, the other handle means this thread, and `token`
+        // receives a handle that nobody else owns.
+        unsafe {
+            assert_ne!(ImpersonateNamedPipeClient(server.as_raw_handle()), 0);
+            let opened = OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token);
+            let error = std::io::Error::last_os_error();
+            assert_ne!(RevertToSelf(), 0);
+            (opened != 0)
+                .then(|| OwnedHandle::from_raw_handle(token))
+                .ok_or(error)
+        }
+    };
+    impersonate(Box::new(plain_client(&path))).unwrap();
+    let client = NamedPipeStream::connect(&path, Some(TIMEOUT)).unwrap();
+    let error = impersonate(Box::new(client)).unwrap_err();
+    let forbidden = ERROR_CANT_OPEN_ANONYMOUS as i32;
+    assert_eq!(error.raw_os_error(), Some(forbidden), "{error}");
+}
+
+#[test]
+fn other_machines_cant_connect_to_a_pipe() {
+    // File sharing connects then, as it does for other machines.
+    let connect = |path: &str| {
+        let path = path.replace(r"\\.\", r"\\localhost\");
+        File::options().read(true).write(true).open(path)
+    };
+    let path = pipe_path("open-to-others");
+    let _server = plain_server(&path);
+    connect(&path).unwrap();
+
+    let path = pipe_path("only-here");
+    let mut listener = NamedPipeListener::bind(&path).unwrap();
+    println!("{}", connect(&path).unwrap_err());
+    let _client = NamedPipeStream::connect(&path, Some(TIMEOUT)).unwrap();
+    listener.accept(Some(TIMEOUT)).unwrap();
+}
+
 #[test]
 fn message_pipe_ends_one_direction() {
     let path = pipe_path("messages");

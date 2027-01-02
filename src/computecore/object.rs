@@ -14,6 +14,7 @@ use core::mem::ManuallyDrop;
 use core::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_VMCOMPUTE_TOO_MANY_NOTIFICATIONS;
 use windows_sys::Win32::System::HostComputeSystem::{HCS_EVENT_CALLBACK, HCS_EVENT_OPTIONS};
@@ -24,9 +25,12 @@ use windows_sys::Win32::System::Threading::{
 use windows_sys::core::HRESULT;
 use winerror_rs::{Error, Result};
 
+use super::blocking::drop_on_pool;
 use super::event::{Event, EventOptions, Events, event_callback};
 use super::ffi::check;
+use super::future::block_on_until;
 use crate::handle::RawHcsHandle;
+use crate::sync::detach;
 
 /// HCS's functions for one kind of handle.
 pub(crate) struct Kind {
@@ -87,6 +91,16 @@ pub(crate) fn open(
     }
     check(undisturbed(|| open(&mut handle))?).map(|()| handle)
 }
+
+/// How long to wait until a handle is closed.
+///
+/// Windows needs less than a millisecond, or it is never done: if the system or the
+/// process ends at the very moment when its handle closes, the thread that closes
+/// it and the thread that has the news of the end each wait for the other one to
+/// leave. In computecore.dll, the one that leaves last doesn't wake the first. If
+/// that is the thread with the news, the other one waits for it as well. So another
+/// thread closes the handles, and stays behind then.
+const CLOSE_LIMIT: Duration = Duration::from_secs(5);
 
 /// An open handle, which closes with the last of those who use it.
 struct Handle {
@@ -201,12 +215,18 @@ impl Drop for Object {
     fn drop(&mut self) {
         // SAFETY: nothing uses the field any more.
         let handle = unsafe { ManuallyDrop::take(&mut self.handle) };
-        if self.events.end() {
-            // This is the handle's own callback, which HCS waits for before it
-            // closes the handle. Without another thread, it stays open.
-            let handle = ManuallyDrop::new(handle);
-            let close = move || drop(ManuallyDrop::into_inner(handle));
-            let _ = std::thread::Builder::new().spawn(close);
+        let is_own_callback = self.events.end();
+        // Somebody else may still use the handle, and closes it then.
+        let Some(handle) = Arc::into_inner(handle) else {
+            return;
+        };
+        let closing = drop_on_pool(handle);
+        match is_own_callback {
+            // HCS waits for its end before it closes the handle.
+            true => detach(closing),
+            false => {
+                block_on_until(closing, Some(Instant::now() + CLOSE_LIMIT));
+            }
         }
     }
 }
@@ -214,9 +234,8 @@ impl Drop for Object {
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::AtomicUsize;
-    use std::sync::{Mutex, mpsc};
+    use std::sync::{Barrier, Mutex, mpsc};
     use std::thread::{self, ThreadId};
-    use std::time::Duration;
 
     use windows_sys::Win32::System::HostComputeSystem::HcsEventProcessExited;
     use winerror_rs::{HResult, codes};
@@ -310,7 +329,7 @@ mod tests {
         drop(object);
         assert!(closed.try_recv().is_err());
         drop(shared);
-        assert_eq!(closed.try_iter().count(), 1);
+        closed.recv_timeout(MINUTE).unwrap();
 
         let object = fake.open(true);
         let shared = object.share().unwrap();
@@ -323,6 +342,22 @@ mod tests {
         assert!(object.share().is_none());
         drop(object);
         assert!(closed.try_recv().is_err());
+    }
+
+    #[test]
+    fn nobody_waits_forever_until_a_handle_is_closed() {
+        static GATE: Barrier = Barrier::new(2);
+        static STUCK: Kind = Kind {
+            close: |_| {
+                GATE.wait();
+                Ok(())
+            },
+            set_callback: |_, _, _, _| Ok(0),
+        };
+        let start = Instant::now();
+        drop(Object::new(ptr::null_mut(), &STUCK, true));
+        assert!(start.elapsed() >= CLOSE_LIMIT);
+        GATE.wait();
     }
 
     #[test]
@@ -350,7 +385,7 @@ mod tests {
         assert_eq!(running.try_iter().count(), 0);
         assert!(closed.try_recv().is_err());
         drop(shared);
-        assert_eq!(closed.try_iter().count(), 1);
+        closed.recv_timeout(MINUTE).unwrap();
     }
 
     #[test]

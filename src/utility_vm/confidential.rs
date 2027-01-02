@@ -156,7 +156,9 @@
 //!
 //! Microsoft's agent for Windows takes the layers as verified CimFS images, each
 //! in a file of its own ([`import_verified_block_layer`]), and an image that
-//! merges them ([`BlockImage::merge_verified`]). This runs a container:
+//! merges them ([`BlockImage::merge_verified`]), if there are several. HCS attaches
+//! such a file only if it is a virtual disk too
+//! ([`BlockImage::append_vhd_footer`]). This runs a container:
 //!
 //! ```no_run
 //! use std::path::Path;
@@ -170,7 +172,7 @@
 //! /// `spec` is an OCI runtime specification that the policy allows. Its process
 //! /// has the arguments `args` and the folder `C:\`, and no user. `images` has the
 //! /// file and the name of the merged image, and then those of the layers, from the
-//! /// topmost down.
+//! /// topmost down. If there is only one layer, it has only that.
 //! fn run(
 //!     vm: &UtilityVm,
 //!     guest: &GuestConnection,
@@ -203,7 +205,8 @@
 //!         "ContainerID": id,
 //!     });
 //!     change("WCOWBlockCims", "Add", &mounted)?;
-//!     // The agent accepts the folder that is picked for it.
+//!     // An empty disk, such as `storage::create_linux_scratch` makes, which the
+//!     // agent formats. It accepts the folder that is picked for it.
 //!     let mut scratch = vm.disk(Path::new(r"C:\scratch.vhdx")).attach()?;
 //!     let layers = format!(r"\\?\Volume{{{volume}}}\");
 //!     let root = json!({
@@ -253,6 +256,7 @@
 //! - Here too, the agent refuses every change once it failed to unmount
 //!   something.
 //!
+//! [`BlockImage::append_vhd_footer`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/cimfs/struct.BlockImage.html#method.append_vhd_footer
 //! [`BlockImage::merge_verified`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/cimfs/struct.BlockImage.html#method.merge_verified
 //! [`BlockImage::root_hash`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/cimfs/struct.BlockImage.html#method.root_hash
 //! [`import_verified_block_layer`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/cim/fn.import_verified_block_layer.html

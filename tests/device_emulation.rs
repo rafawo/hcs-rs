@@ -15,6 +15,8 @@ mod common;
 use std::collections::BTreeMap;
 use std::os::windows::io::AsHandle;
 use std::path::Path;
+use std::process::Command;
+use std::ptr::null;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant};
@@ -30,6 +32,11 @@ use hcs_rs::schema::virtual_machines::resources::vpci::{
 };
 use hcs_rs::utility_vm::UtilityVm;
 use hcs_rs::{Guid, Result, codes};
+use windows_sys::Win32::System::Com::{
+    CoInitializeSecurity, EOAC_NONE, RPC_C_AUTHN_LEVEL_DEFAULT, RPC_C_IMP_LEVEL_IMPERSONATE,
+};
+use winutils_rs::com::{Apartment, ComRuntime};
+use winutils_rs::security::SecurityDescriptor;
 use winutils_rs::sync::{Event, Wait};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -379,7 +386,7 @@ fn a_device_outlives_the_call_that_runs() {
         if windows_build() < 26100 {
             return DeviceHost::initialize(system);
         }
-        DeviceHost::initialize_with(system, DeviceHostFlags::empty())
+        DeviceHost::initialize_with(system, DeviceHostFlags::INITIALIZE_COM_SECURITY)
     };
     let (host, vm) = start("hdv-slow", &guest, initialize, card);
 
@@ -404,4 +411,73 @@ fn a_device_outlives_the_call_that_runs() {
         assert!(began.elapsed() < TIMEOUT, "the device was never dropped");
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// Who may call a process through COM is set once in its life, so each case
+/// gets a process of its own.
+#[test]
+fn com_has_to_let_vms_in() {
+    if linux_guest().is_none() {
+        return;
+    }
+    for vms in ["in", "out"] {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--ignored", "--nocapture", "sets_up_com"])
+            .env("HCS_RS_TEST_VMS", vms)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        println!("{text}{}", String::from_utf8_lossy(&output.stderr));
+        assert!(text.contains("ok. 1 passed"));
+    }
+}
+
+#[test]
+#[ignore = "runs in a process of its own"]
+fn sets_up_com() {
+    let guest = linux_guest().unwrap();
+    let let_vms_in = std::env::var("HCS_RS_TEST_VMS").unwrap() == "in";
+    // The system, administrators, and maybe the group of all VMs.
+    let vms = if let_vms_in {
+        "(A;;0x3;;;S-1-5-83-0)"
+    } else {
+        ""
+    };
+    let access = format!("O:BAG:BAD:(A;;0x3;;;SY)(A;;0x3;;;BA){vms}");
+    let access = SecurityDescriptor::from_sddl(&access).unwrap();
+    let access = access.to_absolute().unwrap();
+    // SAFETY: no COM object outlives this.
+    let _com = unsafe { ComRuntime::new(Apartment::MultiThreaded) }.unwrap();
+    // SAFETY: `access` is valid, and COM copies it.
+    let result = unsafe {
+        CoInitializeSecurity(
+            access.as_ptr(),
+            -1,
+            null(),
+            null(),
+            RPC_C_AUTHN_LEVEL_DEFAULT,
+            RPC_C_IMP_LEVEL_IMPERSONATE,
+            null(),
+            EOAC_NONE as u32,
+            null(),
+        )
+    };
+    assert_eq!(result, 0);
+
+    let id = format!("hcs-rs-test-hdv-com-{}", std::process::id());
+    let vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"));
+    let vm = vm.create().unwrap();
+    if !let_vms_in {
+        let error = DeviceHost::initialize(vm.system()).unwrap_err();
+        assert_eq!(error.code(), codes::E_ACCESSDENIED);
+        println!("{error}");
+        return;
+    }
+    // Windows Server 2022 has only the other function.
+    let host = if windows_build() < 26100 {
+        DeviceHost::initialize(vm.system())
+    } else {
+        DeviceHost::initialize_with(vm.system(), DeviceHostFlags::empty())
+    };
+    host.unwrap().close().unwrap();
 }

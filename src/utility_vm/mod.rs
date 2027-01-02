@@ -18,8 +18,7 @@
 //! use hcs_rs::storage::{self, Sandbox};
 //! use hcs_rs::utility_vm::UtilityVm;
 //!
-//! // The image has the utility VM's files, which `prepare_utility_vm_image`
-//! // set up.
+//! // An imported base layer also has the files of a utility VM.
 //! let image = Path::new(r"C:\layers\nanoserver");
 //! let files = image.join(storage::UTILITY_VM_FOLDER);
 //! let scratch = Path::new(r"C:\containers\vm.vhdx");
@@ -46,7 +45,13 @@
 //! itself and for a [`LinuxContainer`](crate::container::LinuxContainer).
 //!
 //! The image's Windows build can be older than the host's. The host needs
-//! the Hyper-V feature, and everything here needs administrator rights.
+//! the Hyper-V feature.
+//!
+//! Only administrators can do all of this. Members of the group Hyper-V
+//! Administrators can run VMs as well, if they may change the access lists of the
+//! files: in a test, one created, paused, saved and closed a Linux VM, ran commands
+//! in it and attached a disk, but couldn't share a folder (`ERROR_NOT_FOUND`).
+//! Everybody else gets `HCS_E_ACCESS_DENIED`.
 //!
 //! # If the Host Compute Service ends
 //!
@@ -57,6 +62,9 @@
 //! [`UtilityVm`] stop the VM all the same. For anything else,
 //! [open](ComputeSystem::open) the VM by its ID. No handle leads to the
 //! containers in it any more, or to their processes.
+//!
+//! What was started through HCS has lost its host for good: nobody reads what it
+//! prints any more, which can [stop it](UtilityVm#what-the-programs-in-it-lose).
 //!
 //! The new service doesn't connect to the agents in these VMs, so commands fail
 //! with `ERROR_NOT_SUPPORTED`. A Linux VM even crashes as soon as a process ends
@@ -218,6 +226,11 @@ impl UtilityVmBuilder {
     /// Connects the VM's serial port to the named pipe `pipe`, such as
     /// `\\.\pipe\vm-console`, for its boot messages. The VM creates the
     /// pipe when it starts; connect to it then.
+    ///
+    /// Use it to look for an error, not for every VM. A Linux guest writes all its
+    /// boot messages there, and the port is slow: in a test, a VM that starts in
+    /// less than a second took 14 then, also if nobody read them. A
+    /// [migration](UtilityVm::send) ends the connection, also if it fails.
     pub fn console_pipe(mut self, pipe: &str) -> Self {
         let port = ComPort {
             named_pipe: pipe.to_owned(),
@@ -254,6 +267,15 @@ impl UtilityVmBuilder {
 
     /// Gives the VM up to 4 SCSI controllers instead of one, for 64 disks
     /// each.
+    ///
+    /// A Linux guest numbers them in the order in which it finds them, and that
+    /// can be any. In its `/sys/bus/vmbus/devices`, they have these names, from
+    /// the first controller to the last:
+    ///
+    /// - `df6d0690-79e5-55b6-a5ec-c1e2f77f580a`
+    /// - `0110f83b-de10-5172-a266-78bca56bf50a`
+    /// - `b5d2d8d4-3a75-51bf-945b-3444dc6b8579`
+    /// - `305891a9-b251-5dfe-91a2-c25d9212275b`
     pub fn scsi_controllers(mut self, count: u8) -> Self {
         for id in SCSI_CONTROLLERS.iter().take(count.into()) {
             self.machine
@@ -557,12 +579,13 @@ impl UtilityVm {
     /// Describes a Windows VM. No other compute system can have the same
     /// `id` at the same time.
     ///
-    /// `utility_vm` is the [`UTILITY_VM_FOLDER`] of an image, which
-    /// [`prepare_utility_vm_image`] set up. Any number of VMs can use it.
-    /// `scratch` is the VM's own disk, from [`create_utility_vm_scratch`].
+    /// `utility_vm` is the [`UTILITY_VM_FOLDER`] of an imported base layer. For one
+    /// in a `LayerStore`, [`StoredLayer::utility_vm`] finds it. Any number of VMs
+    /// can use it. `scratch` is the VM's own disk, from
+    /// [`create_utility_vm_scratch`].
     ///
     /// [`UTILITY_VM_FOLDER`]: crate::storage::UTILITY_VM_FOLDER
-    /// [`prepare_utility_vm_image`]: crate::storage::prepare_utility_vm_image
+    /// [`StoredLayer::utility_vm`]: crate::layers::StoredLayer::utility_vm
     /// [`create_utility_vm_scratch`]: crate::storage::create_utility_vm_scratch
     pub fn windows(id: &str, utility_vm: &Path, scratch: &Path) -> UtilityVmBuilder {
         let mut machine = schema::VirtualMachine {
@@ -692,6 +715,9 @@ impl UtilityVm {
     /// The compute system, for calls this type doesn't have. To be told what
     /// happens to the VM, such as a crash of its Windows, [open] it once more by its
     /// ID, [set a callback] there, and keep that handle.
+    ///
+    /// Don't pause or resume the VM with it while a [migration](Self::send) isn't
+    /// over. Windows gets stuck then, and can't even end the VM any more.
     ///
     /// [open]: ComputeSystem::open
     /// [set a callback]: ComputeSystem::set_callback

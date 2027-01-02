@@ -511,8 +511,9 @@ impl Operation {
 
     /// Asks HCS to cancel the call. It may complete nevertheless: a VM that was
     /// starting on Windows Server 2025 did. After it completed, this fails with
-    /// `ERROR_NOT_FOUND`. Windows Server 2022 can't cancel calls, and always
-    /// fails with `E_NOTIMPL`.
+    /// `ERROR_NOT_FOUND`, or `E_INVALIDARG` if it was
+    /// [`ComputeSystem::enumerate_with`](super::ComputeSystem::enumerate_with).
+    /// Windows Server 2022 can't cancel calls, and always fails with `E_NOTIMPL`.
     pub fn cancel(&self) -> Result<()> {
         // SAFETY: the handle is open.
         check(unsafe { ffi::HcsCancelOperation(self.as_raw()) }?)

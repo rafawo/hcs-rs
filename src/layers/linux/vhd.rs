@@ -9,9 +9,14 @@
 //! The footer that makes a raw disk image a fixed-size VHD.
 
 use std::hash::{BuildHasher, RandomState};
+#[cfg(any(test, all(windows, feature = "cimfs")))]
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(super) const FOOTER_SIZE: u64 = 512;
+
+/// What a footer begins with.
+const COOKIE: &[u8] = b"conectix";
 
 /// Seconds from 1970 to 2000, when a VHD's time starts.
 const VHD_EPOCH: u64 = 946_684_800;
@@ -23,7 +28,7 @@ pub(super) fn footer(size: u64) -> [u8; FOOTER_SIZE as usize] {
     let now = SystemTime::now().duration_since(UNIX_EPOCH);
     let now = now.map_or(0, |now| now.as_secs()).saturating_sub(VHD_EPOCH);
     let (cylinders, heads, sectors) = geometry(size);
-    put(0, b"conectix");
+    put(0, COOKIE);
     put(8, &2u32.to_be_bytes()); // a reserved bit that is always set
     put(12, &0x1_0000u32.to_be_bytes()); // version 1.0
     put(16, &u64::MAX.to_be_bytes()); // no dynamic disk header
@@ -40,6 +45,21 @@ pub(super) fn footer(size: u64) -> [u8; FOOTER_SIZE as usize] {
     let sum: u32 = footer.iter().map(|&byte| u32::from(byte)).sum();
     footer[64..68].copy_from_slice(&(!sum).to_be_bytes());
     footer
+}
+
+/// Writes the footer to the end of `disk`, unless it has one.
+#[cfg(any(test, all(windows, feature = "cimfs")))]
+pub(crate) fn append_footer(mut disk: impl Read + Write + Seek) -> io::Result<()> {
+    let size = disk.seek(SeekFrom::End(0))?;
+    if let Some(start) = size.checked_sub(FOOTER_SIZE) {
+        let mut last = [0; FOOTER_SIZE as usize];
+        disk.seek(SeekFrom::Start(start))?;
+        disk.read_exact(&mut last)?;
+        if last.starts_with(COOKIE) {
+            return Ok(());
+        }
+    }
+    disk.write_all(&footer(size))
 }
 
 /// A random (version 4) UUID: two disks with the same can't both be attached.
@@ -85,6 +105,20 @@ mod tests {
         let sum = |bytes: &[u8]| -> u32 { bytes.iter().map(|&byte| u32::from(byte)).sum() };
         let others = sum(&footer[..64]) + sum(&footer[68..]);
         assert_eq!(footer[64..68], (!others).to_be_bytes());
+    }
+
+    #[test]
+    fn a_footer_is_appended_once() {
+        for size in [0, 511, 512, 4096] {
+            let mut disk = io::Cursor::new(vec![7; size]);
+            for _ in 0..2 {
+                append_footer(&mut disk).unwrap();
+                let disk = disk.get_ref();
+                assert_eq!(disk.len(), size + 512);
+                assert_eq!(disk[..size], vec![7; size]);
+                assert_eq!(disk[size..][48..56], (size as u64).to_be_bytes());
+            }
+        }
     }
 
     #[test]

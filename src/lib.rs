@@ -40,6 +40,9 @@
 //!
 //! [README]: https://github.com/rafawo/hcs-rs#features
 
+// On docs.rs, every item says which feature it needs.
+#![cfg_attr(docsrs, feature(doc_cfg))]
+
 #[cfg(windows)]
 mod access_lists;
 #[cfg(all(windows, feature = "cimfs"))]
