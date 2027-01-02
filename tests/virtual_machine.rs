@@ -2366,10 +2366,12 @@ fn saves_a_vm_whose_move_failed_at_the_end() {
     let (vm, guest, _) = start_counting(migratable("stranded", &folder));
     let before = count(&guest);
     let info = vm.prepare_migration().unwrap();
+    std::fs::write(&state, "older").unwrap();
     assert_eq!(
         vm.save(&state).unwrap_err().code(),
         codes::HCS_E_INVALID_STATE
     );
+    assert_eq!(std::fs::read(&state).unwrap(), b"older");
     // Windows Server 2025 can't do this, and only says so at the end.
     let destination = migratable("stranded-destination", &folder)
         .migrated_from(&info)

@@ -80,11 +80,6 @@ impl ChildLayer {
         self.has_utility_vm
     }
 
-    /// The layer's folder.
-    pub(super) fn root(&self) -> &Root {
-        &self.root
-    }
-
     /// Stages what is left once the archive is unpacked, before
     /// `HcsImportLayer`.
     pub(super) fn finish_staging(&mut self) -> Result<()> {

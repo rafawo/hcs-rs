@@ -191,23 +191,25 @@ pub(crate) fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) ->
     let mut context = Context::from_waker(&waker);
     let mut future = core::pin::pin!(future);
     let mut poll = || poll_with(deadline.is_none(), || future.as_mut().poll(&mut context));
+    let mut is_over = false;
     loop {
         if let Poll::Ready(output) = poll() {
             return Some(output);
         }
-        while !task.1.swap(false, Ordering::Acquire) {
-            match deadline {
+        if is_over {
+            return None;
+        }
+        loop {
+            let left = deadline.map(|deadline| deadline.saturating_duration_since(Instant::now()));
+            // This counts even if the future wakes itself again and again. There is
+            // one more look then, as the value may have come just now.
+            is_over = left.is_some_and(|left| left.is_zero());
+            if task.1.swap(false, Ordering::Acquire) || is_over {
+                break;
+            }
+            match left {
                 None => std::thread::park(),
-                Some(deadline) => {
-                    let Some(left) = deadline.checked_duration_since(Instant::now()) else {
-                        // One more look, as the value may have come just now.
-                        return match poll() {
-                            Poll::Ready(output) => Some(output),
-                            Poll::Pending => None,
-                        };
-                    };
-                    std::thread::park_timeout(left);
-                }
+                Some(left) => std::thread::park_timeout(left),
             }
         }
     }
@@ -241,5 +243,29 @@ mod tests {
         assert_eq!(block_on_until(future, Some(deadline)), Some(()));
         assert!(Instant::now() < deadline, "only the deadline woke it");
         setter.join().unwrap();
+    }
+
+    #[test]
+    fn a_deadline_also_ends_what_wakes_itself() {
+        let busy = core::future::poll_fn(|context| {
+            context.waker().wake_by_ref();
+            Poll::<()>::Pending
+        });
+        let limit = Duration::from_millis(50);
+        let start = Instant::now();
+        assert_eq!(block_on_until(busy, Some(start + limit)), None);
+        assert!(start.elapsed() >= limit);
+
+        // Without any time left, a value that is there still counts.
+        let mut polls = 0;
+        let second = core::future::poll_fn(|_| {
+            polls += 1;
+            if polls == 2 {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        });
+        assert_eq!(block_on_until(second, Some(start)), Some(()));
     }
 }

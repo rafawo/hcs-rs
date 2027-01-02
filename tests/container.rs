@@ -111,6 +111,53 @@ fn runs_commands() {
     assert_eq!(stdout, r"hcs-test hello c:\windows");
     assert_eq!(text(&output.stderr), "oops");
 
+    // Nothing in the name of a batch file or its arguments may start another
+    // command, or change on the way.
+    let folder = r"C:\1% & (2)";
+    let written = container
+        .command("cmd")
+        .raw_arg(r#"/c mkdir "%FOLDER%" & cd /d "%FOLDER%" && echo @echo %*> print.cmd"#)
+        .env("FOLDER", folder)
+        .output()
+        .unwrap();
+    assert!(written.status.success(), "{written:?}");
+    let batch_file = format!(r"{folder}\print.cmd");
+    let print = || container.command(&batch_file);
+    for (argument, expected) in [
+        ("x&echo injected", r#""x&echo injected""#),
+        (r#"" & echo injected & ""#, r#"""" & echo injected & """"#),
+        ("%PATH%", r#""%PATH%""#),
+        ("100%", r#""100%""#),
+        ("a^", r#""a^""#),
+        ("", r#""""#),
+        ("/plain", "/plain"),
+    ] {
+        let output = print().args([argument, "end"]).output().unwrap();
+        assert_eq!(
+            text(&output.stdout),
+            format!("{expected} end"),
+            "{output:?}"
+        );
+    }
+    for command in [
+        // Windows ignores what is at the end of this name.
+        container.command(&format!("{batch_file}. ")),
+        container.command("print.cmd").current_dir(folder),
+        container.command("print.cmd").env("PATH", folder),
+    ] {
+        let output = command.args(["x&echo injected", "end"]).output().unwrap();
+        let printed = text(&output.stdout);
+        assert_eq!(printed, r#""x&echo injected" end"#, "{output:?}");
+    }
+    for refused in [
+        print().arg("two\nlines"),
+        print().arg("a".repeat(8191)),
+        container.command(r#"print" & echo injected & ".cmd"#),
+    ] {
+        let error = refused.output().unwrap_err();
+        assert_eq!(error.code(), codes::E_INVALIDARG, "{error:#}");
+    }
+
     // More than the pipe holds.
     let output = container
         .command("cmd")

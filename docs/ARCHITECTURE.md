@@ -11,10 +11,11 @@ container    utility_vm    guest           run things
 layers       storage       wim             images and disks
 computecore  computenetwork  computestorage  hypervdevicevirtualization  cimfs  sockets
 schema       netschema                     the documents, on any OS
-dll  ffi  handle  error  json  sync        shared by all, private except handle
+dll  ffi  handle  error  json  sync
+access_lists                               shared by all, private except handle
 ```
 
-- **The bottom** has what every module needs, once. `dll` looks functions up at run time, `ffi` converts strings, GUIDs and results, `error` words errors, `json` reads and writes documents, and `sync` has the promise, the callback registry and the background futures that asynchronous code is built on. Look here before you write a helper.
+- **The bottom** has what every module needs, once. `dll` looks functions up at run time, `ffi` converts strings, GUIDs and results, `error` words errors, `json` reads and writes documents, and `sync` has the promise, the callback registry and the background futures that asynchronous code is built on. `access_lists` has the turns to change who can open a file. Look here before you write a helper.
 - **The documents** are plain serde types. They know nothing of Windows.
 - **The wrappers** have one Rust function for each C function, take documents as strings, and hold no opinion. The exception is `computenetwork`, which also takes the `netschema` types with the `schema` feature.
 - **Images and disks** and **running things** do what [hcsshim](https://github.com/microsoft/hcsshim) does in Go: the sequences of calls, and the documents, that make a container. [Not there](#not-there) lists what it has besides.
@@ -58,7 +59,7 @@ The code has comments where Windows is surprising. These concern more than one p
 - Setting a job object's limits replaces all of them, and fails if the job has an affinity for a processor group. `container::job` takes that off first, and puts it back.
 - HCS takes the storage limits of a container in its document, but doesn't apply them, and creates no container in a VM that has some. So `Container::set_storage_limits` sets them on the container's job object, which only the system account can open.
 - For a container without an HCN namespace, HCS makes a network compartment, which stays until Windows restarts, on the host or in the container's VM. After 4,095 of them, no program can create a container. So `ContainerBuilder` gives a container without a network an empty namespace, and `Container::close` deletes it.
-- Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there. It takes `&`, `%` and quotes in an argument for its own, unless `container::host_process::shell` escapes them.
+- Only a process in a host-process container sees the image's files, so `cmd.exe` has to start the programs there, and Windows uses it for batch files everywhere. It takes `&`, `%` and quotes in an argument for its own, unless `container::quoting` and `container::host_process::shell` escape them.
 - HCS has a current folder of its own, so a relative path means something else to it. `json::host_path` puts absolute ones in documents, and `ffi::WideArg::path` passes them to functions.
 - In documents, and from the guests' agents, HCS's own codes start with `0xC037` instead of `0x8037`. `error::from_document` translates them.
 
@@ -85,6 +86,7 @@ The code has comments where Windows is surprising. These concern more than one p
 - A VM that is paused or resumed while its live migration isn't finished doesn't end any more, until somebody ends its worker process, `vmwp.exe`. So `UtilityVm::pause` and `resume` refuse that.
 - If the destination of a live migration differs from the source, such as in the number of processors, it can't go on when the migration is finished, and then ends by itself. The Host Compute Service crashes if somebody finishes that migration once more, now and then already the first time. So `UtilityVm::finish_migration` refuses the second call, and the documentation of `UtilityVm` resumes the destination first and stops the source afterwards, which can go on if that fails.
 - A VM can't open a file without access for its own account, not even one that it writes its saved state to. `grant_vm_access` gives it. An access list has room for about 1,600 VMs, and `HcsRevokeVmAccess` also removes an entry that all VMs share. So `utility_vm::resources` takes back only what it added.
+- Windows changes an access list by reading it and writing it back. So if two programs let VMs open the same kernel at the same time, one of them fails, or its change gets lost. So everything here that changes a list waits for an `access_lists::Turn`, which programs with this crate share by a named mutex.
 
 ### Layers and disks
 

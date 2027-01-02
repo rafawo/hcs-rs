@@ -67,6 +67,7 @@ mod job;
 mod linux;
 mod namespace;
 pub(crate) mod oci;
+mod quoting;
 pub(crate) mod service;
 mod stdin;
 pub(crate) mod system;

@@ -30,9 +30,10 @@ use winutils_rs::wide::to_wide;
 use super::super::child::{Collect, ExitStatus, Output};
 use super::super::command::Stdio;
 use super::super::job::Job;
+use super::super::quoting::usual_form;
+use super::HostProcessContainer;
 use super::shell::{NO_FOLDER, program_path, push_shell_arg, shell_line};
 use super::streams::{PseudoConsole, Streams};
-use super::{HostProcessContainer, usual_form};
 use crate::computecore::{PipeReader, PipeWriter, block_on, block_on_until};
 use crate::error::{invalid, unexpected};
 use crate::ffi::{check_bool, timeout_ms};
@@ -223,7 +224,8 @@ impl<'a> HostCommand<'a> {
     /// its standard output and error.
     ///
     /// As in the standard library, this also waits for other programs that
-    /// have its output, such as one that it started and that still runs.
+    /// have its output, such as one that it started and that still runs, and keeps
+    /// all of the output in memory, however much that is.
     pub fn output(self) -> Result<Output> {
         block_on(self.output_async())
     }
@@ -589,6 +591,9 @@ impl HostChild {
     /// Waits for the process to exit, as [`wait`](Self::wait) does, and reads
     /// the piped output to its end. That also waits for other programs that
     /// have the output, such as one that the process started.
+    ///
+    /// It keeps all of the output in memory, however much that is. Read the output
+    /// of a program that isn't trusted yourself, up to a limit.
     pub fn wait_with_output(self) -> Result<Output> {
         block_on(self.wait_with_output_async())
     }

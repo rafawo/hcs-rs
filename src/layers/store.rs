@@ -24,21 +24,19 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_FLAG_DELETE_ON_CLOSE, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx,
+    FILE_FLAG_DELETE_ON_CLOSE, LOCKFILE_EXCLUSIVE_LOCK, LockFileEx,
 };
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use winerror_rs::{Error, Result, codes};
-use winutils_rs::security::SecurityDescriptor;
 
 use super::decompressed;
+use super::files::create_private_folder;
 use super::hash::{Hashed, Sha256};
 use super::import::{LayerImport, io_error};
 use super::unpack::archive_error;
 use super::{export_sandbox, layer_data};
 use crate::error::{invalid, unexpected};
-use crate::ffi::{WideArg, check_bool};
 use crate::schema::layer_management::LayerData;
 use crate::storage::{self, Sandbox};
 
@@ -152,10 +150,16 @@ impl LayerStore {
     /// more. A folder that exists keeps its access list. Make sure that it lets
     /// nobody else write: by default, all users can change what was created in
     /// `C:\`.
+    ///
+    /// The files of a layer keep the access lists that they have in the image, and
+    /// to open a file, Windows doesn't look at those of the folders above it. In
+    /// Microsoft's images, all users can add files to some folders, such as
+    /// `ProgramData`. So whoever can run programs on this computer can add files
+    /// there to what containers and VMs run.
     pub fn open(root: &Path) -> Result<Self> {
         // HCS needs absolute paths.
         let root = std::path::absolute(root).map_err(|error| io_error(error, root))?;
-        create_private_folder(&root)?;
+        create_private_folders(&root)?;
         Ok(Self {
             root,
             import: LayerImport::new(),
@@ -536,24 +540,15 @@ impl StoredLayer {
     }
 }
 
-/// Creates the folder `path`, and those above it that don't exist, with access
-/// for the system and administrators only from the start.
-fn create_private_folder(path: &Path) -> Result<()> {
-    let security = SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: security.as_ptr(),
-        bInheritHandle: 0,
-    };
+/// Creates the folder `path`, and those above it that don't exist, as
+/// [`create_private_folder`] does.
+fn create_private_folders(path: &Path) -> Result<()> {
     let missing = path.ancestors().take_while(|folder| !folder.is_dir());
     for folder in missing.collect::<Vec<_>>().into_iter().rev() {
-        let name = WideArg::path(folder)?;
-        // SAFETY: the name is NUL-terminated, and the security descriptor lives
-        // across the call.
-        let created = check_bool(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) });
+        let created = create_private_folder(folder);
         // Another program can have created it in the meantime.
         if !folder.is_dir() {
-            created.map_err(|error| error.context(folder.display()))?;
+            created?;
         }
     }
     Ok(())

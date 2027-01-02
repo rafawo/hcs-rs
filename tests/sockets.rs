@@ -478,8 +478,8 @@ fn loopback() -> HvSocketAddr {
     HvSocketAddr::new(vm_id::LOOPBACK, Guid::new().unwrap())
 }
 
-/// Tests that close only half of a Hyper-V socket take turns: several at the same
-/// time can freeze Windows Server 2022.
+/// Tests with Hyper-V sockets take turns. If one closes only half of a connection
+/// while others are open, Windows Server 2022 can freeze.
 fn alone() -> MutexGuard<'static, ()> {
     static ONLY: Mutex<()> = Mutex::new(());
     ONLY.lock().unwrap_or_else(PoisonError::into_inner)
@@ -511,6 +511,35 @@ fn hyper_v_socket_loopback() {
             |server| server.close_write().unwrap(),
         );
     }
+}
+
+/// Many VMs can connect at the same moment.
+#[test]
+fn hyper_v_sockets_wait_until_they_are_accepted() {
+    const CLIENTS: usize = 50;
+    let _alone = alone();
+    let addr = loopback();
+    let mut listener = HvSocketListener::bind(addr).unwrap();
+    let clients: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            std::thread::spawn(move || {
+                let mut stream = HvSocketStream::connect(addr, Some(TIMEOUT))?;
+                let mut answer = [0];
+                stream.read_exact(&mut answer).map(|()| answer)
+            })
+        })
+        .collect();
+    std::thread::sleep(Duration::from_millis(500));
+    let accepted = (0..CLIENTS).map(|_| {
+        let mut stream = listener.accept(Some(TIMEOUT)).unwrap();
+        stream.write_all(&[7]).unwrap();
+        stream
+    });
+    let accepted: Vec<_> = accepted.collect();
+    for client in clients {
+        assert_eq!(client.join().unwrap().unwrap(), [7]);
+    }
+    drop(accepted);
 }
 
 /// The other end can be late to read, also if the half that reads here is

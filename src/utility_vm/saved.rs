@@ -167,16 +167,17 @@ impl UtilityVm {
     }
 
     /// Pauses the VM, if it isn't yet, and writes its memory and the state of
-    /// its devices to the new file `state`. [`close`](Self::close) it
-    /// afterwards. A VM with
-    /// [`restored_from`](UtilityVmBuilder::restored_from) continues from
+    /// its devices to the file `state`. [`close`](Self::close) it afterwards. A
+    /// VM with [`restored_from`](UtilityVmBuilder::restored_from) continues from
     /// there.
     ///
     /// It also works if a live migration [failed at the end](Self#when-it-fails),
     /// when nothing else can bring the VM back.
     ///
-    /// If this fails, there is no file, but the VM may be paused:
-    /// [`resume`](Self::resume) it, or try again.
+    /// If this fails, the VM may be paused: [`resume`](Self::resume) it, or try
+    /// again. There is no file then, **not even one that was there before**. To keep
+    /// an older state until the new one is complete, save to another name, and
+    /// rename the file.
     pub fn save(&self, state: &Path) -> Result<()> {
         block_on(self.save_async(state))
     }
@@ -184,6 +185,8 @@ impl UtilityVm {
     /// Saves the VM as [`save`](Self::save) does. If the future is dropped, the
     /// VM may be paused too, and the file may stay, and be incomplete.
     pub async fn save_async(&self, state: &Path) -> Result<()> {
+        // Before it replaces a file.
+        self.allow_save().await?;
         let options = SaveOptions {
             save_type: Some(SaveType::ToFile),
             save_state_file_path: host_path(state),
@@ -224,6 +227,7 @@ impl UtilityVm {
     /// Makes the VM a template as [`save_as_template`](Self::save_as_template)
     /// does.
     pub async fn save_as_template_async(&self) -> Result<()> {
+        self.allow_save().await?;
         self.save_with(
             PauseReason::Template,
             SaveOptions {
@@ -235,7 +239,6 @@ impl UtilityVm {
     }
 
     async fn save_with(&self, reason: PauseReason, options: SaveOptions) -> Result<()> {
-        self.allow_save().await?;
         let state = system::properties(self.system(), None).await?.state;
         // HCS refuses to pause a VM twice.
         if state != Some(State::Paused) {

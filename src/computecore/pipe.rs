@@ -46,6 +46,11 @@ use crate::sync::detach;
 
 const BUFFER_SIZE: usize = 64 * 1024;
 
+/// How many reads in a row can find data. The next one waits, although there may be
+/// more: otherwise, whoever reads from a program that never pauses could do nothing
+/// else, such as notice that a time limit is over.
+const READS_IN_A_ROW: u8 = 64;
+
 /// What the two ends of a connection share. Its handle closes once both are gone,
 /// and the kernel is done with their requests.
 pub(crate) struct Pipe {
@@ -226,6 +231,8 @@ pub struct PipeReader {
     filled: usize,
     /// Whether the end was read.
     ended: bool,
+    /// How many reads found data since one had to wait.
+    in_a_row: u8,
     discard_on_drop: bool,
 }
 
@@ -236,6 +243,7 @@ impl PipeReader {
             start: 0,
             filled: 0,
             ended: false,
+            in_a_row: 0,
             discard_on_drop: false,
         }
     }
@@ -246,8 +254,28 @@ impl PipeReader {
         self.discard_on_drop = true;
     }
 
-    /// Takes the data that is ready, or waits for more.
+    /// Takes the data that is ready, or waits for more. Now and then, it lets others
+    /// have their turn first.
     pub(crate) fn poll_read_into(
+        &mut self,
+        context: &mut Context<'_>,
+        out: &mut [u8],
+    ) -> Poll<io::Result<usize>> {
+        if self.in_a_row == READS_IN_A_ROW {
+            self.in_a_row = 0;
+            context.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        let read = self.poll_read_now(context, out);
+        self.in_a_row = if read.is_ready() {
+            self.in_a_row + 1
+        } else {
+            0
+        };
+        read
+    }
+
+    fn poll_read_now(
         &mut self,
         context: &mut Context<'_>,
         out: &mut [u8],
@@ -714,10 +742,11 @@ mod tokio_traits {
             context: &mut Context<'_>,
             buffer: &mut ReadBuf<'_>,
         ) -> Poll<io::Result<()>> {
-            let len = ready!(
-                self.get_mut()
-                    .poll_read_into(context, buffer.initialize_unfilled())
-            )?;
+            // No read returns more, and clearing the rest of a large buffer each time
+            // would take longer than reading.
+            let len = buffer.remaining().min(BUFFER_SIZE);
+            let out = buffer.initialize_unfilled_to(len);
+            let len = ready!(self.get_mut().poll_read_into(context, out))?;
             buffer.advance(len);
             Poll::Ready(Ok(()))
         }
@@ -739,5 +768,47 @@ mod tokio_traits {
         fn poll_shutdown(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<io::Result<()>> {
             self.get_mut().poll_close(context)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use core::task::Waker;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::task::Wake;
+
+    use super::super::request::tests::pipe;
+    use super::*;
+
+    #[test]
+    fn a_reader_gives_others_a_turn() {
+        #[derive(Default)]
+        struct Task(AtomicU32);
+        impl Wake for Task {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        let (reader, mut writer) = pipe("turns");
+        let mut reader = PipeReader::from(reader);
+        let task = Arc::new(Task::default());
+        let waker = Waker::from(Arc::clone(&task));
+        let mut context = Context::from_waker(&waker);
+        writer.write_all(&[7; 2 * READS_IN_A_ROW as usize]).unwrap();
+        for turn in 1..=2 {
+            for _ in 0..READS_IN_A_ROW {
+                let mut byte = [0];
+                let read = reader.poll_read_into(&mut context, &mut byte);
+                assert!(matches!(read, Poll::Ready(Ok(1))), "{read:?}");
+                assert_eq!(byte, [7]);
+            }
+            // It is polled again at once, although nobody writes any more.
+            let read = reader.poll_read_into(&mut context, &mut [0]);
+            assert!(read.is_pending());
+            assert_eq!(task.0.load(Ordering::Relaxed), turn);
+        }
+        drop(writer);
+        assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     }
 }

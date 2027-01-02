@@ -57,13 +57,16 @@ pub(super) fn unpack(archive: impl Read, target: &mut dyn Target) -> Result<Impo
         }
         let components = split_name(&name)?;
         match kind {
+            // HCS could follow it out of the layer. A hard link could be one to a
+            // symbolic link.
+            EntryType::Symlink | EntryType::Link
+                if components.len() == 1 || components[0] == "Hives" =>
+            {
+                return Err(invalid(format!("{name} is a link, which HCS could follow")));
+            }
             EntryType::Link => {
                 target.link(&components, &split_name(utf8(&entry.target)?)?)?;
                 imported.files += 1;
-            }
-            // HCS could follow it out of the layer.
-            EntryType::Symlink if components.len() == 1 || components[0] == "Hives" => {
-                return Err(invalid(format!("{name} is a link, which HCS could follow")));
             }
             EntryType::Directory
             | EntryType::Regular

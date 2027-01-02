@@ -149,6 +149,45 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Refuses `path` if it is a link. Nothing has to be there.
+pub(crate) fn refuse_link(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => {
+            let path = path.display();
+            Err(invalid(format!("{path} is a link, which HCS could follow")))
+        }
+        Err(error) if error.kind() != io::ErrorKind::NotFound => {
+            Err(io_error(error, path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Refuses links where HCS opens files by their paths when it sets up the image in
+/// `folder`: the registry's hives, and the boot configuration, which it changes.
+/// They could lead it out of the image.
+pub(crate) fn refuse_links(folder: &Path) -> Result<()> {
+    for opened in [
+        r"Files\Windows\System32\config",
+        r"Files\EFI\Microsoft\Boot",
+    ] {
+        let mut path = folder.to_owned();
+        for component in Path::new(opened) {
+            path.push(component);
+            refuse_link(&path)?;
+        }
+        let entries = match fs::read_dir(&path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            entries => entries.map_err(|error| io_error(error, path.display()))?,
+        };
+        for entry in entries {
+            let entry = entry.map_err(|error| io_error(error, path.display()))?;
+            refuse_link(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn os_layer_options(layer_type: OsLayerType) -> String {
     let options = OsLayerOptions {
         os_layer_type: layer_type,
@@ -278,7 +317,11 @@ fn set_up_image(
 /// An image that was set up before gets new VHDs. If something uses it, such as
 /// a mounted sandbox, this fails and changes nothing. **Sandboxes that were made
 /// from the image before can't be mounted any more.**
+///
+/// The folder with the registry, `Files\Windows\System32\config`, can't have links
+/// or be behind one, since HCS could follow them out of the image.
 pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
+    refuse_links(layer)?;
     let set_up = |disk: VirtualDisk| {
         during("format the container image's VHD", format_layer(&disk))?;
         drop(disk);
@@ -313,8 +356,11 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
 ///
 /// A VM boots with the files `BCD` and `bootmgfw.efi` in
 /// `Files\EFI\Microsoft\Boot`. If one isn't there, this fails and changes
-/// nothing.
+/// nothing. Nor can this folder or the one with the registry,
+/// `Files\Windows\System32\config`, have links or be behind one, since HCS could
+/// follow them out of the image.
 pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
+    refuse_links(utility_vm)?;
     for name in ["BCD", "bootmgfw.efi"] {
         let path = utility_vm.join(r"Files\EFI\Microsoft\Boot").join(name);
         path.metadata()

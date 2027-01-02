@@ -218,6 +218,46 @@ fn preparing_a_folder_that_is_no_base_layer_fails_cleanly() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// HCS would follow them, and use or change files outside of the image.
+#[test]
+fn links_out_of_an_image_are_refused() {
+    use std::os::windows::fs::{symlink_dir, symlink_file};
+
+    let dir = temp_dir("links");
+    let elsewhere = dir.join("elsewhere");
+    std::fs::create_dir(&elsewhere).unwrap();
+    for name in ["BCD", "bootmgfw.efi", "SAM"] {
+        std::fs::write(elsewhere.join(name), "").unwrap();
+    }
+    for (number, name) in [
+        r"Files\EFI",
+        r"Files\EFI\Microsoft\Boot",
+        r"Files\Windows\System32\config",
+        r"Files\Windows\System32\config\SAM",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let image = dir.join(number.to_string());
+        let link = image.join(name);
+        std::fs::create_dir_all(link.parent().unwrap()).unwrap();
+        if name.ends_with("SAM") {
+            symlink_file(elsewhere.join("SAM"), &link).unwrap();
+        } else {
+            symlink_dir(&elsewhere, &link).unwrap();
+        }
+        let results = [
+            storage::prepare_container_base_image(&image, 1 << 30),
+            storage::prepare_utility_vm_image(&image, 1 << 30),
+        ];
+        for result in results {
+            let error = result.unwrap_err();
+            assert!(error.detail().unwrap().contains("is a link"), "{error:?}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// A mounted sandbox needs the VHD of its base image, and a running container
 /// the registry.
 #[test]

@@ -15,7 +15,7 @@ use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::thread::JoinHandle;
 
-use super::bridge::{HEADER_LEN, NOTIFICATION, RESPONSE, header, parse_header};
+use super::bridge::{HEADER_LEN, MAX_LEN, NOTIFICATION, RESPONSE, header, parse_header};
 use super::*;
 use crate::container::{Signal, Stdio};
 use crate::sockets::{NamedPipeListener, NamedPipeStream, vm_id};
@@ -46,7 +46,10 @@ impl<S: Read + Write> Agent<S> {
     }
 
     fn send(&mut self, kind: u32, id: u64, body: &Value) {
-        let body = body.to_string();
+        self.send_text(kind, id, &body.to_string());
+    }
+
+    fn send_text(&mut self, kind: u32, id: u64, body: &str) {
         let mut message = header(kind, body.len(), id).to_vec();
         message.extend_from_slice(body.as_bytes());
         self.0.write_all(&message).unwrap();
@@ -409,6 +412,41 @@ fn sending_blocks_no_thread() {
         block_on(call).unwrap();
     }
     assert!(agent.join().unwrap(), "the calls were stuck");
+}
+
+/// The host needs up to a hundred times as much memory for a document as its text
+/// has bytes. Only one that somebody waits for is worth that, up to a limit.
+#[test]
+fn what_is_too_long_fails_alone() {
+    let (guest, agent) = connect(Guest::Linux, |mut agent| {
+        let request = agent.expect(Call::PROPERTIES);
+        let kind = request.kind & !KIND_MASK | RESPONSE;
+        // An answer to nobody, whatever it is.
+        agent.send_text(kind, request.id ^ 1, &"{".repeat(3 * MAX_LEN));
+        let body = |len: usize| {
+            let text = json!({ "Properties": "" }).to_string();
+            text.replace("\"\"", &format!("\"{}\"", "x".repeat(len - text.len())))
+        };
+        agent.send_text(kind, request.id, &body(MAX_LEN + 1));
+        let request = agent.expect(Call::PROPERTIES);
+        agent.send_text(kind, request.id, &body(MAX_LEN));
+        // What is no answer can't be skipped: somebody may wait for it.
+        let request = agent.expect(Call::PROPERTIES);
+        let kind = NOTIFICATION | Call::CREATE.0;
+        agent.0.write_all(&header(kind, MAX_LEN + 1, 0)).unwrap();
+        drop(request);
+        agent
+    });
+    let ask = || guest.request(Call::PROPERTIES.0, None, &json!({}));
+    let error = ask().unwrap_err();
+    assert_eq!(error.code(), codes::E_UNEXPECTED);
+    assert!(format!("{error:#}").contains("1048577 bytes"), "{error:#}");
+    let properties = ask().unwrap();
+    assert!(properties["Properties"].as_str().unwrap().len() > MAX_LEN / 2);
+    let error = ask().unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_CONNECTION_CLOSED);
+    assert!(format!("{error:#}").contains("too long"), "{error:#}");
+    drop(agent.join().unwrap());
 }
 
 #[test]

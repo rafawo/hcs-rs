@@ -23,8 +23,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_NO_MORE_FILES, GENERIC_READ, GENERIC_WRITE, GetLastError, HANDLE, OBJ_CASE_INSENSITIVE,
     UNICODE_STRING,
 };
+use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, DELETE, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
+    CreateDirectoryW, CreateFileW, DELETE, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_ID_BOTH_DIR_INFO, FILE_ID_INFO,
     FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
@@ -35,6 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
 use winerror_rs::{Error, Result, codes};
+use winutils_rs::security::SecurityDescriptor;
 
 use super::format::{BasicInfo, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT};
 use crate::error::{check_nt, invalid, is_not_found};
@@ -117,6 +119,22 @@ unsafe fn information<T: Default>(
         )
     })?;
     Ok(info)
+}
+
+/// Creates the folder `path`, with access for the system and administrators only
+/// from the start.
+pub(crate) fn create_private_folder(path: &Path) -> Result<()> {
+    let security = SecurityDescriptor::from_sddl("D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let name = WideArg::path(path)?;
+    // SAFETY: the name is NUL-terminated, and the security descriptor lives across
+    // the call.
+    check_bool(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })
+        .map_err(|error| error.context(path.display()))
 }
 
 /// The layer folder, which every entry is opened relative to.

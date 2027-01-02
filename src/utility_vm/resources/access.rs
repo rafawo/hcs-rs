@@ -20,7 +20,8 @@ use winerror_rs::{Result, codes};
 use winutils_rs::mem::LocalMem;
 
 use super::sharing::normalize;
-use crate::computecore::{grant_vm_access, revoke_vm_access};
+use crate::access_lists::Turn;
+use crate::computecore::{grant_access, revoke_access};
 use crate::ffi::{absolute, check_bool};
 use crate::storage::acl;
 use crate::sync::lock;
@@ -55,8 +56,9 @@ impl Access {
         let path = absolute(path)?;
         let key = (vm.to_owned(), normalize(&path));
         let mut grants = lock(&GRANTS);
+        let turn = Turn::wait();
         let before = sids(&path)?;
-        grant_vm_access(vm, &path).map_err(|error| {
+        grant_access(&turn, vm, &path).map_err(|error| {
             // Windows doesn't say either that there is no room for another entry.
             let why = match error.code() {
                 codes::E_INVALIDARG => ", whose access list may be full",
@@ -71,8 +73,8 @@ impl Access {
         added.retain(|sid| sid.starts_with("S-1-5-83-1-") && !before.contains(sid));
         let grant = grants.entry(key.clone()).or_default();
         grant.users += 1;
-        // If another program lets another VM open the file at the same time,
-        // nobody knows which entry is whose.
+        // If a program without this crate lets another VM open the file at the same
+        // time, nobody knows which entry is whose.
         if added.len() == 1 {
             grant.sid = added.pop();
         }
@@ -98,12 +100,13 @@ impl Access {
         let Some(sid) = grants.remove(&key).and_then(|grant| grant.sid) else {
             return Ok(());
         };
+        let turn = Turn::wait();
         let others = sids(&self.path)?;
         if others.iter().any(|it| it.starts_with(VMS) && *it != sid) {
-            // `revoke_vm_access` also removes an entry that all VMs share.
-            acl::update(&self.path, &sid, REVOKE_ACCESS, 0)
+            // `revoke_access` also removes an entry that all VMs share.
+            acl::update(&turn, &self.path, &sid, REVOKE_ACCESS, 0)
         } else {
-            revoke_vm_access(&key.0, &self.path)
+            revoke_access(&turn, &key.0, &self.path)
         }
     }
 }
@@ -184,7 +187,7 @@ mod tests {
     #[test]
     fn what_was_there_before_stays() {
         let (path, list) = file("before");
-        grant_vm_access("one", &path).unwrap();
+        grant_access(&Turn::wait(), "one", &path).unwrap();
         let before = list();
         drop(Access::grant("one", &path).unwrap());
         assert_eq!(list(), before);
@@ -201,6 +204,39 @@ mod tests {
         drop(old);
         assert_eq!(list(), with_one);
         drop(new);
+        assert_eq!(list(), before);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    /// Otherwise some of these changes would fail, or get lost.
+    #[test]
+    fn programs_take_turns() {
+        const FILE: &str = "HCS_RS_TEST_TURNS";
+        if let Some(path) = std::env::var_os(FILE) {
+            let path = Path::new(&path);
+            for round in 0..100 {
+                let vm = format!("{}-{round}", std::process::id());
+                let access = Access::grant(&vm, path).unwrap();
+                let sid = lock(&GRANTS).values().next().unwrap().sid.clone();
+                let sid = sid.expect("nobody else added an entry");
+                assert!(sids(path).unwrap().contains(&sid), "{round}");
+                drop(access);
+            }
+            return;
+        }
+
+        let (path, list) = file("turns");
+        let before = list();
+        let this = std::env::current_exe().unwrap();
+        let name = "utility_vm::resources::access::tests::programs_take_turns";
+        let programs = [(); 4].map(|()| {
+            let mut program = std::process::Command::new(&this);
+            program.args(["--exact", name, "--nocapture"]);
+            program.env(FILE, &path).spawn().unwrap()
+        });
+        for mut program in programs {
+            assert!(program.wait().unwrap().success());
+        }
         assert_eq!(list(), before);
         std::fs::remove_file(path).unwrap();
     }

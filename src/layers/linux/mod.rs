@@ -83,6 +83,11 @@ const MAX_PATH: usize = 4095;
 const MAX_FOLDERS: u64 = 128 << 20;
 /// How much memory the paths of files with hard links can take.
 const MAX_LINK_PATHS: usize = 1 << 30;
+/// How much of a disk can be read for nothing in the archive: folders, and a block
+/// for each file that is left out. On a damaged disk, all folders can have the same
+/// blocks, so an export could go on for days, and who gets the archive wouldn't see
+/// that. This is enough for the folders of a hundred million files.
+const MAX_UNWRITTEN: u64 = 4 << 30;
 
 #[cfg(windows)]
 pub use scratch::export_scratch;
@@ -578,6 +583,8 @@ struct Export<R, W> {
     links: HashMap<u32, Vec<u8>>,
     /// The memory that these take.
     link_paths: usize,
+    /// The bytes so far that count for [`MAX_UNWRITTEN`].
+    unwritten: u64,
     exported: ExportedLinuxLayer,
 }
 
@@ -601,6 +608,7 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
             seen: HashSet::new(),
             links: HashMap::new(),
             link_paths: 0,
+            unwritten: 0,
             exported: ExportedLinuxLayer::default(),
         }
     }
@@ -640,8 +648,17 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
 
     /// The names and inodes of the files in `folder`.
     fn files(&mut self, folder: &Inode) -> io::Result<Vec<(Vec<u8>, u32)>> {
+        self.count_unwritten(folder.size)?;
         let open: u64 = self.open.iter().map(|folder| folder.size).sum();
         self.disk.directory(folder, MAX_FOLDERS - open)
+    }
+
+    fn count_unwritten(&mut self, bytes: u64) -> io::Result<()> {
+        self.unwritten = self.unwritten.saturating_add(bytes);
+        if self.unwritten > MAX_UNWRITTEN {
+            return Err(unsupported("the disk has too many files"));
+        }
+        Ok(())
     }
 
     /// Exports the file `name` in the open folder. `path` is the folder's, and
@@ -664,7 +681,7 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
             return self.whiteout(path);
         }
         if is_socket {
-            return Ok(());
+            return self.count_unwritten(4096);
         }
         // mkfs.ext4 made it, so it's not the layer's.
         if inode.number == ext4::LOST_FOUND_INODE
@@ -672,7 +689,7 @@ impl<R: Read + Seek, W: Write> Export<R, W> {
             && inode.kind == Kind::Directory
             && self.files(&inode)?.is_empty()
         {
-            return Ok(());
+            return self.count_unwritten(4096);
         }
         self.entry(&inode, path)?;
         match inode.kind {

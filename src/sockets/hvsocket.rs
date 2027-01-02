@@ -22,8 +22,8 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, AcceptEx, INVALID_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, SOCK_STREAM, SOCKADDR, SOCKET,
-    SOL_SOCKET, SOMAXCONN, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSASocketW,
-    WSAStartup, bind, connect, getpeername, listen, setsockopt,
+    SOL_SOCKET, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSASocketW, WSAStartup,
+    bind, connect, getpeername, listen, setsockopt,
 };
 use windows_sys::Win32::System::Hypervisor::{
     HV_PROTOCOL_RAW, HVSOCKET_CONNECT_TIMEOUT, HVSOCKET_CONNECT_TIMEOUT_MAX,
@@ -185,6 +185,10 @@ pub struct HvSocketListener {
     waiting: Option<(Arc<Request>, OwnedSocket)>,
 }
 
+/// How many connections wait to be accepted: as many as Windows allows. This is
+/// `SOMAXCONN` of Winsock 2. The one in windows-sys is of Winsock 1, and only 5.
+const BACKLOG: i32 = i32::MAX;
+
 /// `AcceptEx` needs 16 bytes more than each address.
 const ACCEPT_ADDRESS_LEN: usize = size_of::<SOCKADDR_HV>() + 16;
 
@@ -211,7 +215,7 @@ impl HvSocketListener {
             unsafe {
                 let address = (&raw const address).cast::<SOCKADDR>();
                 check(bind(raw(&socket), address, ADDRESS_LEN))?;
-                check(listen(raw(&socket), SOMAXCONN as i32))?;
+                check(listen(raw(&socket), BACKLOG))?;
             }
             bound(Handle::Socket(Socket::new(socket)?))
         };
