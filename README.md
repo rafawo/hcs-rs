@@ -100,7 +100,7 @@ Only `schema` is on by default. All but `schema`, and the Linux part of `layers`
 | `async` | futures-io's `AsyncRead` and `AsyncWrite` for pipes and sockets | | futures-io |
 | `tokio` | tokio's `AsyncRead` and `AsyncWrite` for pipes and sockets | | tokio |
 
-Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such as starting a container or a process, or waiting for its exit, has an `*_async` form, which works with any runtime. Calls for layers, storage and networks only block, as in Windows.
+Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such as starting a container or a process, or waiting for its exit, has an `*_async` form, which works with any runtime and doesn't block its threads. Calls for layers, storage and networks only block, as in Windows.
 
 ## Good to know
 
@@ -189,7 +189,7 @@ The wrappers:
 
 - Every function of computecore.dll, computenetwork.dll, computestorage.dll and vmdevicehost.dll is wrapped, also those for live migration and SDN routes, which Microsoft's reference doesn't have. Closures replace the three functions that set an operation's callback and context.
 - The DLLs are loaded at run time, so a program starts on any Windows. Calling a function that isn't there is an error.
-- Every call that HCS answers later can be awaited (`*_async`), with any runtime. So can the exit of a compute system or process.
+- Every call that HCS answers later can be awaited (`*_async`), with any runtime, and without blocking its threads. So can the exit of a compute system or process.
 - A text or a path with a NUL character in it is an error. Windows would use only the part before it.
 - `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits. `PipeReader::discard` throws the rest away in the background, for a process that says more than matters.
 - New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s. Unless you say otherwise, a named pipe is only for its creator, administrators and the system.

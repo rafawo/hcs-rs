@@ -45,6 +45,7 @@ containers = [
     "windows-sys/Win32_System_Console",
     "windows-sys/Win32_System_Environment",
     "windows-sys/Win32_System_Pipes",
+    "windows-sys/Win32_System_Rpc",
 ]
 # WIM images: reading, applying and capturing them, and installing one as a
 # utility VM image. Windows only; adds no dependency.
@@ -104,7 +105,7 @@ dkreg = "0.1"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
 tar = { version = "0.4", default-features = false }
-tokio = { version = "1", default-features = false, features = ["io-util", "rt"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "rt", "time"] }
 # Creates and attaches the VHDs the storage tests format.
 virtdisk-rs = "3"
 # Compares layer IDs with vmcompute.dll's, and makes pipes to test with.

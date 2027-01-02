@@ -272,7 +272,7 @@ impl Resources {
             Err(_) if options.unmounted => false,
             result => result.map(|()| true)?,
         };
-        self.grant_access(options.path())?;
+        self.grant_access(options.path()).await?;
         let resource = slot.resource_path();
         let attachment = to_value(&options.attachment);
         let add = on_host(ModifyRequestType::Add, &resource, attachment);
@@ -374,7 +374,7 @@ impl Resources {
             None => format!("{LINUX_PMEM}{device}"),
         };
         self.take_folder(&mount)?;
-        self.grant_access(path)?;
+        self.grant_access(path).await?;
         let vhdx = path
             .extension()
             .is_some_and(|extension| extension.eq_ignore_ascii_case("vhdx"));

@@ -264,13 +264,24 @@ struct KillOnDrop(Running);
 impl Drop for KillOnDrop {
     fn drop(&mut self) {
         let process = self.0.clone();
+        let asked = Promise::new();
+        let answered = asked.clone();
         detach(async move {
-            // It may take a while, for example until its VM is resumed.
-            while let Ok(Answer::OutOfReach(_)) = process.answer(process.kill().await).await {
-                process.resumed().await;
+            loop {
+                let killed = process.kill().await;
+                answered.set(());
+                match process.answer(killed).await {
+                    // It may take a while, for example until its VM is resumed.
+                    Ok(Answer::OutOfReach(_)) => process.resumed().await,
+                    _ => break,
+                }
             }
             drop_on_pool(process).await;
         });
+        // HCS answers at once, unless the process is in a paused Linux VM. This
+        // program may end now, and the request with it.
+        let moment = Instant::now() + Duration::from_millis(100);
+        block_on_until(asked.wait(), Some(moment));
     }
 }
 
@@ -374,15 +385,13 @@ impl Child {
     /// [console](super::Command::console) gets nothing, although this succeeds:
     /// write Ctrl+C (`\x03`) to its input instead.
     ///
-    /// Windows may answer only when the program is done with the signal, which
-    /// can be when it exits. Until then, this blocks, and a [`kill`](Self::kill)
-    /// may wait too. The signal stays sent if the future of
-    /// [`signal_async`](Self::signal_async) is dropped. To stop the process
-    /// then, [open](crate::computecore::ComputeSystem::open) the container and
-    /// the process again, and [terminate](Process::terminate) that. Windows in
-    /// Server Core images does so after 5 seconds, unless the value
-    /// `WaitToKillServiceTimeout` says otherwise, which
-    /// [`Container::shutdown`](super::Container::shutdown) describes.
+    /// In a Nano Server image, a program that handles a signal goes on for as
+    /// long as it wants. In Server Core, that is only so for
+    /// [`CtrlC`](Signal::CtrlC) and [`CtrlBreak`](Signal::CtrlBreak). The others
+    /// always end a program there, with the same exit code: when it has handled
+    /// the signal, or after 5 seconds. This only returns then. The signal stays
+    /// sent if the future of [`signal_async`](Self::signal_async) is dropped, and
+    /// [`kill`](Self::kill) works meanwhile.
     ///
     /// Linux's guest agent only does this for processes in containers.
     pub fn signal(&self, signal: Signal) -> Result<()> {
@@ -474,7 +483,8 @@ impl Child {
     /// If its VM stops first, this fails, with `HCS_E_TERMINATED` for example.
     /// It also fails if [`kill`](Self::kill) or [`signal`](Self::signal) found
     /// that the process is gone, and HCS doesn't say within a second how it
-    /// ended.
+    /// ended. For the first process of a Linux container, there is
+    /// [one more reason](super::LinuxContainer::start).
     pub fn wait(&mut self) -> Result<ExitStatus> {
         block_on(self.wait_async())
     }
@@ -615,7 +625,7 @@ fn ended(status: &ProcessStatus) -> Result<ExitStatus> {
     if status.last_wait_result != 0 {
         return Err(Error::with_detail(
             from_document(status.last_wait_result),
-            "HCS lost the process, whose VM may have stopped",
+            "HCS lost the process when its container or VM stopped",
         ));
     }
     if !status.exited {

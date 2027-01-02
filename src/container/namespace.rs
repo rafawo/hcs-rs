@@ -11,9 +11,17 @@
 use winerror_rs::Result;
 
 use crate::Guid;
-use crate::computecore::on_pool;
+use crate::computecore::run_blocking;
 use crate::computenetwork::Namespace;
 use crate::netschema::HostComputeNamespace;
+
+/// Takes the container `id`, which ended with the service of HCS, out of its
+/// namespace. HNS would count it there for good.
+pub(super) async fn take_out(id: String, namespace: Guid) {
+    let take_out = move || Namespace::open(namespace)?.remove_container(&id);
+    // If this fails, nobody can delete the namespace, which then says why.
+    let _ = run_blocking(take_out).await;
+}
 
 /// An HCN namespace without an endpoint, for a container without a network.
 /// Dropping this deletes it.
@@ -36,11 +44,11 @@ impl OwnNamespace {
                 id: Some(id),
                 ..HostComputeNamespace::default()
             };
-            let created = Namespace::create_from(&document);
-            Ok(created.map(|_| (Self { id: Some(id) }, id)))
+            Namespace::create_from(&document)?;
+            Ok((Self { id: Some(id) }, id))
         };
         // This takes a while if the Host Network Service has to start first.
-        on_pool(create).await?
+        run_blocking(create).await
     }
 
     fn delete(&mut self) -> Result<()> {
@@ -49,7 +57,7 @@ impl OwnNamespace {
 
     /// Deletes the namespace, whose container has to be closed already.
     pub(super) async fn close(mut self) -> Result<()> {
-        on_pool(move || Ok(self.delete())).await?
+        run_blocking(move || self.delete()).await
     }
 }
 

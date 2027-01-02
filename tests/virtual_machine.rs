@@ -715,6 +715,19 @@ fn runs_linux_containers() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The exit code of a container's first process, unless HCS lost it, which the
+/// documentation of `LinuxContainer::start` explains.
+fn first_exit(init: &mut Child) -> Option<u32> {
+    match init.wait_timeout(TIMEOUT) {
+        Ok(status) => Some(status.expect("it goes on").code()),
+        Err(error) if error.code() == codes::E_ABORT => {
+            println!("its exit code is lost: {error:#}");
+            None
+        }
+        Err(error) => panic!("{error:?}"),
+    }
+}
+
 /// What the builder says about the first process also holds for later ones,
 /// unless their command says something else.
 #[test]
@@ -804,8 +817,7 @@ fn sets_up_linux_processes() {
     }
 
     container.shutdown().unwrap();
-    let exit = init.wait_timeout(TIMEOUT).unwrap();
-    assert_eq!(exit.expect("it goes on").code(), 7);
+    assert!(first_exit(&mut init).is_none_or(|code| code == 7));
     container.wait(Some(TIMEOUT)).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .build()
@@ -833,8 +845,7 @@ fn sets_up_linux_processes() {
         if let Some(mut stdout) = init.stdout.take() {
             stdout.read_exact(&mut [0; 6]).unwrap();
         }
-        let exit = init.wait_timeout(TIMEOUT).unwrap();
-        assert_eq!(exit.expect("it is stuck").code(), 5);
+        assert!(first_exit(&mut init).is_none_or(|code| code == 5));
         container.wait(Some(TIMEOUT)).unwrap();
         container.close().unwrap();
     }
@@ -846,13 +857,13 @@ fn sets_up_linux_processes() {
     let container = builder.create_in(&vm, &scratch, &[&base]).unwrap();
     let mut init = container.start().unwrap();
     init.stdin.as_mut().unwrap().write_all(b"this\n").unwrap();
-    let output = init.wait_with_output().unwrap();
-    println!("{output:?}");
-    assert_eq!(output.status.code(), 6);
-    let screen = text(&output.stdout);
+    let mut screen = String::new();
+    let mut stdout = init.stdout.take().unwrap();
+    stdout.read_to_string(&mut screen).unwrap();
     for part in ["30 100", "xterm", "got this"] {
         assert!(screen.contains(part), "{screen}");
     }
+    assert!(first_exit(&mut init).is_none_or(|code| code == 6));
     container.close().unwrap();
 
     runtime.block_on(vm.close_async()).unwrap();
@@ -1125,6 +1136,112 @@ fn closes_containers_whose_output_nobody_reads() {
     assert_eq!(error.code(), codes::HCS_E_OPERATION_TIMEOUT);
     vm.close().unwrap();
     drop(init);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Runs `work` on a runtime with one thread, and fails if the thread stood still
+/// for long because of it.
+#[cfg(any(feature = "guest", feature = "tokio"))]
+fn on_one_thread<T>(work: impl Future<Output = T>) -> T {
+    use futures_util::future::{Either, select};
+
+    let longest = std::cell::Cell::new(Duration::ZERO);
+    let ticks = async {
+        loop {
+            let before = Instant::now();
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            longest.set(longest.get().max(before.elapsed()));
+        }
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let result = runtime.block_on(async {
+        match select(Box::pin(work), Box::pin(ticks)).await {
+            Either::Left((result, _)) => result,
+            Either::Right(((), _)) => unreachable!("it never stops"),
+        }
+    });
+    println!("the runtime stood still for {:?}", longest.get());
+    assert!(longest.get() < Duration::from_secs(10));
+    result
+}
+
+/// A runtime with one thread goes on while something else waits for a VM, or for
+/// a container whose output this same runtime reads.
+#[cfg(feature = "tokio")]
+#[test]
+fn async_calls_dont_stop_a_runtime() {
+    use futures_util::future::join;
+    use tokio::time::{sleep, timeout};
+
+    let Some(guest) = linux_guest() else { return };
+    let dir = temp_dir("linux-runtime");
+    let layer = dir.join("alpine.vhd");
+    linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
+    let id = format!("hcs-rs-test-runtime-{}", std::process::id());
+    let vm = start_linux_vm(&id, &guest);
+    let start = |name: &str, builder: LinuxContainerBuilder| {
+        let scratch = dir.join(name).with_extension("vhdx");
+        storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
+        let container = builder.create_in(&vm, &scratch, &[&layer]).unwrap();
+        let init = container.start().unwrap();
+        (container, init)
+    };
+
+    // HCS only returns from these calls when the VM goes on.
+    let builder = LinuxContainer::builder(&format!("{id}-paused"));
+    let (container, mut init) = start("paused", builder.command(["sleep", "600"]));
+    let code = on_one_thread(async {
+        vm.pause_async().await.unwrap();
+        let moment = Duration::from_millis(200);
+        let started = container.command("true").status_async();
+        assert!(timeout(moment, started).await.is_err());
+        assert!(timeout(moment, init.kill_async()).await.is_err());
+        let resume = async {
+            sleep(moment).await;
+            vm.resume_async().await.unwrap();
+        };
+        let (killed, ()) = join(init.kill_async(), resume).await;
+        killed.unwrap();
+        let exit = init.wait_async().await;
+        container.close_async().await.unwrap();
+        exit
+    });
+    println!("killed: {code:?}");
+
+    // The container can't stop while the output of its program fills the pipe.
+    let builder = LinuxContainer::builder(&format!("{id}-chatty"));
+    let builder = builder.command(["yes"]).stdout(Stdio::Piped);
+    let (container, mut init) = start("chatty", builder);
+    let mut output = init.stdout.take().unwrap();
+    on_one_thread(async {
+        let reading = tokio::spawn(async move {
+            let read = tokio::io::copy(&mut output, &mut tokio::io::sink()).await;
+            println!("read {read:?}");
+        });
+        // Nobody waits for this any more, so another thread does the rest.
+        let closing = Box::pin(container.close_async());
+        assert!(
+            futures_util::future::poll_immediate(closing)
+                .await
+                .is_none()
+        );
+        reading.await.unwrap();
+    });
+    let look = "grep -E ' /run/(mounts/scsi|gcs/c)/' /proc/mounts";
+    let start = Instant::now();
+    loop {
+        let output = vm.command("sh").args(["-c", look]).output().unwrap();
+        if output.stdout.is_empty() {
+            break;
+        }
+        assert!(start.elapsed() < TIMEOUT, "{}", text(&output.stdout));
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2092,21 +2209,15 @@ fn migrates_a_running_vm() {
     vm.close().unwrap();
 }
 
-/// If a VM can't be sent, its programs go on, but Windows can only end it. This
-/// VM must not have moved before: the Host Compute Service would crash then.
+/// A running Linux VM with a [`COUNTER`] that couldn't be sent to another host.
+/// It must not have moved before: if its migration fails then, the Host Compute
+/// Service crashes when it ends.
 #[cfg(feature = "guest")]
-#[test]
-fn a_vm_that_was_not_sent_can_only_be_closed() {
+fn fail_to_send(id: &str, folder: &Path) -> (UtilityVm, hcs_rs::guest::GuestConnection) {
     use hcs_rs::guest::GuestListener;
-    use hcs_rs::schema::migration::MigrationFinalOperation;
     use std::net::{Shutdown, TcpListener, TcpStream};
 
-    let Some(folder) = linux_guest() else { return };
-    if common::windows_build() < 26100 {
-        return;
-    }
-    let id = format!("hcs-rs-test-not-sent-{}", std::process::id());
-    let vm = UtilityVm::linux(&id, &folder.join("kernel"), &folder.join("initrd.img"))
+    let vm = UtilityVm::linux(id, &folder.join("kernel"), &folder.join("initrd.img"))
         .memory_mb(512)
         .external_guest_connection()
         .migratable()
@@ -2123,6 +2234,21 @@ fn a_vm_that_was_not_sent_can_only_be_closed() {
     let near = TcpStream::connect(network.local_addr().unwrap()).unwrap();
     near.shutdown(Shutdown::Both).unwrap();
     println!("not sent: {:#}", vm.send(&near, &info).unwrap_err());
+    (vm, guest)
+}
+
+/// If a VM can't be sent, its programs go on, but Windows can only end it.
+#[cfg(feature = "guest")]
+#[test]
+fn a_vm_that_was_not_sent_can_only_be_closed() {
+    use hcs_rs::schema::migration::MigrationFinalOperation;
+
+    let Some(folder) = linux_guest() else { return };
+    if common::windows_build() < 26100 {
+        return;
+    }
+    let id = format!("hcs-rs-test-not-sent-{}", std::process::id());
+    let (vm, guest) = fail_to_send(&id, &folder);
     let resumed = vm.finish_migration(MigrationFinalOperation::Resume);
     assert_eq!(resumed.unwrap_err().code(), codes::HCS_E_INVALID_STATE);
     let canceled = vm.cancel_migration().unwrap_err();
@@ -2130,5 +2256,81 @@ fn a_vm_that_was_not_sent_can_only_be_closed() {
     let before = count(&guest);
     std::thread::sleep(Duration::from_secs(1));
     assert!(count(&guest) > before);
+    vm.close().unwrap();
+}
+
+/// If the Host Compute Service ends, containers on the host end with it, and VMs
+/// run on. All of them can still be closed.
+#[cfg(feature = "guest")]
+#[test]
+#[ignore = "it ends the containers of other programs too"]
+fn closes_what_outlives_the_service() {
+    let Some(folder) = linux_guest() else { return };
+    // Only its service is known to crash.
+    if common::windows_build() < 26100 {
+        return;
+    }
+    let dir = temp_dir("service");
+    let id = |name: &str| format!("hcs-rs-test-service-{name}-{}", std::process::id());
+    let (_, top) = nano::image();
+    let nat = Nat::new();
+    let namespaces = || {
+        let ids = Namespace::enumerate(None).unwrap();
+        serde_json::from_str::<std::collections::BTreeSet<String>>(&ids).unwrap()
+    };
+    let known = namespaces();
+    let containers = ["closed", "dropped", "networked"].map(|name| {
+        let sandbox = top.create_sandbox(&dir.join(name).with_extension("vhdx"));
+        let mounted = sandbox.unwrap().mount(&top.layer_data().unwrap()).unwrap();
+        let mut builder = Container::builder(&id(&format!("{name}-container")));
+        if name == "networked" {
+            builder = builder.network_namespace(nat.namespace);
+        }
+        let container = builder.create(mounted).unwrap();
+        container.start().unwrap();
+        container
+    });
+    let ping = containers[0].command("ping").args(["-t", "127.0.0.1"]);
+    let ping = ping.spawn().unwrap();
+    let vms = ["closed", "dropped"].map(|name| start_linux_vm(&id(name), &folder));
+    let (not_sent, guest) = fail_to_send(&id("not-sent"), &folder);
+
+    // `finish_migration` doesn't make this call, as the service crashes. With
+    // "Stop", this VM would end.
+    let options = r#"{"Origin":"Source","FinalizedOperation":"Resume"}"#;
+    let finalized = not_sent.system().finalize_live_migration(Some(options));
+    println!("finalized: {:#}", finalized.unwrap_err());
+    println!("the program: {:#}", ping.wait_timeout(TIMEOUT).unwrap_err());
+    println!(
+        "its container: {:#}",
+        containers[0].wait(Some(TIMEOUT)).unwrap_err()
+    );
+    println!("a VM: {:#}", vms[0].wait(Some(TIMEOUT)).unwrap_err());
+    let before = count(&guest);
+    std::thread::sleep(Duration::from_secs(1));
+    assert!(count(&guest) > before);
+    let systems = ComputeSystem::enumerate(None).unwrap();
+    for name in ["closed", "dropped", "not-sent"] {
+        assert!(systems.contains(&id(name)), "{name}: {systems}");
+    }
+
+    let [closed, dropped, networked] = containers;
+    closed.close().unwrap();
+    drop(dropped);
+    networked.close().unwrap();
+    assert_eq!(namespaces(), known);
+    nat.delete();
+    let [closed, dropped] = vms;
+    closed.close().unwrap();
+    drop(dropped);
+    on_one_thread(not_sent.close_async()).unwrap();
+    let systems = ComputeSystem::enumerate(None).unwrap();
+    assert!(!systems.contains("hcs-rs-test-service"), "{systems}");
+    // Nothing uses the sandboxes any more.
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    // The service works again.
+    let vm = start_linux_vm(&id("closed"), &folder);
+    assert!(vm.command("true").status().unwrap().success());
     vm.close().unwrap();
 }

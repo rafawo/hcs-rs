@@ -55,7 +55,7 @@ jobs:
         # Windows Server 2025 and 2022.
         os: [windows-latest, windows-2022]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash
@@ -68,6 +68,11 @@ jobs:
           path: linux-guest
       - run: scripts/test-on-windows.sh $PATCH --all-features --all-targets --no-fail-fast -- --nocapture
         env:
+          HCS_RS_LINUX_GUEST: ${{ github.workspace }}\linux-guest
+      # It ends all containers of the machine, so nothing else runs meanwhile.
+      - run: scripts/test-on-windows.sh $PATCH --all-features --test virtual_machine -- --ignored --nocapture closes_what_outlives_the_service
+        env:
+          TEST_MINUTES: 3
           HCS_RS_LINUX_GUEST: ${{ github.workspace }}\linux-guest
       - run: cargo test $PATCH --all-features --doc
 
@@ -104,7 +109,7 @@ jobs:
   msrv:
     name: MSRV (1.85)
     runs-on: windows-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     defaults:
       run:
         shell: bash

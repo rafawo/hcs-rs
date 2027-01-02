@@ -7,7 +7,7 @@
 # are, and fails.
 set -uo pipefail
 
-minutes=${TEST_MINUTES:-14}
+minutes=${TEST_MINUTES:-20}
 log=${TEST_LOG:-$(mktemp)}
 
 # GitHub's Windows images start KtlLogger, a driver of Azure Service Fabric.

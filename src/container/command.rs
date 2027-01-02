@@ -9,8 +9,6 @@
 //! [`Command`]: running a process in a container.
 
 use core::fmt;
-use core::pin::Pin;
-use core::task::{Context, Poll, ready};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
@@ -18,12 +16,11 @@ use winerror_rs::Result;
 
 use super::child::{Child, ExitStatus, Output, Place};
 use super::oci;
-use crate::computecore::{ComputeSystem, PipeReader, block_on, drop_on_pool};
+use crate::computecore::{ComputeSystem, PipeReader, block_on, to_the_end};
 #[cfg(feature = "guest")]
 use crate::guest::{GuestConnection, GuestProcess};
 use crate::json::to_json;
 use crate::schema::process::ProcessParameters;
-use crate::sync::detach;
 
 /// What one of a process's standard streams is connected to.
 #[derive(Debug, Clone, Default)]
@@ -491,52 +488,23 @@ impl<'a> Command<'a> {
         let document = self.document();
         match self.runner {
             Runner::Hcs(system, vm) => {
-                let started = system.start_process(&document)?;
+                let started = system.start_process(&document);
                 let vm = vm.cloned();
-                let child = Start::new(async move {
+                to_the_end(async move {
                     let (process, info) = started.await?;
                     Ok(set_up(Child::from_system(process, info, place, vm)))
-                });
-                child.await
+                })
+                .await
             }
             #[cfg(feature = "guest")]
             Runner::Agent(guest, id) => {
                 let started = GuestProcess::start(guest.clone(), id.to_owned(), document, piped);
-                let child = Start::new(async move {
+                to_the_end(async move {
                     let (process, pipes) = started.await?;
                     Ok(set_up(Child::from_guest(process, pipes)))
-                });
-                child.await
+                })
+                .await
             }
-        }
-    }
-}
-
-/// Starts a process or creates a container, also if this is dropped before it
-/// is done. Then the result is dropped as soon as it is there.
-pub(super) struct Start<T: Send + 'static>(Option<Pin<Box<dyn Future<Output = T> + Send>>>);
-
-impl<T: Send + 'static> Start<T> {
-    pub(super) fn new(starting: impl Future<Output = T> + Send + 'static) -> Self {
-        Self(Some(Box::pin(starting)))
-    }
-}
-
-impl<T: Send + 'static> Future for Start<T> {
-    type Output = T;
-
-    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
-        let starting = self.0.as_mut().expect("it isn't done yet");
-        let started = ready!(starting.as_mut().poll(context));
-        self.0 = None;
-        Poll::Ready(started)
-    }
-}
-
-impl<T: Send + 'static> Drop for Start<T> {
-    fn drop(&mut self) {
-        if let Some(starting) = self.0.take() {
-            detach(async { drop_on_pool(starting.await).await });
         }
     }
 }

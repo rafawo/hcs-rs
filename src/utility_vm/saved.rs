@@ -15,7 +15,7 @@ use winerror_rs::Result;
 
 use super::resources::make_savable;
 use super::{Access, UtilityVm, UtilityVmBuilder};
-use crate::computecore::{block_on, create_empty_runtime_state_file};
+use crate::computecore::{Held, block_on, create_empty_runtime_state_file, run_blocking};
 use crate::container::system;
 use crate::json::{host_path, to_json};
 use crate::schema::options::{PauseNotification, PauseOptions, PauseReason, SaveOptions, SaveType};
@@ -161,19 +161,31 @@ impl UtilityVm {
     /// Saves the VM as [`save`](Self::save) does. If the future is dropped, the
     /// VM may be paused too, and the file may stay, and be incomplete.
     pub async fn save_async(&self, state: &Path) -> Result<()> {
-        // The VM's own account writes it.
-        create_empty_runtime_state_file(state)?;
-        let saving = async {
-            let _access = Access::grant(self.id(), state)?;
-            let options = SaveOptions {
-                save_type: Some(SaveType::ToFile),
-                save_state_file_path: host_path(state),
-            };
-            self.save_with(PauseReason::Save, options).await
+        let options = SaveOptions {
+            save_type: Some(SaveType::ToFile),
+            save_state_file_path: host_path(state),
         };
-        saving.await.inspect_err(|_| {
-            let _ = std::fs::remove_file(state);
-        })
+        let (vm, path) = (self.id().to_owned(), state.to_owned());
+        let create = move || {
+            create_empty_runtime_state_file(&path)?;
+            // The VM's own account writes it.
+            let access = Access::grant(&vm, &path);
+            access.inspect_err(|_| {
+                let _ = std::fs::remove_file(&path);
+            })
+        };
+        let access = Held::new(run_blocking(create).await?);
+        let saved = self.save_with(PauseReason::Save, options).await;
+        let (access, path, failed) = (access.take(), state.to_owned(), saved.is_err());
+        let finish = move || {
+            drop(access);
+            match failed {
+                true => std::fs::remove_file(path),
+                false => Ok(()),
+            }
+        };
+        let _ = run_blocking(finish).await;
+        saved
     }
 
     /// Pauses the VM for good, and makes it one that others can be

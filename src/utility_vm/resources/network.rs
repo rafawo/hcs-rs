@@ -15,10 +15,11 @@ use winerror_rs::Result;
 
 use super::{Key, Resources, in_guest};
 use crate::Guid;
-use crate::computenetwork;
+use crate::computecore::run_blocking;
+use crate::computenetwork::{Endpoint, Namespace};
 use crate::error::invalid;
 use crate::json::to_value;
-use crate::netschema::{EndpointPolicy, HostComputeEndpoint};
+use crate::netschema::{EndpointPolicy, HostComputeEndpoint, HostComputeNamespace};
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::{
     ModifyResourceType, NetworkModifyRequestType as Step, NetworkModifySettingRequest,
@@ -76,14 +77,11 @@ impl Resources {
                 return Err(invalid("a namespace has the same ID in a Windows VM"));
             }
         };
-        let namespace = computenetwork::Namespace::open(*id)?.document()?;
-        let endpoints = namespace.endpoint_ids();
-        if let Some((unknown, _)) = adapters.iter().find(|(id, _)| !endpoints.contains(id)) {
+        let (namespace, mut endpoints) = look_up(*id).await?;
+        let known = namespace.endpoint_ids();
+        if let Some((unknown, _)) = adapters.iter().find(|(id, _)| !known.contains(id)) {
             return Err(invalid(format!("the namespace has no endpoint {unknown}")));
         }
-        let endpoints = endpoints.into_iter();
-        let endpoints = endpoints.map(|id| computenetwork::Endpoint::open(id)?.document());
-        let mut endpoints = endpoints.collect::<Result<Vec<_>>>()?;
         sort(&mut endpoints, adapters);
         if self.machine.guest == Guest::Windows {
             let settings = to_value(&namespace);
@@ -162,6 +160,19 @@ fn sort(endpoints: &mut [HostComputeEndpoint], adapters: &[(Guid, Guid)]) {
         let chosen = chosen(endpoint, adapters).unwrap_or(adapters.len());
         (chosen, !endpoint.name.ends_with("eth0"))
     });
+}
+
+/// What HCN knows about the namespace `id` and the endpoints in it. It may have to
+/// finish something else first.
+async fn look_up(id: Guid) -> Result<(HostComputeNamespace, Vec<HostComputeEndpoint>)> {
+    run_blocking(move || {
+        let namespace = Namespace::open(id)?.document()?;
+        let endpoints = namespace.endpoint_ids().into_iter();
+        let endpoints = endpoints.map(|id| Endpoint::open(id)?.document());
+        let endpoints = endpoints.collect::<Result<_>>()?;
+        Ok((namespace, endpoints))
+    })
+    .await
 }
 
 /// How the Linux agent wants to hear about an endpoint. `used` has the

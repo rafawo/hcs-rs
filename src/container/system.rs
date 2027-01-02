@@ -12,11 +12,14 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use winerror_rs::{Error, Result, codes};
+use windows_sys::Win32::System::Rpc::{
+    RPC_S_CALL_FAILED, RPC_S_CALL_FAILED_DNE, RPC_S_SERVER_UNAVAILABLE,
+};
+use winerror_rs::{Error, HResult, Result, codes};
 
 #[cfg(feature = "sockets")]
 use crate::Guid;
-use crate::computecore::{ComputeSystem, Operation, block_on_until, on_pool, sleep};
+use crate::computecore::{ComputeSystem, Operation, block_on_until, on_pool, run_blocking, sleep};
 use crate::error::unexpected;
 use crate::json::{from_json, to_json, to_value};
 use crate::schema::requests::ModifyRequestType;
@@ -114,15 +117,12 @@ pub(crate) async fn shutdown(system: &Arc<ComputeSystem>) -> Result<()> {
     // Afterwards, Windows Server 2019 may not say that it has stopped.
     stopping(system.watch_exit())?;
     let system = Arc::clone(system);
-    let asked = on_pool(move || {
-        let operation = Operation::new();
-        Ok(operation.and_then(|operation| system.shutdown_with(&operation, None)))
-    });
+    let asked = on_pool(move || system.shutdown_with(&Operation::new()?, None));
     let moment = async {
         sleep(Duration::from_millis(100)).await;
-        Ok(Ok(()))
+        Ok(())
     };
-    stopping(race(asked, moment).await?)
+    stopping(race(asked, moment).await)
 }
 
 /// Resolves when `system` stops.
@@ -141,6 +141,28 @@ pub(crate) async fn stop(system: &ComputeSystem) -> Result<()> {
     stopping(system.watch_exit())?;
     stopping(system.terminate_async(None).await)?;
     stopped(system).await.map(drop)
+}
+
+/// Opens the system `id` again if `error` says that the service of HCS has ended
+/// since its handle was opened, which nothing works with any more. `None` if the
+/// system is gone. Any other error comes back.
+pub(crate) async fn reopen(id: &str, error: Error) -> Result<Option<ComputeSystem>> {
+    let disconnected = [
+        codes::HCS_E_SERVICE_DISCONNECT,
+        HResult::from_win32(RPC_S_SERVER_UNAVAILABLE as u32),
+        HResult::from_win32(RPC_S_CALL_FAILED as u32),
+        HResult::from_win32(RPC_S_CALL_FAILED_DNE as u32),
+    ];
+    if !disconnected.contains(&error.code()) {
+        return Err(error);
+    }
+    let id = id.to_owned();
+    // This starts the service again.
+    match run_blocking(move || ComputeSystem::open(&id)).await {
+        Ok(system) => Ok(Some(system)),
+        Err(gone) if gone.code() == codes::HCS_E_SYSTEM_NOT_FOUND => Ok(None),
+        Err(_) => Err(error),
+    }
 }
 
 /// Waits for `future`, but for `timeout` at most.

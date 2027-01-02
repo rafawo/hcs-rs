@@ -162,6 +162,8 @@ type EventFn = Box<dyn FnMut(&Event) + Send + 'static>;
 /// A registered event callback.
 pub(crate) struct EventContext {
     callback: Mutex<EventFn>,
+    /// Whether nobody wants any more events.
+    ended: AtomicBool,
     /// For an operation's notifications: unregister after the completion
     /// event, the last one the operation reports.
     release_on_completion: bool,
@@ -185,6 +187,7 @@ where
 {
     LIVE.register(EventContext {
         callback: Mutex::new(Box::new(callback)),
+        ended: AtomicBool::new(false),
         release_on_completion,
     })
 }
@@ -355,27 +358,22 @@ impl Events {
         }
     }
 
-    /// Closes the handle with `close`, which says whether that function exists.
-    /// HCS doesn't call back any more once it has returned, and it waits for a
-    /// callback that runs. So if this is called in that callback, another
-    /// thread closes the handle.
-    pub(crate) fn close(&mut self, close: impl FnOnce() -> bool + Send + 'static) {
+    /// Ends the callback, which isn't called any more once this has returned.
+    /// This waits for a call that runs, unless it is that call which ends it:
+    /// then it returns true.
+    pub(crate) fn end(&mut self) -> bool {
         let Some((registration, _)) = lock(&self.registered).take() else {
-            close();
-            return;
+            return false;
         };
         let context = registration.context();
-        let end = move || {
-            if !close() {
-                registration.keep();
+        let here = RUNNING.with_borrow(|running| running.contains(&context));
+        if let Some(entry) = LIVE.take(context) {
+            entry.ended.store(true, Ordering::Relaxed);
+            if !here {
+                drop(lock(&entry.callback));
             }
-        };
-        if RUNNING.with_borrow(|running| running.contains(&context)) {
-            // Without a thread, the handle stays open.
-            let _ = std::thread::Builder::new().spawn(end);
-        } else {
-            end();
         }
+        here
     }
 }
 
@@ -458,7 +456,10 @@ pub(crate) unsafe extern "system" fn event_callback(
     // A panic can come from the callback, from a task that it wakes, or from
     // dropping it. It must not leave this function, which Windows calls.
     let _ = catch_unwind(AssertUnwindSafe(|| {
-        lock(&entry.callback)(&event);
+        let mut callback = lock(&entry.callback);
+        if !entry.ended.load(Ordering::Relaxed) {
+            callback(&event);
+        }
     }));
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if entry.release_on_completion && kind == EventKind::OperationCallback {
@@ -470,14 +471,14 @@ pub(crate) unsafe extern "system" fn event_callback(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::pin::pin;
     use std::task::{Context, Poll, Waker};
 
     use super::*;
 
     /// Reports an event the way HCS does.
-    fn report(context: *const c_void, kind: HCS_EVENT_TYPE, data: &str) {
+    pub(crate) fn report(context: *const c_void, kind: HCS_EVENT_TYPE, data: &str) {
         let data: Vec<u16> = data.encode_utf16().chain([0]).collect();
         let event = HCS_EVENT {
             Type: kind,
