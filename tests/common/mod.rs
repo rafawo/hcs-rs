@@ -19,10 +19,20 @@ pub fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
+/// What the test programs share, also with those of the next run.
+#[cfg(windows)]
+#[allow(dead_code, reason = "not every test file uses it")]
+pub fn kept_dir() -> PathBuf {
+    std::env::temp_dir().join("hcs-rs-tests")
+}
+
 /// Where the kernel and initrd for Linux VMs are, or `None` to skip.
 #[allow(dead_code, reason = "not every test file uses it")]
 pub fn linux_guest() -> Option<PathBuf> {
     let folder = std::env::var_os("HCS_RS_LINUX_GUEST").map(PathBuf::from);
+    // In CI, a job without them has to say so.
+    assert!(folder.is_some() || std::env::var_os("CI").is_none());
+    let folder = folder.filter(|folder| folder.as_os_str() != "none");
     if folder.is_none() {
         println!("skipped: HCS_RS_LINUX_GUEST is not set");
     }
@@ -87,14 +97,17 @@ pub fn run_as_the_system_account(test: &str) {
     }
     let code = std::fs::read_to_string(&done);
     let log = std::fs::read(&log).unwrap_or_default();
-    println!("{}", String::from_utf8_lossy(&log));
+    let log = String::from_utf8_lossy(&log);
+    println!("{log}");
     schtasks(&["/delete", "/f", "/tn", &task]);
     assert_eq!(code.unwrap().trim(), "0");
+    // That there is no test with this name is no error.
+    assert!(log.contains("1 passed"));
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Nano Server from the Microsoft Container Registry (about 120 MB),
-/// downloaded once for the tests that use it.
+/// downloaded once for all tests that use it.
 #[cfg(windows)]
 #[allow(dead_code, reason = "not every test file uses it")]
 pub fn nanoserver() -> &'static dkreg::StoredImage {
@@ -109,7 +122,7 @@ pub fn nanoserver() -> &'static dkreg::StoredImage {
         } else {
             "ltsc2022"
         };
-        let store = ImageStore::open(temp_dir("images")).unwrap();
+        let store = ImageStore::open(kept_dir().join("images")).unwrap();
         let name: ImageRef = format!("mcr.microsoft.com/windows/nanoserver:{tag}")
             .parse()
             .unwrap();

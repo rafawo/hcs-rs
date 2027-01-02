@@ -8,6 +8,7 @@
 
 //! Images in one file or on one disk, which can be merged and verified.
 
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 use winerror_rs::{Error, Result};
@@ -15,8 +16,9 @@ use winutils_rs::guid::Guid;
 
 use super::ffi::*;
 use super::{ImageWriter, MountedImage};
-use crate::error::{invalid, unexpected};
+use crate::error::{invalid, io_error, unexpected};
 use crate::ffi::{WideArg, check, raw_guid};
+use crate::layers::linux::vhd;
 
 const CREATE_ON_DEVICE: u32 = 0x4;
 const CREATE_IN_FILE: u32 = 0x8;
@@ -151,6 +153,7 @@ enum Storage {
 /// # fn main() -> hcs_rs::Result<()> {
 /// use hcs_rs::cimfs::{BlockImage, FileMetadata, MountOptions};
 ///
+/// std::fs::create_dir_all(r"C:\images")?;
 /// let base = BlockImage::file(r"C:\images\base.bcim", "base.cim");
 /// let mut image = base.create()?;
 /// image.add_directory("docs", &FileMetadata::default())?;
@@ -319,6 +322,21 @@ impl BlockImage {
     /// too.
     pub fn merge_verified(&self, sources: &[Self]) -> Result<()> {
         self.merge_with(sources, CREATE_VERIFIED, MERGE_VERIFIED)
+    }
+
+    /// Makes the file of the complete image a virtual disk as well, a VHD of a
+    /// fixed size, for a VM that mounts it itself. [A confidential Windows
+    /// VM](crate::utility_vm::confidential#containers-in-a-windows-vm) does.
+    ///
+    /// It gets a footer of 512 bytes, unless it has one. As hcsshim says, that
+    /// changes neither the image nor its root hash.
+    pub fn append_vhd_footer(&self) -> Result<()> {
+        if !self.is_in_file() {
+            return Err(invalid(format!("{} is a disk", self.path.display())));
+        }
+        let file = File::options().read(true).write(true).open(&self.path);
+        file.and_then(vhd::append_footer)
+            .map_err(|error| io_error(error, self.path.display()))
     }
 
     /// Mounts the image. One that is merged or verified needs

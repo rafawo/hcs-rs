@@ -17,7 +17,7 @@ use winerror_rs::{Error, Result};
 
 use super::backup_api::BackupStream;
 use super::child::ChildLayer;
-use super::files::{Open, Root, create_private_folder, set_basic_info};
+use super::files::{Open, Root, set_basic_info};
 use super::format::BasicInfo;
 use super::layer_data;
 use super::privileges::with_backup_privileges;
@@ -96,7 +96,7 @@ impl LayerImport {
 
     /// Imports a base layer with these options, as [`import_base_layer`] does.
     pub fn import_base(&self, layer: &Path, archive: impl Read) -> Result<ImportedLayer> {
-        std::fs::create_dir_all(layer).map_err(|error| io_error(error, layer))?;
+        storage::create_private_folders(layer)?;
         let imported = with_backup_privileges(|| {
             let mut target = BaseLayer {
                 root: Root::open(layer)?,
@@ -129,8 +129,8 @@ impl LayerImport {
             ));
         };
         let parent_data = to_json(&layer_data(parents)?);
-        std::fs::create_dir_all(layer).map_err(|error| io_error(error, layer))?;
-        let staging = Staging::for_import(layer)?;
+        storage::create_private_folders(layer)?;
+        let staging = Staging::new(layer, "import")?;
 
         let imported = with_backup_privileges(|| {
             let mut target = ChildLayer::open(layer, &staging.path, parents)?;
@@ -164,8 +164,11 @@ impl LayerImport {
 }
 
 /// Imports the base layer in `archive`, a tar or gzipped tar, into the folder
-/// `layer`, which must not exist yet or be empty, and sets up its VHDs. See
-/// [`LayerImport`] for options, progress and stopping.
+/// `layer`, and sets up its VHDs. See [`LayerImport`] for options, progress and
+/// stopping.
+///
+/// `layer` must not exist yet or be empty. If it isn't there, it is created, for
+/// [administrators only](storage#who-has-access).
 ///
 /// If the import fails, delete `layer` with [`storage::remove_image`] before
 /// trying again.
@@ -178,7 +181,8 @@ pub fn import_base_layer(layer: &Path, archive: impl Read) -> Result<ImportedLay
 /// the topmost down to the base layer. See [`LayerImport`] for options, progress
 /// and stopping.
 ///
-/// `layer` must not exist yet or be empty. The archive is unpacked next to
+/// `layer` must not exist yet or be empty. If it isn't there, it is created, for
+/// [administrators only](storage#who-has-access). The archive is unpacked next to
 /// it first, then `HcsImportLayer` builds the layer. Files the archive marks
 /// as deleted are hidden from the parents' files, and hard links may point
 /// at files in a parent. If the archive changes the utility VM image, the
@@ -205,22 +209,9 @@ pub(super) struct Staging {
 }
 
 impl Staging {
-    pub(super) fn for_import(layer: &Path) -> Result<Self> {
-        let path = Self::path(layer, "import")?;
-        std::fs::create_dir(&path).map_err(|error| io_error(error, &path))?;
-        Ok(Self { path })
-    }
-
-    /// With access for the system and administrators only, as Windows protects a
-    /// sandbox too: what HCS exports there has none of the access lists that the
-    /// files had.
-    pub(super) fn for_export(layer: &Path) -> Result<Self> {
-        let path = Self::path(layer, "export")?;
-        create_private_folder(&path)?;
-        Ok(Self { path })
-    }
-
-    fn path(layer: &Path, purpose: &str) -> Result<PathBuf> {
+    /// For the `purpose` `import` or `export`. What HCS exports has none of the
+    /// access lists that the files had, so the folder is for administrators only.
+    pub(super) fn new(layer: &Path, purpose: &str) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let number = NEXT.fetch_add(1, Ordering::Relaxed);
         let name = layer
@@ -231,7 +222,8 @@ impl Staging {
         let path = layer.with_file_name(staging);
         // An older process can have had the same ID.
         let _ = std::fs::remove_dir_all(&path);
-        Ok(path)
+        storage::create_private_folder(&path)?;
+        Ok(Self { path })
     }
 }
 

@@ -27,7 +27,7 @@
 //! cim::import_layer(images, "nanoserver.cim", None, archive)?;
 //!
 //! let image = MountedImage::mount(images, "nanoserver.cim")?;
-//! let sandbox = Sandbox::create_blank(Path::new(r"C:\sandbox.vhdx"), 20 << 30)?;
+//! let sandbox = Sandbox::create_blank(Path::new(r"C:\containers\one.vhdx"), 20 << 30)?;
 //! let mounted = sandbox.mount(&cim::layer_data(&image))?;
 //! # Ok(())
 //! # }
@@ -397,7 +397,9 @@ impl<'a> CimLayer<'a> {
 /// Imports the layer in `archive`, a tar or gzipped tar, into the new image
 /// `name`, such as `layer.cim`, in `folder`. `parent` is the name of the
 /// image of the layer below it, in the same folder, or `None` for a base
-/// layer. Fails with `ERROR_FILE_EXISTS` if there is an image `name` already.
+/// layer. Fails with `ERROR_FILE_EXISTS` if there is an image `name` already. If
+/// `folder` isn't there, it is created, for
+/// [administrators only](crate::storage#who-has-access).
 ///
 /// If the import fails, there is no image `name`. The folder can have `region`
 /// and `objectid` files left that no image uses. If the program is killed, the
@@ -408,12 +410,12 @@ pub fn import_layer(
     parent: Option<&str>,
     archive: impl Read,
 ) -> Result<ImportedLayer> {
-    std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder))?;
+    storage::create_private_folders(folder)?;
     let image = match parent {
         Some(parent) => ImageWriter::fork(folder, parent, name)?,
         None => ImageWriter::create(folder, name)?,
     };
-    let staging = Staging::for_import(&folder.join(name))?;
+    let staging = Staging::new(&folder.join(name), "import")?;
     let parent = match parent {
         Some(name) => Parent::Forked { folder, name },
         None => Parent::None,
@@ -423,7 +425,9 @@ pub fn import_layer(
 
 /// Imports the layer in `archive`, a tar or gzipped tar, into the new block
 /// image `image`, which must be in a file. `parents` are the images of the
-/// layers below it, the topmost first, or empty for a base layer.
+/// layers below it, the topmost first, or empty for a base layer. If the file's
+/// folder isn't there, it is created, for
+/// [administrators only](crate::storage#who-has-access).
 ///
 /// To run a container, merge the image of its topmost layer and all of
 /// `parents` with [`BlockImage::merge`], mount that, and give it to
@@ -477,10 +481,8 @@ fn import_block(
         [] => Parent::None,
         _ => Parent::Merged(merged),
     };
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder))?;
-    }
-    let staging = Staging::for_import(path)?;
+    storage::create_folder_of(path)?;
+    let staging = Staging::new(path, "import")?;
     let writer = match verified {
         true => image.create_verified()?,
         false => image.create()?,

@@ -20,6 +20,7 @@ use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::{Error, Result, codes};
 use winutils_rs::wide;
 
+use super::process::GONE;
 use crate::handle::RawHcsHandle;
 use crate::sync::{Promise, Registration, Registry, lock, race};
 
@@ -52,7 +53,8 @@ pub enum EventKind {
     /// A live migration made progress, with [`EventOptions::LIVE_MIGRATION`].
     /// The data is an
     /// [`OperationSystemMigrationNotificationInfo`](crate::schema::migration::OperationSystemMigrationNotificationInfo)
-    /// document. Windows Server 2025 also reports some without data.
+    /// document. Windows Server 2025 also reports some without data. Only the last
+    /// of these events says whether the migration worked.
     LiveMigration,
     /// The process exited. The data is a
     /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
@@ -396,11 +398,7 @@ pub(crate) fn waited(result: Result<String>) -> Result<String> {
 /// Whether HCS refused a call because the system or process isn't there any
 /// more.
 fn says_exited(error: &Error) -> bool {
-    [
-        codes::HCS_E_SYSTEM_ALREADY_STOPPED,
-        codes::HCS_E_PROCESS_ALREADY_STOPPED,
-    ]
-    .contains(&error.code())
+    GONE.contains(&error.code())
 }
 
 /// Whether a system or process has already exited, for [`Events::exit`].

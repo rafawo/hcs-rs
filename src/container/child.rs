@@ -665,8 +665,10 @@ fn ended(status: &ProcessStatus) -> Result<ExitStatus> {
 
 /// What HCS answers if it can't reach the process, which may be just ending. But
 /// it runs on while its container is shutting down, and while its VM is paused.
-const OUT_OF_REACH: [HResult; 4] = [
+const OUT_OF_REACH: [HResult; 5] = [
     codes::HCS_E_INVALID_STATE,
+    // For a request at the moment when its container stops.
+    codes::E_ABORT,
     // For the first request after a Windows VM was paused.
     codes::HCS_E_CONNECTION_CLOSED,
     // For one that waited for a paused VM, which was terminated instead.

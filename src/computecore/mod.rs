@@ -83,7 +83,7 @@ pub(crate) use blocking::on_pool;
 pub(crate) use blocking::{drop_on_pool, run_blocking};
 pub use event::{Event, EventKind, EventOptions};
 pub use future::OperationFuture;
-#[cfg(any(feature = "containers", feature = "sockets"))]
+#[cfg(any(test, feature = "containers", feature = "sockets"))]
 pub(crate) use future::{block_on, block_on_until};
 pub use operation::{Operation, OperationType, ProcessInfo, ResourceType};
 pub use pipe::{PipeReader, PipeWriter};

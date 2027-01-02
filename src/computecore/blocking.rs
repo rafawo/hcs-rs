@@ -9,6 +9,7 @@
 //! Calls that block, for async code.
 
 use core::ffi::c_void;
+use core::mem::ManuallyDrop;
 use std::io;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -106,10 +107,11 @@ fn environment() -> TP_CALLBACK_ENVIRON_V3 {
 }
 
 /// Drops `value` on another thread, for what may run in a callback of HCS and
-/// has a handle of it.
+/// has a handle of it. Without another thread, it stays.
 pub(crate) async fn drop_on_pool(value: impl Send + 'static) {
+    let value = ManuallyDrop::new(value);
     let drop_value = move || {
-        drop(value);
+        drop(ManuallyDrop::into_inner(value));
         io::Result::Ok(())
     };
     let _ = on_pool(drop_value).await;

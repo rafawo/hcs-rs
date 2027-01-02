@@ -17,9 +17,12 @@ use hcs_rs::container::Container;
 use hcs_rs::layers::LayerStore;
 
 let store = LayerStore::open(Path::new(r"C:\layers"))?;
+// On Windows Server 2022, take `ltsc2022`.
 let image = store.pull("mcr.microsoft.com/windows/nanoserver:ltsc2025")?;
 
-let sandbox = image.layer.create_sandbox(Path::new(r"C:\containers\one.vhdx"))?;
+// What the container writes goes into this file.
+let vhd = Path::new(r"C:\containers\one.vhdx");
+let sandbox = image.layer.create_sandbox(vhd)?;
 let container = Container::builder("one")
     .memory_mb(512)
     .create(sandbox.mount(&image.layer.layer_data()?)?)?;
@@ -28,6 +31,7 @@ container.start()?;
 let output = container.command("cmd").args(["/c", "ver"]).output()?;
 println!("{}", String::from_utf8_lossy(&output.stdout));
 container.close()?;
+std::fs::remove_file(vhd)?;
 # Ok::<(), hcs_rs::Error>(())
 ```
 
@@ -130,6 +134,7 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
 - Networks other than NAT and private ones, most policies of networks and endpoints, load balancers (`computenetwork::LoadBalancer`) and routes (`computenetwork::SdnRoute`).
+- Saving a VM that has containers in it (`UtilityVm::save`).
 - Booting a VM from a disk (`UefiBootEntry`), and binary values in a container definition (`RegistryMakeValue::data_binary`).
 - Extended attributes in WIM files (`WimFlags::SUPPORT_EA`).
 
@@ -160,7 +165,7 @@ Breaking changes:
 
 - Edition 2024. The minimum Rust version is 1.85.
 - Errors are `hcs_rs::Error`, which has the `HRESULT`, its message, and the error document that HCS or HCN returned. `hcs_rs::Result` replaces `HcsResult`. `ResultCode`, `computenetwork::ErrorResult` and the `compute` module are gone; the codes are in `hcs_rs::codes`.
-- The features `19h1`, `bindings` and `utilities` are gone. Schema 2.2 is always there, and its fields that were required are `Option`. The C declarations are private.
+- The features `19h1`, `vb`, `bindings` and `utilities` are gone, and `schema` is on by default. Schema 2.2 is always there, and its fields that were required are `Option`. The C declarations are private.
 - `computecore` has owned types, closures for callbacks, and `&str`, `Path` and `String` for parameters and results.
 
   | 0.9 | 0.10 |
@@ -190,7 +195,7 @@ The wrappers:
 - Every function of computecore.dll, computenetwork.dll, computestorage.dll and vmdevicehost.dll is wrapped, also those for live migration and SDN routes, which Microsoft's reference doesn't have. Closures replace the three functions that set an operation's callback and context.
 - The DLLs are loaded at run time, so a program starts on any Windows. Calling a function that isn't there is an error.
 - Every call that HCS answers later can be awaited (`*_async`), with any runtime, and without blocking its threads. So can the exit of a compute system or process.
-- Now and then, Windows loses the exit of a process that ends at once. The crate starts processes in a way that avoids it, and no wait for one lasts forever.
+- Now and then, Windows loses the exit of a process that ends at once. The crate starts processes in a way that avoids it, and no wait for one lasts forever. Neither does closing a handle at the moment when its system or process ends, which hangs in Windows now and then.
 - A text or a path with a NUL character in it is an error. Windows would use only the part before it.
 - `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits. `PipeReader::discard` throws the rest away in the background, for a process that says more than matters.
 - New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s. Unless you say otherwise, a named pipe is only for its creator, administrators and the system.
@@ -222,7 +227,7 @@ Images and layers:
 - New feature `layers`: imports and exports Windows image layers as tar archives, without other tools. Metadata, links and streams are kept, and an archive can't write outside the layer's folder. `LayerStore` shares unpacked layers between images.
 - `layers::linux` turns Linux image layers into ext4 disks for a VM, and back, on any OS. `LinuxLayerImport` limits how large such a disk gets, and adds the dm-verity hashes that confidential VMs need.
 - New feature `pull`: pulls Windows and Linux images from registries, with their configuration, and checks what is in their layers against the images' digests. The feature `dkreg` does the same without a TLS library, for programs that bring their own.
-- New feature `storage`: sets up base images, and the disks that containers and VMs write to.
+- New feature `storage`: sets up base images, and the disks that containers and VMs write to. Only administrators have access to the folders that the crate creates for images, disks and saved VMs.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
 - New feature `images`: reads, applies and captures WIM files, names the images in them, and installs one as a utility VM's image.
 

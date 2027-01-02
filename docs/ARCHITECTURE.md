@@ -51,6 +51,7 @@ The code has comments where Windows is surprising. These concern more than one p
 - HCS hands out the pipes of a new process once per call. `HcsGetProcessInfo` has others, for the same streams.
 - HCS has a handle of its own to the pipe of a process's input. So the input ends only when the crate has closed its end and HCS got the request to close the other one. `ChildStdin` does both, in that order.
 - computecore.dll can lose the exit of a process. `HcsCreateProcess` signs up for the process's events, and then takes a note of that. If the process ends in between, the thread that gets the news may not find the note, and never signs off. When a later process gets the same place in the library, its own sign-up is refused, which only the library's log says. So calls that give a handle run with a high priority, in `object::undisturbed`, and opening tries again. Without that, 1 of 850 commands that ended at once was lost, with 12 threads, and with it none of 250,000. The waits for a process also ask every now and then whether it is still there, so that none waits forever.
+- computecore.dll may never finish closing the handle of a system or a process that ends at that very moment. The thread that closes it and the one that has the news of the end each count themselves out, and then wait for the other one. The last of them goes on without waking the first, which waits forever. If that is the one with the news, the closing thread waits for it too. Of 383,400 handles that were closed within about a millisecond after the program had asked for the end of their processes, 34 hung, and none of as many that were closed after the news of it. So another thread closes the handles, and `Object` stops waiting for it after a few seconds. With that, 2.3 million of them were dropped at such a moment without a hang.
 - If a process of a Windows VM ends at the moment when the VM is paused, HCS itself never gets to know that, and says that the process still runs. Only a signal or a kill finds out, since the VM's agent answers them. So once one of them is told that the process is gone, `Child` gives HCS one more second to say how it ended, and then its waits fail. hcsshim does the same.
 - `HCS_E_INVALID_STATE` doesn't say that a process is gone. HCS also answers it for one that runs on, while its container is shutting down or its VM is paused. The process's properties tell the two apart. So a `kill` fails then, and `ChildStdin` ends the input as soon as HCS can reach the process again.
 - Windows reports to one completion port what becomes of all requests on a pipe or socket, also of those that somebody else makes with another handle to it. So for `computecore::request`, a report only says that a request may be done, and the request's own memory says whether it is. Never take what a report points to for something of this crate. Whoever waits is woken by the thread that took the report, and may block it. So there is always another one that waits for reports.
@@ -116,7 +117,13 @@ Each `dll_functions!` has a unit test that compares what the documentation says 
 
 GitHub's Windows runners can run containers and VMs, Linux ones too, so CI runs everything on Windows Server 2022 and 2025. Where the two differ, the tests ask `common::windows_build()` and check both. On a machine without the Containers or Hyper-V feature the tests fail. What the runners themselves can't do, such as CPU groups, prints `skipped` with the reason.
 
-The Linux VMs need a kernel and an initrd. `scripts/linux-guest.sh <folder>` builds them with Docker, on Linux: WSL 2's kernel, and Alpine with the guest agent from hcsshim. Set `HCS_RS_LINUX_GUEST` to the folder. Without it those tests do nothing, as in the job for the minimum Rust version.
+The Linux VMs need a kernel and an initrd. `scripts/linux-guest.sh <folder>` builds them with Docker, on Linux: WSL 2's kernel, and Alpine with the guest agent from hcsshim. Set `HCS_RS_LINUX_GUEST` to the folder. Without it those tests do nothing. In CI they fail instead, unless a job sets it to `none`, as the one for the minimum Rust version does.
+
+The tests keep the images that they pull and the layers that they unpack in `%TEMP%\hcs-rs-tests`, about 1 GB, so that the next run is faster. Explorer can't delete layers, but this can:
+
+```sh
+cargo test --all-features --test layers -- --ignored deletes_what_the_tests_keep
+```
 
 `tests/data/ext4-disks.tar.gz` has small disks that Linux wrote, which the unit tests of `layers::linux` read. `scripts/ext4-disks.py` makes them, on Linux and as root.
 

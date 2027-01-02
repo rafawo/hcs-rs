@@ -50,7 +50,7 @@ mod ext4;
 mod scratch;
 #[cfg(any(windows, feature = "dkreg"))]
 mod verity;
-mod vhd;
+pub(crate) mod vhd;
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;

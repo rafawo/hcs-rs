@@ -238,8 +238,9 @@ fn bind(job: &Job, path: &str, target: &str, read_only: bool) -> Result<()> {
 /// ```
 ///
 /// Dropping it stops the processes and unmounts the sandbox, ignoring errors;
-/// call [`close`](Self::close) to see them. The processes also stop when this
-/// program ends, or is killed.
+/// call [`close`](Self::close) to see them. The thread waits for that, so async code
+/// should call [`close_async`](Self::close_async) before. The processes also stop
+/// when this program ends, or is killed.
 #[derive(Debug)]
 #[must_use = "dropping it stops the processes"]
 pub struct HostProcessContainer {

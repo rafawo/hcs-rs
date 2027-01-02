@@ -22,7 +22,7 @@ use std::io::{self, Write};
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use common::{nanoserver, temp_dir};
+use common::{kept_dir, nanoserver, temp_dir};
 use hcs_rs::codes;
 use hcs_rs::layers::{self, LayerImport};
 use tar::{EntryType, Header};
@@ -704,9 +704,10 @@ fn layers_on_a_parent(dir: &Path, base: &Path) {
     // As for the sandbox itself, nobody else has access to its files meanwhile.
     let access = changes.access;
     let count = |account: &str| access.matches(&format!("{account}:(")).count();
-    let allowed = [r"NT AUTHORITY\SYSTEM", r"BUILTIN\Administrators"].map(count);
+    let owner = "OWNER RIGHTS";
+    let allowed = [r"NT AUTHORITY\SYSTEM", r"BUILTIN\Administrators", owner].map(count);
     assert!(allowed[0] > 0, "{access}");
-    assert_eq!(count(""), allowed[0] + allowed[1], "{access}");
+    assert_eq!(count(""), allowed.iter().sum::<usize>(), "{access}");
     let changes = changes.archive;
     let found = entries(&changes);
     for (name, kind, link, data) in found.iter().take(100) {
@@ -969,8 +970,9 @@ fn imports_nanoserver() {
 }
 
 #[test]
-fn only_administrators_have_access_to_a_new_store() {
+fn only_administrators_have_access_to_new_folders() {
     use hcs_rs::layers::LayerStore;
+    use hcs_rs::storage::Sandbox;
 
     let dir = temp_dir("store-access");
     // In SDDL, which is the same in every language.
@@ -991,19 +993,23 @@ fn only_administrators_have_access_to_a_new_store() {
 
     let root = dir.join("new").join("layers");
     LayerStore::open(&root).unwrap();
-    for folder in [root.as_path(), root.parent().unwrap()] {
+    let disks = dir.join("disks");
+    Sandbox::create_blank(&disks.join("one.vhdx"), 1 << 30).unwrap();
+    for folder in [root.as_path(), root.parent().unwrap(), &disks] {
         let list = access_list(folder);
         // Nothing comes from the folder above.
         assert!(list.starts_with("D:P"), "{list}");
-        for entry in ["(A;OICI;FA;;;SY)", "(A;OICI;FA;;;BA)"] {
-            assert!(list.contains(entry), "{list}");
+        // OW is the owner, who may be a Hyper-V administrator.
+        for who in ["SY", "BA", "OW"] {
+            assert!(list.contains(&format!("(A;OICI;FA;;;{who})")), "{list}");
         }
-        assert_eq!(list.matches('(').count(), 2, "{list}");
+        assert_eq!(list.matches('(').count(), 3, "{list}");
     }
 
     // A folder that exists keeps its list.
     let before = access_list(&dir);
     LayerStore::open(&dir).unwrap();
+    Sandbox::create_blank(&dir.join("one.vhdx"), 1 << 30).unwrap();
     assert_eq!(access_list(&dir), before);
     std::fs::remove_dir_all(&dir).unwrap();
 }
@@ -1087,11 +1093,15 @@ fn pulls_several_layers(dir: &Path, store: &layers::LayerStore, base: &layers::S
 #[test]
 fn layer_store_shares_layers() {
     use hcs_rs::layers::{LayerStore, chain_id};
+    use hcs_rs::storage::create_utility_vm_scratch;
 
     layers::check_can_import().unwrap();
     let dir = temp_dir("store");
     let store = LayerStore::open(&dir.join("layers")).unwrap();
-    let store = store.with_import_options(LayerImport::new().container_vhd_size(30 << 30));
+    let sizes = LayerImport::new()
+        .container_vhd_size(30 << 30)
+        .utility_vm_vhd_size(20 << 30);
+    let store = store.with_import_options(sizes);
     let nano = nanoserver().layers().next().unwrap();
     let diff_id = nano.diff_id().to_string();
 
@@ -1148,11 +1158,13 @@ fn layer_store_shares_layers() {
 
     // A layer in use stays as it is.
     let sandbox = base.create_sandbox(&dir.join("one.vhdx")).unwrap();
-    let disk = virtdisk_rs::VirtualDisk::open(sandbox.vhd())
-        .open()
-        .unwrap();
-    assert_eq!(disk.size().unwrap().virtual_size, 30 << 30);
-    drop(disk);
+    let vm_disk = dir.join("vm.vhdx");
+    create_utility_vm_scratch(&vm_disk, &base.utility_vm().unwrap()).unwrap();
+    for (disk, size) in [(sandbox.vhd(), 30), (&vm_disk, 20)] {
+        let disk = virtdisk_rs::VirtualDisk::open(disk).open().unwrap();
+        assert_eq!(disk.size().unwrap().virtual_size, size << 30);
+    }
+    std::fs::remove_file(&vm_disk).unwrap();
     let mounted = sandbox.mount(&base.layer_data().unwrap()).unwrap();
     let error = store.remove(&base).unwrap_err();
     println!("{error:#}");
@@ -1208,4 +1220,22 @@ fn layer_store_shares_layers() {
         .collect();
     assert!(left.is_empty(), "{left:?}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The tests keep Nano Server for the next run. Windows owns most of its files,
+/// so this is how to get rid of them.
+#[test]
+#[ignore = "the next run has to download Nano Server again"]
+fn deletes_what_the_tests_keep() {
+    use hcs_rs::layers::LayerStore;
+
+    let store = LayerStore::open(&kept_dir().join("layers")).unwrap();
+    for layer in store.list().unwrap() {
+        println!("{}", layer.chain_id());
+        store.remove(&layer).unwrap();
+    }
+    for chain_id in store.leftovers().unwrap() {
+        store.remove_leftovers(&chain_id).unwrap();
+    }
+    std::fs::remove_dir_all(kept_dir()).unwrap();
 }

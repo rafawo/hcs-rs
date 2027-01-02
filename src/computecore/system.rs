@@ -358,6 +358,9 @@ impl ComputeSystem {
     options_call!(
         /// Pauses the compute system. `options` is a
         /// [`PauseOptions`](crate::schema::options::PauseOptions) document.
+        ///
+        /// Never do that in the middle of a
+        /// [live migration](Self::initialize_live_migration_on_source).
         pause,
         pause_with,
         pause_async,
@@ -366,6 +369,9 @@ impl ComputeSystem {
     options_call!(
         /// Resumes a paused compute system. The schema has no options for
         /// this.
+        ///
+        /// Never do that in the middle of a
+        /// [live migration](Self::initialize_live_migration_on_source).
         resume,
         resume_with,
         resume_async,
@@ -380,9 +386,12 @@ impl ComputeSystem {
         HcsSaveComputeSystem
     );
     options_call!(
-        /// Crashes the guest, for a crash dump. `options` is a
-        /// [`CrashOptions`](crate::schema::options::CrashOptions) document.
+        /// Crashes the guest, with an interrupt that it can't mask. `options` is
+        /// a [`CrashOptions`](crate::schema::options::CrashOptions) document.
         /// Added in Windows Server 2022.
+        ///
+        /// Windows stops with the bug check `NMI_HARDWARE_FAILURE`. Linux only logs
+        /// the interrupt and goes on, unless `kernel.panic_on_unrecovered_nmi` is 1.
         crash,
         crash_with,
         crash_async,
@@ -407,6 +416,11 @@ impl ComputeSystem {
         /// [`MigrationInitializeOptions`](crate::schema::migration::MigrationInitializeOptions)
         /// document. Not in Microsoft's reference. Windows Server 2025 has it,
         /// Windows Server 2022 doesn't.
+        ///
+        /// Neither pause nor resume the VM from now on, until its migration is
+        /// [finalized](Self::finalize_live_migration). Windows Server 2025 gets
+        /// stuck then, and can't end the VM any more until somebody ends its
+        /// worker process, `vmwp.exe`.
         initialize_live_migration_on_source,
         initialize_live_migration_on_source_with,
         initialize_live_migration_on_source_async,
@@ -472,6 +486,16 @@ impl ComputeSystem {
         /// [`MigrationTransferOptions`](crate::schema::migration::MigrationTransferOptions)
         /// document. Not in Microsoft's reference. Windows Server 2025 has it,
         /// Windows Server 2022 doesn't.
+        ///
+        /// **That this succeeds doesn't mean that the VM has moved.** Windows
+        /// Server 2025 also says so if the other side failed at the end. Only the
+        /// event [`MigrationDone`] tells, with its result. A second handle of the
+        /// VM gets it, with the option [`EventOptions::LIVE_MIGRATION`]. If the
+        /// connection breaks, this may wait until Windows ends the VM, which takes
+        /// five minutes. `UtilityVm::send` and `UtilityVm::receive` take care of
+        /// both.
+        ///
+        /// [`MigrationDone`]: crate::schema::migration::MigrationEvent::MigrationDone
         start_live_migration_transfer,
         start_live_migration_transfer_with,
         start_live_migration_transfer_async,
@@ -484,9 +508,11 @@ impl ComputeSystem {
         /// document. Not in Microsoft's reference. Windows Server 2025 has it,
         /// Windows Server 2022 doesn't.
         ///
-        /// Call this only after a transfer that worked. After one that failed,
-        /// the Host Compute Service of Windows Server 2025 crashes, and nobody
-        /// can manage its compute systems any more without opening them again.
+        /// Call this only after a transfer that worked, as
+        /// [its event](Self::start_live_migration_transfer) says. After one that
+        /// failed, the Host Compute Service of Windows Server 2025 crashes. All
+        /// containers without a VM end then. The VMs run on, but have to be opened
+        /// again.
         finalize_live_migration,
         finalize_live_migration_with,
         finalize_live_migration_async,
@@ -747,8 +773,9 @@ impl ComputeSystem {
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
-    /// with `HcsCloseComputeSystem`. The call of an `*_async` function whose
-    /// future was dropped [may still use it](super#async).
+    /// with `HcsCloseComputeSystem`, which may never return if the system ends at
+    /// that very moment. The call of an `*_async` function whose future was dropped
+    /// [may still use it](super#async).
     ///
     /// A callback set with [`set_callback`](Self::set_callback) keeps
     /// firing until then, and what it captures is never freed.

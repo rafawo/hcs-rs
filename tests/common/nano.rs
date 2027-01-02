@@ -12,7 +12,7 @@ use std::sync::OnceLock;
 
 use hcs_rs::layers::{LayerStore, StoredLayer};
 
-use crate::common::{nanoserver, temp_dir};
+use crate::common::{kept_dir, nanoserver};
 
 /// Imports Nano Server into `store`. Returns its top layer.
 pub fn import(store: &LayerStore) -> StoredLayer {
@@ -29,7 +29,7 @@ pub fn import(store: &LayerStore) -> StoredLayer {
 pub fn image() -> &'static (LayerStore, StoredLayer) {
     static IMAGE: OnceLock<(LayerStore, StoredLayer)> = OnceLock::new();
     IMAGE.get_or_init(|| {
-        let store = LayerStore::open(&temp_dir("nanoserver").join("layers")).unwrap();
+        let store = LayerStore::open(&kept_dir().join("layers")).unwrap();
         let top = import(&store);
         (store, top)
     })

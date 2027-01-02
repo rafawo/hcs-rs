@@ -24,6 +24,10 @@ use super::{ExportedLinuxLayer, export_layer};
 /// the VM doesn't use the disk any more. The disk is attached read-only to
 /// this computer meanwhile, which needs administrator rights.
 ///
+/// A program that took over the VM could have written anything to the disk, also
+/// a partition for Windows, which then reads it. If you don't trust the
+/// container, let a program in the VM pack the files instead.
+///
 /// [`export_layer`] says what can't be exported, and what is left out.
 pub fn export_scratch(vhd: &Path, archive: impl Write) -> Result<ExportedLinuxLayer> {
     let disk = VirtualDisk::open(vhd).read_only(true).open()?;

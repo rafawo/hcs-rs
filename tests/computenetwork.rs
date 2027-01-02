@@ -9,7 +9,7 @@
 //! HCN calls against the host's network service. Creating a private network
 //! needs administrator rights, which GitHub's Windows runners have.
 
-#![cfg(windows)]
+#![cfg(all(windows, feature = "schema"))]
 
 mod common;
 

@@ -73,7 +73,9 @@
 //!
 //! If a pull fails, the error's code tells why:
 //!
-//! - `E_INVALIDARG`: the text isn't the name of an image.
+//! - `E_INVALIDARG`: the text isn't the name of an image, the image has no
+//!   layers, or a layer has something in it that the crate refuses, such as a
+//!   path that leads out of the layer. The message says what it is.
 //! - `ERROR_NOT_FOUND`: the registry doesn't have the image.
 //! - `ERROR_ACCESS_DENIED`: the registry refuses access, which some also do if
 //!   the image doesn't exist. A file that the program has no access to gives the
@@ -85,6 +87,7 @@
 //! - `ERROR_CRC`: a download, or the content of a layer, doesn't match its digest.
 //! - `ERROR_INVALID_DATA`: the description of the image, or a layer's archive, is
 //!   damaged.
+//! - `ERROR_CANCELLED`: the function for `PullOptions::progress` ended the pull.
 //! - `E_FAIL`: the registry answered in another way, which the message describes.
 
 // Most of what the text above links to is only there on Windows.

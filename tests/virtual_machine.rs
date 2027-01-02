@@ -242,6 +242,8 @@ fn runs_a_hyper_v_isolated_container() {
     let share = vm.share(&shared).read_only().name("Chosen");
     let mut share = share.attach().unwrap();
     assert!(share.guest_path().unwrap().ends_with(r"\Chosen"));
+    // So is one of the layers.
+    let mut base = vm.share(&top.path()).image_layer().attach().unwrap();
     // So are a folder and a file for the VM itself.
     let more = dir.join("more");
     std::fs::create_dir(&more).unwrap();
@@ -264,8 +266,22 @@ fn runs_a_hyper_v_isolated_container() {
         println!("{line}: {output:?}");
         text(&output.stdout)
     };
+    // `dir` doesn't take paths that begin with `\\?\`.
+    let can_read = |file: &str| in_vm(&format!("type {file}>nul&& echo yes")) == "yes";
     let look = r"type C:\shares\all\more.txt& type C:\shares\one\from-host.txt";
     assert_eq!(in_vm(look), "more from the hostfrom the host");
+    // The VM can't change what it may only read.
+    for (share, folder, file) in [
+        (&mapped[0], &more, "more.txt"),
+        (&share, &shared, "from-host.txt"),
+        (&base, &top.path(), r"Files\License.txt"),
+    ] {
+        let guest_path = share.guest_path().unwrap();
+        assert!(can_read(&format!(r"{guest_path}\{file}")));
+        let write = format!(r"echo written> {guest_path}\written.txt&& echo yes");
+        assert_eq!(in_vm(&write), "", "{guest_path}");
+        assert!(!folder.join("written.txt").exists());
+    }
     for share in &mut mapped {
         share.detach().unwrap();
     }
@@ -289,8 +305,12 @@ fn runs_a_hyper_v_isolated_container() {
     // It isn't in the network namespace of the others.
     nat.check_unreachable(&third);
     third.close().unwrap();
+    // The container left these to the test.
+    let base_in_vm = base.guest_path().unwrap();
+    assert!(can_read(&format!(r"{base_in_vm}\Files\License.txt")));
     disk.detach().unwrap();
     share.detach().unwrap();
+    base.detach().unwrap();
 
     // It keeps the VM running.
     drop(vm);
@@ -505,6 +525,29 @@ fn runs_commands_in_a_linux_vm() {
     vm.close().unwrap();
 }
 
+/// The processor only has what the builder asked for.
+#[test]
+fn can_run_vms_of_its_own() {
+    let Some(guest) = linux_guest() else { return };
+    for nested in [false, true] {
+        let id = format!("hcs-rs-test-nested-{nested}-{}", std::process::id());
+        let mut vm = UtilityVm::linux(&id, &guest.join("kernel"), &guest.join("initrd.img"));
+        if nested {
+            vm = vm.nested_virtualization();
+        }
+        let vm = vm.create().unwrap();
+        if let Err(error) = vm.start() {
+            assert!(nested, "{error:?}");
+            println!("skipped: this processor can't do it: {error:#}");
+            continue;
+        }
+        let look = ["-c", "-w", "-E", "vmx|svm", "/proc/cpuinfo"];
+        let found = vm.command("grep").args(look).output().unwrap();
+        assert_eq!(text(&found.stdout) != "0", nested, "{found:?}");
+        vm.close().unwrap();
+    }
+}
+
 /// VMs can use the same files, and leave their access lists as they were.
 #[test]
 fn gives_back_the_access_to_its_files() {
@@ -538,40 +581,59 @@ fn gives_back_the_access_to_its_files() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
-/// A kernel that panics is no clean exit, and its log comes with an event.
+/// A kernel that panics is no clean exit, and its log comes with an event. It
+/// panics by itself, or because the host wants it to.
 #[test]
 fn reports_a_crash() {
     let Some(guest) = linux_guest() else { return };
-    let id = format!("hcs-rs-test-crash-{}", std::process::id());
-    let vm = start_linux_vm(&id, &guest);
-    let (sender, receiver) = mpsc::channel();
-    let mut watching = ComputeSystem::open(&id).unwrap();
-    watching
-        .set_callback(EventOptions::empty(), move |event| {
-            let data = event.data().unwrap_or_default();
-            let _ = sender.send((event.kind(), data.to_owned()));
-        })
-        .unwrap();
     let dir = temp_dir("linux-crash");
     let layer = dir.join("alpine.vhd");
     linux::import_layer(&layer, linux_layer(&guest).as_slice()).unwrap();
-    let mut disk = vm.disk(&layer).read_only().attach().unwrap();
-    // The VM stops before the command does, so the command may fail.
-    let crash = "echo c > /proc/sysrq-trigger";
-    let command = vm.command("sh").args(["-c", crash]).output();
-    println!("{command:?}");
-    assert!(!command.is_ok_and(|output| output.status.success()));
-    let status = vm.wait(Some(TIMEOUT)).unwrap();
-    println!("{status:?}");
-    assert_eq!(status.exit_type, NotificationType::UnexpectedExit);
-    assert!(status.status < 0);
-    let (_, report) = std::iter::from_fn(|| receiver.recv_timeout(TIMEOUT).ok())
-        .find(|(kind, _)| *kind == EventKind::SystemCrashReport)
-        .unwrap();
-    assert!(report.contains("sysrq"), "{report}");
-    drop(watching);
-    disk.detach().unwrap();
-    vm.close().unwrap();
+    let report = |name: &str, crash: fn(&UtilityVm)| {
+        let id = format!("hcs-rs-test-{name}-{}", std::process::id());
+        let vm = start_linux_vm(&id, &guest);
+        let (sender, receiver) = mpsc::channel();
+        let mut watching = ComputeSystem::open(&id).unwrap();
+        watching
+            .set_callback(EventOptions::empty(), move |event| {
+                let data = event.data().unwrap_or_default();
+                let _ = sender.send((event.kind(), data.to_owned()));
+            })
+            .unwrap();
+        let mut disk = vm.disk(&layer).read_only().attach().unwrap();
+        crash(&vm);
+        let status = vm.wait(Some(TIMEOUT)).unwrap();
+        println!("{status:?}");
+        assert_eq!(status.exit_type, NotificationType::UnexpectedExit);
+        assert!(status.status < 0);
+        let (_, report) = std::iter::from_fn(|| receiver.recv_timeout(TIMEOUT).ok())
+            .find(|(kind, _)| *kind == EventKind::SystemCrashReport)
+            .unwrap();
+        drop(watching);
+        disk.detach().unwrap();
+        vm.close().unwrap();
+        report
+    };
+    let (by_itself, by_the_host) = std::thread::scope(|scope| {
+        let by_itself = scope.spawn(|| {
+            report("crash", |vm| {
+                // The VM stops before the command does, so the command may fail.
+                let crash = "echo c > /proc/sysrq-trigger";
+                let command = vm.command("sh").args(["-c", crash]).output();
+                println!("{command:?}");
+                assert!(!command.is_ok_and(|output| output.status.success()));
+            })
+        });
+        let by_the_host = report("crash-by-host", |vm| {
+            let allow = "echo 1 > /proc/sys/kernel/panic_on_unrecovered_nmi";
+            let allowed = vm.command("sh").args(["-c", allow]).status();
+            assert!(allowed.unwrap().success());
+            vm.system().crash(None).unwrap();
+        });
+        (by_itself.join().unwrap(), by_the_host)
+    });
+    assert!(by_itself.contains("sysrq"), "{by_itself}");
+    assert!(by_the_host.contains("NMI"), "{by_the_host}");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -711,6 +773,20 @@ fn runs_linux_containers() {
     assert_eq!(run(&two, look), "made\n1:2");
     assert_eq!(run(&three, look), "/etc/motd\n/srv");
     two.close().unwrap();
+    // The topmost layer comes first. That list is the same from both ends, and
+    // this one isn't.
+    let order = start("order", builder("order"), &[&layer, &base]);
+    assert_eq!(run(&order, look), "made\n1:2");
+    order.close().unwrap();
+    // Any program can run one in a container that it finds by its ID.
+    let system = ComputeSystem::open(&format!("{id}-three")).unwrap();
+    let output = Command::in_linux_container(&system, "sh")
+        .args(["-c", "cat /etc/hostname; id -u; pwd"])
+        .output()
+        .unwrap();
+    println!("{output:?}");
+    assert!(text(&output.stdout).ends_with("0\n/"));
+    drop(system);
     assert_eq!(run(&three, "ls /etc/alpine-release"), "/etc/alpine-release");
     nat.check_with(|url| run(&three, &format!("ip address; wget -T 20 -qO- {url}")));
     // It is the only one that can have it now.
@@ -955,6 +1031,22 @@ fn uses_what_was_attached() {
         .guest_path("/from-host")
         .attach()
         .unwrap();
+    // Which of the ways to write to them work, for the root of the VM.
+    let write_to = |disk: &str, share: &str| {
+        let device = format!("$(grep ' {disk} ' /proc/mounts | cut -d ' ' -f 1)");
+        [
+            format!("touch {disk}/new"),
+            format!("mount -o remount,rw {disk}; touch {disk}/new"),
+            // An ext4 file system begins with 1 KiB that nothing uses.
+            format!("dd if=/dev/zero of={device} bs=512 count=1 conv=fsync"),
+            format!("echo written > {share}/new.txt"),
+            format!("mount -o remount,rw {share}; echo written > {share}/new.txt"),
+        ]
+        .map(|line| in_vm(&format!("{line} && echo yes")))
+    };
+    let new = shared.join("new.txt");
+    assert_eq!(write_to("/scratch", "/from-host"), ["yes"; 5]);
+    std::fs::remove_file(&new).unwrap();
     let nat = Nat::new();
     let [adapter, in_vm_only] = [(); 2].map(|()| Guid::new().unwrap());
     let network = vm.network(nat.namespace).guest_namespace(in_vm_only);
@@ -1027,6 +1119,37 @@ fn uses_what_was_attached() {
     }
     assert!(!in_vm("cat /proc/mounts").contains(" /scratch "));
     nat.delete();
+
+    // The host keeps a VM from changing what it may only read.
+    let disk = vm.disk(&scratch).read_only().guest_path("/read-only");
+    let share = vm.share(&shared).read_only().guest_path("/shared");
+    let (mut disk, mut share) = (disk.attach().unwrap(), share.attach().unwrap());
+    assert_eq!(write_to("/read-only", "/shared"), [""; 5]);
+    assert_eq!(in_vm("cat /shared/from-host.txt"), "from the host");
+    assert!(!new.exists());
+    for device in [&mut disk, &mut share] {
+        device.detach().unwrap();
+    }
+    // These disks are there, but nothing mounts them.
+    let mounts = in_vm("cat /proc/mounts");
+    for (controller, name) in [
+        (0, "df6d0690-79e5-55b6-a5ec-c1e2f77f580a"),
+        (1, "0110f83b-de10-5172-a266-78bca56bf50a"),
+    ] {
+        let disk = vm.disk(&scratch).controller(controller).lun(11);
+        let mut disk = disk.unmounted().attach().unwrap();
+        assert_eq!(disk.guest_path(), None);
+        let slot = DiskSlot {
+            controller,
+            lun: 11,
+        };
+        assert_eq!(disk.disk_slot(), Some(slot));
+        let device = format!("/sys/bus/vmbus/devices/{name}/host*/target*/*:11/block");
+        let look = format!("for i in $(seq 100); do ls {device} && break; sleep 0.1; done");
+        assert!(in_vm(&look).starts_with("sd"), "{name}");
+        assert_eq!(in_vm("cat /proc/mounts"), mounts);
+        disk.detach().unwrap();
+    }
 
     // So does a container's file system, with its disk, and its layer, which
     // others can use all the same.
@@ -1338,9 +1461,13 @@ fn attaches_linux_layers_as_memory() {
         println!("{mounts}");
         mounts
     };
-    let start = |name: &str| {
+    let base = |name: &str| {
         let base = dir.join(format!("{name}.vhd"));
         linux::import_layer(&base, linux_layer(&guest).as_slice()).unwrap();
+        base
+    };
+    let start = |name: &str| {
+        let base = base(name);
         let scratch = dir.join(format!("{name}.vhdx"));
         storage::create_linux_scratch(&scratch, 1 << 30).unwrap();
         let container = LinuxContainer::builder(&format!("{id}-{name}"))
@@ -1364,6 +1491,17 @@ fn attaches_linux_layers_as_memory() {
     assert!(mounts().contains("/dev/pmem0 "));
     three.close().unwrap();
     two.close().unwrap();
+    // One that the test puts where it wants it.
+    let four = base("four");
+    let memory = vm.pmem(&four).device(0).guest_path("/layers/four");
+    let mut memory = memory.attach().unwrap();
+    assert_eq!(memory.pmem_device(), Some(0));
+    assert_eq!(memory.guest_path(), Some("/layers/four"));
+    assert!(mounts().contains("/dev/pmem0 /layers/four "));
+    let error = vm.pmem(&base("five")).device(0).attach().unwrap_err();
+    println!("{error:?}");
+    memory.detach().unwrap();
+    assert!(!mounts().contains("/dev/pmem"));
     vm.close().unwrap();
     std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -306,7 +306,8 @@ pub enum MigrationEvent {
     /// Not known.
     #[default]
     Unknown,
-    /// The migration is complete.
+    /// The migration is over. Whether it worked is in
+    /// [`result`](OperationSystemMigrationNotificationInfo::result).
     MigrationDone,
     /// The VM is paused, and the rest of its memory is sent.
     BlackoutStarted,

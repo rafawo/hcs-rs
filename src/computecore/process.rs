@@ -81,7 +81,8 @@ impl Process {
     /// one of them has read or written asynchronously, the same on another
     /// fails with `ERROR_INVALID_PARAMETER`, so use them only if nobody uses the
     /// others. They aren't there any more when the process exited:
-    /// `HCS_E_PROCESS_ALREADY_STOPPED`.
+    /// `HCS_E_PROCESS_ALREADY_STOPPED`, or `ERROR_NOT_FOUND` for a moment after
+    /// the end.
     pub fn info(&self) -> Result<ProcessInfo> {
         let operation = Operation::new()?;
         self.info_with(&operation)?;
@@ -267,8 +268,9 @@ impl Process {
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
-    /// with `HcsCloseProcess`. The call of an `*_async` function whose future was
-    /// dropped [may still use it](super#async).
+    /// with `HcsCloseProcess`, which may never return if the process ends at that
+    /// very moment. The call of an `*_async` function whose future was dropped
+    /// [may still use it](super#async).
     ///
     /// A callback set with [`set_callback`](Self::set_callback) keeps
     /// firing until then, and what it captures is never freed.

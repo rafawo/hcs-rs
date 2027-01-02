@@ -6,8 +6,9 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! Access for the "Virtual Machines" group (`NT VIRTUAL MACHINE\Virtual
-//! Machines`, `S-1-5-83-0`), which every VM's worker process belongs to.
+//! Who has access to files: the "Virtual Machines" group (`NT VIRTUAL
+//! MACHINE\Virtual Machines`, `S-1-5-83-0`), which every VM's worker process
+//! belongs to, and folders that only administrators can open.
 
 use core::ffi::c_void;
 use core::ptr;
@@ -20,12 +21,14 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, CONTAINER_INHERIT_ACE, DACL_SECURITY_INFORMATION, NO_INHERITANCE, OBJECT_INHERIT_ACE,
+    SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
+    CreateDirectoryW, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ, FILE_GENERIC_WRITE,
 };
 use winerror_rs::Result;
 use winutils_rs::mem::LocalMem;
+use winutils_rs::security::SecurityDescriptor;
 use winutils_rs::wide;
 
 use crate::access_lists::Turn;
@@ -78,6 +81,44 @@ pub fn grant_vm_group_access(path: &Path, access: VmAccess) -> Result<()> {
 /// granted.
 pub fn revoke_vm_group_access(path: &Path) -> Result<()> {
     update(&Turn::wait(), path, VM_GROUP_SID, REVOKE_ACCESS, 0)
+}
+
+/// Creates the folder `path`, with access for the system, administrators and its
+/// owner only, from the start.
+pub(crate) fn create_private_folder(path: &Path) -> Result<()> {
+    let list = "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;OW)";
+    let security = SecurityDescriptor::from_sddl(list)?;
+    let attributes = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: security.as_ptr(),
+        bInheritHandle: 0,
+    };
+    let name = WideArg::path(path)?;
+    // SAFETY: the name is NUL-terminated, and the security descriptor lives across
+    // the call.
+    check_bool(unsafe { CreateDirectoryW(name.as_ptr(), &attributes) })
+        .map_err(|error| error.context(format_args!("could not create {}", path.display())))
+}
+
+/// Creates the folder `path`, and those above it that don't exist, as
+/// [`create_private_folder`] does.
+pub(crate) fn create_private_folders(path: &Path) -> Result<()> {
+    let missing = path
+        .ancestors()
+        .take_while(|folder| !folder.as_os_str().is_empty() && !folder.is_dir());
+    for folder in missing.collect::<Vec<_>>().into_iter().rev() {
+        let created = create_private_folder(folder);
+        // Another program can have created it in the meantime.
+        if !folder.is_dir() {
+            created?;
+        }
+    }
+    Ok(())
+}
+
+/// Creates the folder of the file `path`, as [`create_private_folders`] does.
+pub(crate) fn create_folder_of(path: &Path) -> Result<()> {
+    path.parent().map_or(Ok(()), create_private_folders)
 }
 
 /// The DACL of `path`, which points into the descriptor that comes with it.

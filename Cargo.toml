@@ -11,7 +11,7 @@ documentation = "https://docs.rs/hcs-rs"
 readme = "README.md"
 keywords = ["windows", "hcs", "hyper-v", "containers", "virtualization"]
 categories = ["api-bindings", "os::windows-apis", "virtualization"]
-include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+include = ["/src/**", "/tests/**", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [package.metadata.docs.rs]
 default-target = "x86_64-pc-windows-msvc"
@@ -65,15 +65,15 @@ async = ["dep:futures-io"]
 tokio = ["dep:tokio"]
 
 [dependencies]
-bitflags = "2"
+bitflags = "2.4"
 base64 = { version = "0.22", optional = true }
-chrono = { version = "0.4", default-features = false, features = ["serde", "std"], optional = true }
+chrono = { version = "0.4.10", default-features = false, features = ["serde", "std"], optional = true }
 dkreg = { version = "0.1", default-features = false, optional = true }
 flate2 = { version = "1", optional = true }
 hex = { version = "0.4", optional = true }
-serde = { version = "1", features = ["derive"], optional = true }
-serde_json = { version = "1", optional = true }
-tar = { version = "0.4", default-features = false, optional = true }
+serde = { version = "1.0.164", features = ["derive"], optional = true }
+serde_json = { version = "1.0.70", optional = true }
+tar = { version = "0.4.43", default-features = false, optional = true }
 winerror-rs = "0.1"
 winutils-rs = "0.3"
 
@@ -105,7 +105,7 @@ virtdisk-rs = { version = "3", optional = true }
 dkreg = "0.1"
 flate2 = "1"
 futures-util = { version = "0.3", default-features = false, features = ["io", "std"] }
-tar = { version = "0.4", default-features = false }
+tar = { version = "0.4.43", default-features = false }
 tokio = { version = "1", default-features = false, features = ["io-util", "rt", "time"] }
 # Creates and attaches the VHDs the storage tests format.
 virtdisk-rs = "3"

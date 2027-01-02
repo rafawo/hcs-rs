@@ -13,7 +13,8 @@
 //!
 //! - [`prepare_container_base_image`] and [`prepare_utility_vm_image`] set
 //!   up the VHDs a freshly imported base layer needs before process-isolated
-//!   containers or Hyper-V isolated ones can use it.
+//!   containers or Hyper-V isolated ones can use it. **What this crate imports is
+//!   set up already**, and containers lose their files if it is done again.
 //! - [`Sandbox`] creates a container's writable layer, and
 //!   [`Sandbox::mount`] attaches it with its parent layers merged in, until
 //!   the returned [`MountedSandbox`] is dropped. [`layer_data`] describes the
@@ -35,18 +36,36 @@
 //!
 //! use hcs_rs::storage::{self, Sandbox};
 //!
-//! // Once, after importing a base layer.
+//! // A base layer that `layers::import_base_layer` imported. One that another
+//! // tool imported may need `prepare_container_base_image`, once.
 //! let base = Path::new(r"C:\layers\nanoserver");
-//! storage::prepare_container_base_image(base, storage::CONTAINER_BASE_VHD_SIZE)?;
 //!
 //! // For each container.
-//! let sandbox = Sandbox::create(Path::new(r"C:\containers\web\sandbox.vhdx"), base)?;
+//! let sandbox = Sandbox::create(Path::new(r"C:\containers\web.vhdx"), base)?;
 //! let mounted = sandbox.mount(&storage::layer_data(&[base])?)?;
 //! println!("container root: {}", mounted.path().display());
 //! mounted.unmount()?;
 //! # Ok(())
 //! # }
 //! ```
+//!
+//! # Who has access
+//!
+//! Who can write to an image's layers decides what containers and VMs run, and
+//! who can read a container's disk, or the memory of a saved VM, finds what is
+//! secret in there. So if a function of this crate has to create a folder for
+//! them, only the system, administrators and the folder's owner have access to it.
+//! Containers and VMs need no more.
+//!
+//! A folder that exists keeps its access list. Make sure that it lets nobody else
+//! in: by default, all users can read and change what is in a folder that was made
+//! in `C:\`.
+//!
+//! The files of a layer keep the access lists that they have in the image, and to
+//! open a file, Windows doesn't look at those of the folders above it. In
+//! Microsoft's images, all users can add files to some folders, such as
+//! `ProgramData`. So whoever can run programs on this computer can add files there
+//! to what containers and VMs run.
 
 pub(crate) mod acl;
 mod id;
@@ -73,6 +92,11 @@ use crate::json::{host_path, to_json};
 use crate::schema::layer_management::{FileSystemFilterType, LayerData};
 use crate::schema::options::{OsLayerOptions, OsLayerType};
 
+pub(crate) use acl::create_folder_of;
+#[cfg(feature = "layers")]
+pub(crate) use acl::create_private_folder;
+#[cfg(any(feature = "layers", feature = "images"))]
+pub(crate) use acl::create_private_folders;
 pub use acl::{VmAccess, grant_vm_group_access, revoke_vm_group_access};
 pub use id::{layer_data, layer_id};
 
@@ -307,7 +331,8 @@ fn set_up_image(
     clean_up_on_error(result, &[&scratch, &base])
 }
 
-/// Sets up an imported base layer for process-isolated containers.
+/// Sets up an imported base layer for process-isolated containers, unless the
+/// import [has done it](crate::layers::LayerImport::prepare_images).
 ///
 /// Creates the base VHD of all sandboxes ([`CONTAINER_BASE_VHD`], up to `size`
 /// bytes, formatted as a writable layer), runs `HcsSetupBaseOSLayer` on the
@@ -340,7 +365,9 @@ pub fn prepare_container_base_image(layer: &Path, size: u64) -> Result<()> {
 }
 
 /// Sets up the utility VM image of an imported base layer, for Hyper-V
-/// isolated containers. `utility_vm` is the layer's [`UTILITY_VM_FOLDER`].
+/// isolated containers, unless the import
+/// [has done it](crate::layers::LayerImport::prepare_images). `utility_vm` is the
+/// layer's [`UTILITY_VM_FOLDER`].
 ///
 /// Creates the base VHD of all VMs' disks ([`UTILITY_VM_BASE_VHD`], up to `size`
 /// bytes), attaches it while `HcsSetupBaseOSLayer` writes the utility VM's
@@ -386,17 +413,26 @@ pub fn prepare_utility_vm_image(utility_vm: &Path, size: u64) -> Result<()> {
 }
 
 /// Creates the disk a utility VM boots with, at `vhd`: an empty
-/// differencing VHD on top of the image in `utility_vm`, which
-/// [`prepare_utility_vm_image`] set up. Each VM needs its own. It works for as
-/// long as the image isn't set up again. Its name must end in `.vhdx`.
+/// differencing VHD on top of the image in `utility_vm`, which is set up. Each VM
+/// needs its own. It works for as long as the image isn't
+/// [set up again](prepare_utility_vm_image).
+///
+/// The name of the file must end in `.vhdx`. It must not exist, and stays until
+/// you delete it. If its folder isn't there, it is created, for
+/// [administrators only](self#who-has-access).
 pub fn create_utility_vm_scratch(vhd: &Path, utility_vm: &Path) -> Result<()> {
+    create_folder_of(vhd)?;
     create_child_vhd(vhd, &utility_vm.join(UTILITY_VM_BASE_VHD))
 }
 
 /// Creates the disk that a Linux container writes to, at `vhd`: an empty VHD
 /// of up to `size` bytes, which the VM formats. Each container needs its own.
-/// Its name must end in `.vhdx`.
+///
+/// The name of the file must end in `.vhdx`. It must not exist, and stays until
+/// you delete it. If its folder isn't there, it is created, for
+/// [administrators only](self#who-has-access).
 pub fn create_linux_scratch(vhd: &Path, size: u64) -> Result<()> {
+    create_folder_of(vhd)?;
     create_vhd(vhd, size).map(drop)
 }
 
@@ -411,6 +447,9 @@ pub fn remove_image(path: &Path) -> Result<()> {
 /// A container's writable layer: a VHD on top of a base image, in a file whose
 /// name ends in `.vhdx`. Create one with [`Sandbox::create`] and mount it with
 /// [`Sandbox::mount`].
+///
+/// The file stays until you delete it. To run a container with what an earlier one
+/// wrote, [open](Self::open) it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Sandbox {
     vhd: PathBuf,
@@ -418,18 +457,26 @@ pub struct Sandbox {
 
 impl Sandbox {
     /// Creates a sandbox VHD at `vhd`: an empty differencing disk on top of
-    /// the [`CONTAINER_BASE_VHD`] of `base_image`, which
-    /// [`prepare_container_base_image`] set up. The sandbox can grow to that
-    /// VHD's size, and further once it is [expanded](Self::expand). It works for
-    /// as long as the image isn't set up again.
+    /// the [`CONTAINER_BASE_VHD`] of `base_image`, the folder of a base layer that
+    /// is set up. The sandbox can grow to that VHD's size, and further once it is
+    /// [expanded](Self::expand). It works for as long as the image isn't
+    /// [set up again](prepare_container_base_image).
+    ///
+    /// The file must not exist. If its folder isn't there, it is created, for
+    /// [administrators only](self#who-has-access).
     pub fn create(vhd: &Path, base_image: &Path) -> Result<Self> {
+        create_folder_of(vhd)?;
         create_child_vhd(vhd, &base_image.join(CONTAINER_BASE_VHD))?;
         Ok(Self::open(vhd))
     }
 
     /// Creates a sandbox VHD at `vhd` with no base image: a new VHD of up to
     /// `size` bytes, formatted as a writable layer.
+    ///
+    /// The file must not exist. If its folder isn't there, it is created, for
+    /// [administrators only](self#who-has-access).
     pub fn create_blank(vhd: &Path, size: u64) -> Result<Self> {
+        create_folder_of(vhd)?;
         let disk = create_vhd(vhd, size)?;
         let formatted = during(
             format_args!("format {}", vhd.display()),

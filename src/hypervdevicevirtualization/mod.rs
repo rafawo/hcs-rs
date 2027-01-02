@@ -122,7 +122,7 @@ use windows_sys::Win32::System::Hypervisor::{
     HdvDeviceTypePCI,
 };
 use windows_sys::core::{GUID, HRESULT};
-use winerror_rs::Result;
+use winerror_rs::{Result, codes};
 use winutils_rs::guid::Guid;
 
 use crate::computecore::ComputeSystem;
@@ -168,7 +168,9 @@ bitflags::bitflags! {
     /// Options for [`DeviceHost::initialize_with`] (`HDV_DEVICE_HOST_FLAGS`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct DeviceHostFlags: i32 {
-        /// Let HDV call `CoInitializeSecurity` for the process.
+        /// Let HDV set up COM's security for the process, as
+        /// [`DeviceHost::initialize`] does. Without this, the program has to
+        /// have done it, as described there.
         const INITIALIZE_COM_SECURITY = 1;
     }
 }
@@ -216,6 +218,14 @@ impl DeviceHost {
     /// Starts a device host for `system` (`HdvInitializeDeviceHost`). Call
     /// it after creating the system and before starting it. A system takes only
     /// one host in its life, so this fails after another one was closed.
+    ///
+    /// The VM calls this process through COM, so HDV sets up COM's security
+    /// first (`CoInitializeSecurity`). That works only once in a process. If the
+    /// program has used COM before, Windows has done it already, in a way that
+    /// keeps VMs out, and then this fails with `E_ACCESSDENIED`. So a program
+    /// that uses COM for other things calls `CoInitializeSecurity` itself,
+    /// before anything else, with an access list that lets in the group of all
+    /// VMs (`S-1-5-83-0`).
     pub fn initialize(system: &ComputeSystem) -> Result<Self> {
         Self::start(|handle| {
             // SAFETY: the system handle is open while `system` lives, and
@@ -258,7 +268,12 @@ impl DeviceHost {
         static STARTING: Mutex<()> = Mutex::new(());
         let _starting = lock(&STARTING);
         let mut handle = core::ptr::null_mut();
-        check(initialize(&mut handle)?)?;
+        check(initialize(&mut handle)?).map_err(|error| match error.code() {
+            codes::E_ACCESSDENIED => error.context(
+                "the VM can't call this process, maybe because it has used COM before this",
+            ),
+            _ => error,
+        })?;
         Ok(Self::from_handle(handle, true))
     }
 

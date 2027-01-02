@@ -325,9 +325,11 @@ impl LayerStore {
 /// folder, and it can be deleted while none runs.
 ///
 /// Several threads and processes can use one folder. A pull that is killed
-/// can leave a file that ends in `.partial`. Who can write to the folder decides
-/// what containers run, so make sure that nobody else can: by default, all users
-/// can change what was created in `C:\`.
+/// can leave a file that ends in `.partial`.
+///
+/// If `folder` isn't there, it is created, on Windows for
+/// [administrators only](crate::storage#who-has-access). Who can write to it
+/// decides what containers run.
 ///
 /// If it fails, the error's code [tells why](super#pulling-images).
 pub fn pull_linux(folder: &Path, image: &str) -> Result<PulledLinuxImage> {
@@ -337,6 +339,7 @@ pub fn pull_linux(folder: &Path, image: &str) -> Result<PulledLinuxImage> {
         _ => "amd64",
     };
     let client = Client::new().map_err(failed)?;
+    create_folder(folder)?;
     let downloads = ImageStore::open(folder.join(DOWNLOADS)).map_err(failed)?;
     let import = LinuxLayerImport::new();
     let platform = Platform::new("linux", architecture);
@@ -366,7 +369,7 @@ pub fn pull_linux_with(
     import: &LinuxLayerImport,
     mut options: PullOptions<'_>,
 ) -> Result<PulledLinuxImage> {
-    std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder.display()))?;
+    create_folder(folder)?;
     let is_unpacked = |layer: &Layer| disk_of(layer, folder, import).exists();
     let (image, config) = download(pull, downloads, is_unpacked)?;
     let mut disks = Vec::new();
@@ -395,6 +398,15 @@ pub fn pull_linux_with(
         image: Image::clone(&image),
         config,
     })
+}
+
+/// Creates `folder` for disks if it isn't there. On Windows, it's for administrators
+/// only.
+fn create_folder(folder: &Path) -> Result<()> {
+    #[cfg(windows)]
+    return crate::storage::create_private_folders(folder);
+    #[cfg(not(windows))]
+    std::fs::create_dir_all(folder).map_err(|error| io_error(error, folder.display()))
 }
 
 /// Where the layer's disk is once the layer is unpacked.

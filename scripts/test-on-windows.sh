@@ -10,11 +10,18 @@ set -uo pipefail
 minutes=${TEST_MINUTES:-20}
 log=${TEST_LOG:-$(mktemp)}
 
-# GitHub's Windows images start KtlLogger, a driver of Azure Service Fabric.
-# When a container ends, it sometimes reads through a null pointer, and then
-# Windows crashes and the machine is lost without a log. No test needs it.
 if [[ -n ${GITHUB_ACTIONS:-} ]]; then
+  # GitHub's Windows images start KtlLogger, a driver of Azure Service Fabric.
+  # When a container ends, it sometimes reads through a null pointer, and then
+  # Windows crashes and the machine is lost without a log. No test needs it.
   sc.exe stop KtlLogger
+  # About one machine in ten has a processor of AMD's family 26. Such a machine
+  # stops answering within minutes if several VMs run on it at a time, or one that
+  # has VMs of its own.
+  if [[ ${PROCESSOR_IDENTIFIER:-} == "AMD64 Family 26 Model 2 "* ]]; then
+    export RUST_TEST_THREADS=1
+    [[ " $* " != *" -- "* ]] || set -- "$@" --skip can_run_vms_of_its_own
+  fi
 fi
 
 cargo test "$@" >"$log" 2>&1 &
@@ -50,4 +57,9 @@ result=$?
 # So that the last lines are printed too.
 sleep 2
 kill "$output"
+# That there is no test with a name is no error for Rust.
+if [[ " $* " == *" --ignored "* ]] && ! grep -aq "ok\. [1-9][0-9]* passed" "$log"; then
+  echo "::error::None of the tests ran"
+  exit 1
+fi
 exit "$result"

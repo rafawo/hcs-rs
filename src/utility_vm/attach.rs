@@ -90,8 +90,9 @@ impl UtilityVm {
 }
 
 /// Something attached to a VM. Dropping it detaches it, ignoring errors, or
-/// call [`detach`](Self::detach) to see them. If containers use it, it stays
-/// until the last of them is closed.
+/// call [`detach`](Self::detach) to see them. The thread waits for that, so async
+/// code should call [`detach_async`](Self::detach_async) before. If containers use
+/// it, it stays until the last of them is closed.
 ///
 /// Until it is detached, it keeps the VM running, as a container in it does.
 #[derive(Debug)]
@@ -182,6 +183,13 @@ impl DiskBuilder<'_> {
 
     /// Doesn't have the guest mount the disk, so it has no path there and
     /// can't be [formatted](Self::format). A container can't use it then.
+    ///
+    /// A Linux guest may find the disk only a moment later. On the first
+    /// controller with LUN 11, for example, its device is then in
+    /// `/sys/bus/vmbus/devices/df6d0690-79e5-55b6-a5ec-c1e2f77f580a/host*/target*/*:11/block`.
+    /// [`scsi_controllers`] has the names of the others.
+    ///
+    /// [`scsi_controllers`]: super::UtilityVmBuilder::scsi_controllers
     pub fn unmounted(mut self) -> Self {
         self.options.unmounted = true;
         self

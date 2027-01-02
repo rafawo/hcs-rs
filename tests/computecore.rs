@@ -17,6 +17,7 @@ mod common;
 use std::sync::mpsc;
 use std::time::Duration;
 
+use common::windows_build;
 use hcs_rs::computecore::{self, ComputeSystem, EventKind, Operation, OperationType};
 use winerror_rs::codes;
 
@@ -76,6 +77,23 @@ fn operation_can_be_reused_without_callback() {
             OperationType::Enumerate
         );
     }
+}
+
+/// Newer versions of Windows have more to say about a call that is over.
+#[test]
+fn a_call_that_is_over_cannot_be_cancelled() {
+    let operation = Operation::new().unwrap();
+    ComputeSystem::enumerate_with(&operation, None).unwrap();
+    operation.wait(None).unwrap();
+    let cancel = operation.cancel().unwrap_err();
+    let properties = operation.properties(None).unwrap_err();
+    println!("{cancel:?}, {properties:?}");
+    let expected = if windows_build() < 26100 {
+        [codes::E_NOTIMPL, codes::ERROR_PROC_NOT_FOUND]
+    } else {
+        [codes::E_INVALIDARG, codes::HCS_E_INVALID_STATE]
+    };
+    assert_eq!([cancel.code(), properties.code()], expected);
 }
 
 #[test]
