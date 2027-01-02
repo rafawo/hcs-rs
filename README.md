@@ -179,12 +179,12 @@ Breaking changes:
 - `computenetwork` has the owned types `Network`, `Endpoint`, `Namespace`, `LoadBalancer`, `SdnRoute` and `GuestNetworkService`. IDs are `Guid`.
 - `computestorage` takes `&Path` and `BorrowedHandle`, and options can be left out. `get_layer_vhd_mount_path` is `layer_vhd_mount_path`, and the path ends with a backslash.
 - `hypervdevicevirtualization` has a safe `PciDevice` trait to implement, a `DeviceHost` that tears itself down, and a `DeviceInstance` that reads and writes guest memory as bytes. `register_doorbell` and `unregister_doorbell` replace two functions that Windows doesn't export.
-- Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `VirtualPMemDevice`'s `ReadOnly`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
+- Schema names that HCS doesn't know are fixed: `ChassisAssetTag`, `PauseOptions`' `SuspensionLevel`, `SignalProcessOptions`' `Signal`, and `RegistryChanges`' `DeleteKeys`, which is a list of keys. `Container::assigned_devices` is a list.
 - IDs in the schema are `hcs_rs::Guid`. `GuidSerde` and the rest of `schema::utils` are gone.
 - The schema's enums have `Other(String)`, for names that this version doesn't know, and are `#[non_exhaustive]`. Its structs have more fields: end a literal with `..Default::default()`.
-- Renamed in the schema: `QoSCapabilities::processor_qo_s_supported` is `processor_qos_supported`, `SaveOptions::saved_state_filepath` is `save_state_file_path`, `OsLayerOptions::oslayer_type` is `os_layer_type`, and `WindowsCrashReporting::dump_filename` is `dump_file_name`.
+- Renamed in the schema: `QoSCapabilities::processor_qo_s_supported` is `processor_qos_supported`, `SaveOptions::saved_state_filepath` is `save_state_file_path`, `OsLayerOptions::oslayer_type` is `os_layer_type`, `WindowsCrashReporting::dump_filename` is `dump_file_name`, and `VirtualPMemDevice::rean_only` is `read_only`.
 - What an answer of HCS can lack is an `Option`: `state`, `runtime_id`, `memory` and `statistics` of `Properties`, and the parts of `Statistics`. So are the two IDs of a `NetworkAdapter`, because older versions of Windows refuse a document with an `InstanceId`.
-- `RegistryValue` has a field for each kind of data, such as `dword_value`, instead of `RegistryValueData`. Binary data is bytes.
+- `RegistryValue` has a field for each kind of data, such as `dword_value`, instead of `RegistryValueData`.
 - `CcgOperationRequest` is an enum of the operations with their details. `CcgModifyOperation` and `CcgModifyOperationType` are gone.
 - The schema's maps are `BTreeMap`s, so the same document always has the same text.
 - `EventData::value` is any JSON, `NetworkModifySettingRequest::adapter_id` is a `String`, and `DebugOptions::bugcheck_saved_state_file_name` is an `Option`.
@@ -197,6 +197,7 @@ The wrappers:
 - Every call that HCS answers later can be awaited (`*_async`), with any runtime, and without blocking its threads. So can the exit of a compute system or process.
 - Now and then, Windows loses the exit of a process that ends at once. The crate starts processes in a way that avoids it, and no wait for one lasts forever. Neither does closing a handle at the moment when its system or process ends, which hangs in Windows now and then.
 - A text or a path with a NUL character in it is an error. Windows would use only the part before it.
+- Callbacks and guest memory are sound now. In 0.9, safe code could damage the program's memory with them: `set_callback` freed the previous closure while it could still run, closures didn't have to be `Send`, and `read_guest_memory` filled a value of any type with the guest's bytes.
 - `PipeReader` and `PipeWriter`, for a process's standard streams, do blocking and async I/O. The features `async` and `tokio` add their traits. `PipeReader::discard` throws the rest away in the background, for a process that says more than matters.
 - New feature `sockets`: named pipes and Hyper-V sockets, with types like `std::net`'s. Unless you say otherwise, a named pipe is only for its creator, administrators and the system.
 
