@@ -9,6 +9,7 @@
 //! Compute systems: containers and virtual machines.
 
 use core::fmt;
+use core::future::pending;
 use std::os::windows::io::{AsRawHandle, AsSocket, BorrowedHandle, BorrowedSocket};
 use std::time::Duration;
 
@@ -18,9 +19,9 @@ use winerror_rs::Result;
 use super::LIVE_MIGRATION_SOCKET;
 use super::blocking::drop_on_pool;
 use super::event::{Event, EventOptions, already_exited, waited};
-use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
+use super::ffi::{self, LocalString, WideArg, check_with_document, timeout_ms};
 use super::future::{call_on, start_blocking, start_on};
-use super::object::{Kind, Object};
+use super::object::{self, Kind, Object};
 use super::operation::{Operation, ProcessInfo};
 use super::process::Process;
 use crate::handle::{Borrowed, RawHcsHandle};
@@ -220,9 +221,10 @@ impl ComputeSystem {
     /// Opens the existing compute system `id`, with all access.
     pub fn open(id: &str) -> Result<Self> {
         let id = WideArg::new(id)?;
-        let mut handle = core::ptr::null_mut();
         // SAFETY: `id` is NUL-terminated and `handle` receives the handle.
-        check(unsafe { ffi::HcsOpenComputeSystem(id.as_ptr(), GENERIC_ALL, &mut handle) }?)?;
+        let handle = object::open(|handle| unsafe {
+            ffi::HcsOpenComputeSystem(id.as_ptr(), GENERIC_ALL, handle)
+        })?;
         Ok(Self::from_handle(handle, true))
     }
 
@@ -231,16 +233,15 @@ impl ComputeSystem {
     pub fn open_in_namespace(namespace: &str, id: &str) -> Result<Self> {
         let namespace = WideArg::new(namespace)?;
         let id = WideArg::new(id)?;
-        let mut handle = core::ptr::null_mut();
         // SAFETY: as in `open`.
-        check(unsafe {
+        let handle = object::open(|handle| unsafe {
             ffi::HcsOpenComputeSystemInNamespace(
                 namespace.as_ptr(),
                 id.as_ptr(),
                 GENERIC_ALL,
-                &mut handle,
+                handle,
             )
-        }?)?;
+        })?;
         Ok(Self::from_handle(handle, true))
     }
 
@@ -602,7 +603,7 @@ impl ComputeSystem {
             let ended = self.wait_for_exit(Some(Duration::ZERO));
             already_exited(ended, self.properties_async(None), r#""State":"Stopped""#).await
         };
-        self.object.exit(already_exited).await
+        self.object.exit(already_exited, pending()).await
     }
 
     /// Has HCS report the exit to this handle from now on. Windows Server 2019
@@ -693,7 +694,7 @@ impl ComputeSystem {
         // SAFETY: both handles are open, the parameters are NUL-terminated,
         // a null security descriptor means the default, and `process`
         // receives the handle.
-        operation.run(|operation| unsafe {
+        let mut create = |operation| unsafe {
             ffi::HcsCreateProcess(
                 self.as_raw(),
                 parameters.as_ptr(),
@@ -701,18 +702,18 @@ impl ComputeSystem {
                 core::ptr::null(),
                 &mut process,
             )
-        })?;
+        };
+        operation.run(|operation| object::undisturbed(|| create(operation)))?;
         // SAFETY: HCS returned a new process handle the caller owns.
         Ok(unsafe { Process::from_raw(process) })
     }
 
     /// Opens the process `process_id` in the compute system, with all access.
     pub fn open_process(&self, process_id: u32) -> Result<Process> {
-        let mut process = core::ptr::null_mut();
         // SAFETY: the handle is open and `process` receives the handle.
-        check(unsafe {
-            ffi::HcsOpenProcess(self.as_raw(), process_id, GENERIC_ALL, &mut process)
-        }?)?;
+        let process = object::open(|process| unsafe {
+            ffi::HcsOpenProcess(self.as_raw(), process_id, GENERIC_ALL, process)
+        })?;
         // SAFETY: HCS returned a new process handle the caller owns.
         Ok(unsafe { Process::from_raw(process) })
     }

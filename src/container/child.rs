@@ -20,7 +20,8 @@ use winerror_rs::{Error, HResult, Result, codes};
 use super::stdin::ChildStdin;
 use super::system;
 use crate::computecore::{
-    ComputeSystem, PipeReader, Process, ProcessInfo, block_on, block_on_until, drop_on_pool, sleep,
+    ComputeSystem, GONE, PipeReader, Process, ProcessInfo, block_on, block_on_until, drop_on_pool,
+    sleep,
 };
 use crate::error::{from_document, invalid, io_error, unexpected};
 #[cfg(feature = "guest")]
@@ -225,7 +226,7 @@ impl Running {
         let asked = async {
             sleep(Duration::from_secs(1)).await;
             match self {
-                // HCS can lose the exit of a process, but it knows it then.
+                // If its container has stopped, that is an exit without a code.
                 Self::System(process, _) => Ok(!status(process).await?.exited),
                 #[cfg(feature = "guest")]
                 Self::Guest(_) => Ok(true),
@@ -481,10 +482,14 @@ impl Child {
     /// read.
     ///
     /// If its VM stops first, this fails, with `HCS_E_TERMINATED` for example.
-    /// It also fails if [`kill`](Self::kill) or [`signal`](Self::signal) found
-    /// that the process is gone, and HCS doesn't say within a second how it
-    /// ended. For the first process of a Linux container, there is
+    /// For the first process of a Linux container, there is
     /// [one more reason](super::LinuxContainer::start).
+    ///
+    /// Very rarely, Windows loses the exit of a process. This looks for that by
+    /// itself, and fails with `HCS_E_PROCESS_INFO_NOT_AVAILABLE` less than a minute
+    /// after the exit. If a Windows VM was paused at the moment when the process
+    /// ended, only [`kill`](Self::kill) and [`signal`](Self::signal) find out that it
+    /// is gone. They succeed, and this fails a second later.
     pub fn wait(&mut self) -> Result<ExitStatus> {
         block_on(self.wait_async())
     }
@@ -518,7 +523,9 @@ impl Child {
             #[cfg(feature = "guest")]
             Running::Guest(_) => return exit.await,
         };
-        // HCS can lose the exit of a process, but it may still be on its way.
+        // If a Windows VM is paused just when one of its processes ends, HCS never
+        // gets to know that. Only a signal finds out, since the VM's agent answers
+        // it. But the exit may also still be on its way.
         let lost = async {
             let error = self.gone.wait().await;
             self.overdue.get_or_init(in_a_second).wait().await;
@@ -633,15 +640,6 @@ fn ended(status: &ProcessStatus) -> Result<ExitStatus> {
     }
     Ok(ExitStatus::new(status.exit_code))
 }
-
-/// What HCS and the agents answer if the process has exited, or if its container
-/// or VM has stopped.
-const GONE: [HResult; 4] = [
-    codes::HCS_E_PROCESS_ALREADY_STOPPED,
-    codes::ERROR_NOT_FOUND,
-    codes::HCS_E_SYSTEM_ALREADY_STOPPED,
-    codes::HCS_E_SYSTEM_NOT_FOUND,
-];
 
 /// What HCS answers if it can't reach the process, which may be just ending. But
 /// it runs on while its container is shutting down, and while its VM is paused.

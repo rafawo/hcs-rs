@@ -195,6 +195,30 @@ fn exits_without_a_listener() {
     std::fs::remove_dir_all(&running.dir).unwrap();
 }
 
+/// Windows loses the exits of some commands that end at once, if many start at the
+/// same time, but not of those that the crate starts.
+#[test]
+fn reports_every_exit() {
+    let running = start("every-exit", |builder| builder);
+    let container = &running.container;
+    std::thread::scope(|scope| {
+        for code in 1..=12 {
+            scope.spawn(move || {
+                for _ in 0..50 {
+                    let command = container.command("cmd").raw_arg(&format!("/c exit {code}"));
+                    assert_eq!(command.status().unwrap().code(), code);
+                    let document = format!(r#"{{"CommandLine":"cmd /c exit {code}"}}"#);
+                    let (process, _) = container.system().create_process(&document).unwrap();
+                    let exit = process.wait_for_exit(Some(TIMEOUT)).unwrap();
+                    assert!(exit.contains(&format!(r#""ExitCode":{code},"#)), "{exit}");
+                }
+            });
+        }
+    });
+    running.container.close().unwrap();
+    std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
 /// The calls on a process that commands don't make, or only some of them.
 #[test]
 fn opens_a_process() {

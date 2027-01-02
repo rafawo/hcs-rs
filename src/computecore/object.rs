@@ -11,12 +11,18 @@
 
 use core::ffi::c_void;
 use core::mem::ManuallyDrop;
+use core::ptr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use windows_sys::Win32::Foundation::ERROR_VMCOMPUTE_TOO_MANY_NOTIFICATIONS;
 use windows_sys::Win32::System::HostComputeSystem::{HCS_EVENT_CALLBACK, HCS_EVENT_OPTIONS};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
+    THREAD_PRIORITY_IDLE, THREAD_PRIORITY_LOWEST, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::core::HRESULT;
-use winerror_rs::Result;
+use winerror_rs::{Error, Result};
 
 use super::event::{Event, EventOptions, Events, event_callback};
 use super::ffi::check;
@@ -31,6 +37,55 @@ pub(crate) struct Kind {
         *const c_void,
         HCS_EVENT_CALLBACK,
     ) -> Result<HRESULT>,
+}
+
+/// Makes a call that gives a handle, with a priority that lets no other thread
+/// overtake this one.
+///
+/// In such a call, computecore.dll signs up for the events, and then takes a note
+/// of that. If a process ends in between, another thread gets the news. Should that
+/// be faster than this one, it finds no note, and never signs off. When something
+/// gets the same place in the library later, it can't sign up. Then it can't be
+/// opened. If it is created, that succeeds, but HCS never reports its exit.
+pub(crate) fn undisturbed<T>(call: impl FnOnce() -> T) -> T {
+    struct Restore(i32);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            // SAFETY: the handle means this thread.
+            unsafe { SetThreadPriority(GetCurrentThread(), self.0) };
+        }
+    }
+
+    // SAFETY: as above.
+    let before = unsafe { GetThreadPriority(GetCurrentThread()) };
+    // Others are for real-time programs and the background mode. Windows may not
+    // take them back.
+    let common = matches!(
+        before,
+        THREAD_PRIORITY_IDLE | THREAD_PRIORITY_LOWEST..=THREAD_PRIORITY_HIGHEST
+    );
+    let _restore = common.then(|| {
+        // SAFETY: as above.
+        unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL) };
+        Restore(before)
+    });
+    call()
+}
+
+/// Opens something, [undisturbed]. If its place in the library is still taken by
+/// something that is long gone, the next try gets another one.
+pub(crate) fn open(
+    mut open: impl FnMut(&mut RawHcsHandle) -> Result<HRESULT>,
+) -> Result<RawHcsHandle> {
+    const TAKEN: HRESULT = ERROR_VMCOMPUTE_TOO_MANY_NOTIFICATIONS as HRESULT;
+    let mut handle = ptr::null_mut();
+    for _ in 1..20 {
+        match undisturbed(|| open(&mut handle))? {
+            TAKEN => {}
+            result => return check(result).map(|()| handle),
+        }
+    }
+    check(undisturbed(|| open(&mut handle))?).map(|()| handle)
 }
 
 /// An open handle, which closes with the last of those who use it.
@@ -135,9 +190,10 @@ impl Object {
     pub(crate) async fn exit(
         &self,
         already_exited: impl Future<Output = Result<Option<String>>>,
+        lost: impl Future<Output = Error>,
     ) -> Result<String> {
         let register = |options, context| self.handle.register(options, context);
-        self.events.exit(register, already_exited).await
+        self.events.exit(register, already_exited, lost).await
     }
 }
 
@@ -163,12 +219,47 @@ mod tests {
     use std::time::Duration;
 
     use windows_sys::Win32::System::HostComputeSystem::HcsEventProcessExited;
+    use winerror_rs::{HResult, codes};
 
     use super::super::event::tests::report;
     use super::*;
     use crate::sync::lock;
 
     const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_call_runs_with_a_high_priority() {
+        // SAFETY: the handle means this thread.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        for before in [THREAD_PRIORITY_IDLE, 2, 0] {
+            // SAFETY: as above.
+            assert_ne!(unsafe { SetThreadPriority(GetCurrentThread(), before) }, 0);
+            assert_eq!(undisturbed(priority), THREAD_PRIORITY_TIME_CRITICAL);
+            assert_eq!(priority(), before);
+        }
+    }
+
+    #[test]
+    fn opening_tries_again_if_the_place_is_taken() {
+        let taken = HResult(0xC037_0104_u32 as i32);
+        // Fails with `code` before the try with number `last`.
+        let open = |last: usize, code: HResult| {
+            let mut tries = 0;
+            let result = open(|handle| {
+                tries += 1;
+                *handle = ptr::without_provenance_mut(tries);
+                Ok(if tries == last { 0 } else { code.0 })
+            });
+            (
+                result.map(|handle| handle.addr()).map_err(|e| e.code()),
+                tries,
+            )
+        };
+        assert_eq!(open(1, taken), (Ok(1), 1));
+        assert_eq!(open(20, taken), (Ok(20), 20));
+        assert_eq!(open(21, taken), (Err(taken), 20));
+        assert_eq!(open(2, codes::E_FAIL), (Err(codes::E_FAIL), 1));
+    }
 
     /// What the handles of these tests point to.
     struct Fake {

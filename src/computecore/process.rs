@@ -8,11 +8,11 @@
 
 //! Processes running in a compute system.
 
-use core::fmt;
-use std::time::Duration;
+use core::{fmt, iter};
+use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::HostComputeSystem::*;
-use winerror_rs::Result;
+use winerror_rs::{Error, HResult, Result, codes};
 
 use super::event::{Event, EventOptions, already_exited, waited};
 use super::ffi::{self, LocalString, WideArg, check_with_document, timeout_ms};
@@ -20,6 +20,7 @@ use super::future::{call_on, start_on};
 use super::object::{Kind, Object};
 use super::operation::{Operation, ProcessInfo};
 use super::system::options_call;
+use super::timer::sleep;
 use crate::handle::{Borrowed, RawHcsHandle};
 
 /// A process in a compute system, from [`ComputeSystem::create_process`]
@@ -182,12 +183,39 @@ impl Process {
     /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
     /// document. It fails with `HCS_E_OPERATION_TIMEOUT` if the timeout passes
     /// first. Added in Windows Server 2022.
+    ///
+    /// Very rarely, Windows loses the exit of a process, and would let this wait
+    /// forever. So every now and then, half a minute apart at most, this asks
+    /// whether the process is still there. It fails with
+    /// `HCS_E_PROCESS_INFO_NOT_AVAILABLE` if it is gone, and 10 seconds later there
+    /// is still no exit.
     pub fn wait_for_exit(&self, timeout: Option<Duration>) -> Result<String> {
+        let end = timeout.and_then(|timeout| Instant::now().checked_add(timeout));
+        // `None` if `time` passed without an exit, and there is more time.
+        let wait = |time: Duration| {
+            let left = end.map(|end| end.saturating_duration_since(Instant::now()));
+            let left = left.unwrap_or(Duration::MAX);
+            let result = self.wait_once(time.min(left));
+            let passed = |error: &Error| error.code() == codes::HCS_E_OPERATION_TIMEOUT;
+            (time >= left || !result.as_ref().is_err_and(passed)).then_some(result)
+        };
+        for pause in pauses() {
+            if let Some(result) = wait(pause) {
+                return result;
+            }
+            if is_gone(&self.info()) {
+                break;
+            }
+        }
+        wait(DELIVERY).unwrap_or_else(|| Err(lost()))
+    }
+
+    fn wait_once(&self, limit: Duration) -> Result<String> {
         let mut document = LocalString::new();
         // SAFETY: the handle is open and `document` receives a string HCS
         // allocates.
         let hresult = unsafe {
-            ffi::HcsWaitForProcessExit(self.as_raw(), timeout_ms(timeout), &mut document.0)
+            ffi::HcsWaitForProcessExit(self.as_raw(), timeout_ms(Some(limit)), &mut document.0)
         }?;
         waited(check_with_document(hresult, &document))
     }
@@ -195,22 +223,35 @@ impl Process {
     /// Resolves when the process exits, to its
     /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)
     /// document. Works on every supported Windows. Any number of tasks can
-    /// wait, before or after the exit.
+    /// wait, before or after the exit. If Windows loses the exit, this fails as
+    /// [`wait_for_exit`](Self::wait_for_exit) does.
     ///
     /// To also use [`set_callback`](Self::set_callback) with options, call
     /// that first.
     pub async fn wait_for_exit_async(&self) -> Result<String> {
         let already_exited = async {
-            let ended = self.wait_for_exit(Some(Duration::ZERO));
+            let ended = self.wait_once(Duration::ZERO);
             already_exited(ended, self.properties_async(None), r#""Exited":true"#).await
         };
-        self.object.exit(already_exited).await
+        let lost = async {
+            for pause in pauses() {
+                sleep(pause).await;
+                if is_gone(&self.info_async().await) {
+                    break;
+                }
+            }
+            sleep(DELIVERY).await;
+            lost()
+        };
+        self.object.exit(already_exited, lost).await
     }
 
     /// Calls `callback` for the process's events, such as
     /// [`ProcessExited`](super::EventKind::ProcessExited), until the handle
     /// is closed. An exit that already happened is reported too, if need be
-    /// before this returns.
+    /// before this returns. Very rarely, Windows loses an exit. Only the functions
+    /// that [wait for it](Self::wait_for_exit_async) notice that, and they work
+    /// with a callback too.
     ///
     /// Calls come from HCS threads, one at a time. A panic in the callback is
     /// caught and ignored. HCS allows one callback per handle.
@@ -278,6 +319,38 @@ impl Process {
     pub unsafe fn borrow_raw<'a>(handle: RawHcsHandle) -> Borrowed<'a, Self> {
         Borrowed::new(Self::from_handle(handle, false))
     }
+}
+
+/// How long to wait for the exit of a process, again and again, before asking
+/// whether it is still there.
+fn pauses() -> impl Iterator<Item = Duration> {
+    let next = |pause: &Duration| Some((*pause * 2).min(Duration::from_secs(30)));
+    iter::successors(Some(Duration::from_secs(1)), next)
+}
+
+/// How long the exit of a process that is gone may still be on its way.
+const DELIVERY: Duration = Duration::from_secs(10);
+
+/// Whether HCS knows nothing of the process any more. Other errors don't say that:
+/// if its VM is paused, for example, the process is still there.
+fn is_gone(info: &Result<ProcessInfo>) -> bool {
+    info.as_ref()
+        .is_err_and(|error| GONE.contains(&error.code()))
+}
+
+/// What HCS and the agents answer if the process has exited, or if its container
+/// or VM has stopped.
+pub(crate) const GONE: [HResult; 4] = [
+    codes::HCS_E_PROCESS_ALREADY_STOPPED,
+    codes::ERROR_NOT_FOUND,
+    codes::HCS_E_SYSTEM_ALREADY_STOPPED,
+    codes::HCS_E_SYSTEM_NOT_FOUND,
+];
+
+/// The error of waiting for an exit that Windows lost.
+fn lost() -> Error {
+    let error = Error::new(codes::HCS_E_PROCESS_INFO_NOT_AVAILABLE);
+    error.context("the process is gone, but HCS didn't say how it ended")
 }
 
 /// The `ProcessModifyRequest` that ends a process's standard input.
