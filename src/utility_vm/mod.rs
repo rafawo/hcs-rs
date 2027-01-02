@@ -57,6 +57,13 @@
 //! [`UtilityVm`] stop the VM all the same. For anything else,
 //! [open](ComputeSystem::open) the VM by its ID. No handle leads to the
 //! containers in it any more, or to their processes.
+//!
+//! The new service doesn't connect to the agents in these VMs, so commands fail
+//! with `ERROR_NOT_SUPPORTED`. A Linux VM even crashes as soon as a process ends
+//! that was started through HCS, as Microsoft's agent for Linux can't report it
+//! to anybody. A connection of this program's
+//! [own](UtilityVmBuilder::external_guest_connection) stays open, so neither
+//! happens there.
 
 mod attach;
 #[cfg(feature = "confidential")]
@@ -123,11 +130,7 @@ const SCSI_CONTROLLER: &str = SCSI_CONTROLLERS[0];
 
 /// Finding that there is no serial port takes the kernel a while.
 const NO_SERIAL_PORT: &str = "8250_core.nr_uarts=0";
-const SERIAL_PORT: &str = if cfg!(target_arch = "aarch64") {
-    "console=ttyAMA0,115200"
-} else {
-    "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200"
-};
+const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 console=ttyS0,115200";
 
 /// A kernel that also has sockets for other hypervisors built in would use
 /// those, and the agent couldn't reach the host.
@@ -214,8 +217,7 @@ impl UtilityVmBuilder {
 
     /// Connects the VM's serial port to the named pipe `pipe`, such as
     /// `\\.\pipe\vm-console`, for its boot messages. The VM creates the
-    /// pipe when it starts; connect to it then. **Not tested** with a Linux VM
-    /// on Arm64.
+    /// pipe when it starts; connect to it then.
     pub fn console_pipe(mut self, pipe: &str) -> Self {
         let port = ComPort {
             named_pipe: pipe.to_owned(),
@@ -239,8 +241,8 @@ impl UtilityVmBuilder {
     ///
     /// A layer that is larger than `max_bytes`, or that finds no free device,
     /// is a SCSI disk as before. `max_bytes` must be a multiple of 4096. hcsshim
-    /// uses 64 devices of 4 GiB, and none on Arm64. The kernel needs the drivers
-    /// for them (`CONFIG_ACPI_NFIT` and `CONFIG_BLK_DEV_PMEM`).
+    /// uses 64 devices of 4 GiB. The kernel needs the drivers for them
+    /// (`CONFIG_ACPI_NFIT` and `CONFIG_BLK_DEV_PMEM`).
     pub fn virtual_pmem(mut self, count: u8, max_bytes: u64) -> Self {
         self.machine.devices.virtual_pmem = Some(VirtualPMemController {
             maximum_count: count,
@@ -269,9 +271,8 @@ impl UtilityVmBuilder {
     /// [`GuestConnection`](crate::guest::GuestConnection) can.
     ///
     /// What [`UtilityVm::disk`] and the methods like it need from the agent
-    /// also goes through the connection, the last one that was accepted. So
-    /// keep that open until everything is detached. Without it, they fail
-    /// before they attach anything. Only a disk that is
+    /// also goes through the connection, the last one that was accepted.
+    /// Without one, they fail before they attach anything. Only a disk that is
     /// [`unmounted`](DiskBuilder::unmounted) doesn't need it, and in a Windows
     /// VM a PCI device, or a share without a
     /// [`guest_path`](ShareBuilder::guest_path).
@@ -537,7 +538,17 @@ impl Drop for Machine {
 /// [`LinuxContainerBuilder::create_in`](crate::container::LinuxContainerBuilder::create_in).
 /// It stops when it and every container in it is dropped, which waits until
 /// its files are free, or at once with [`close`](Self::close).
+///
+/// It also stops when this program ends, or is killed. For a VM that runs on,
+/// use [`ComputeSystem::create`] with a [document] of your own. A program that is
+/// killed can't take the VM out of the access lists of its files. A list has
+/// room for about 1,600 VMs, and no other VM can use the file then. So give new
+/// VMs the IDs of old ones, or call [`revoke_vm_access`] for those that are gone.
+///
+/// [document]: ComputeSystem#closing-the-last-handle
+/// [`revoke_vm_access`]: crate::computecore::revoke_vm_access
 #[derive(Debug)]
+#[must_use = "dropping it stops the VM"]
 pub struct UtilityVm {
     pub(crate) machine: Arc<Machine>,
 }
@@ -611,8 +622,9 @@ impl UtilityVm {
         }
     }
 
-    /// Describes a Linux VM, which needs Windows Server 2022 or newer. No
-    /// other compute system can have the same `id` at the same time.
+    /// Describes a Linux VM, which needs Windows Server 2022 or newer on
+    /// x86_64. Hyper-V can't boot a Linux kernel directly on Arm64. No other
+    /// compute system can have the same `id` at the same time.
     ///
     /// `kernel` is a Linux kernel with the Hyper-V drivers built in, such as
     /// WSL 2's. `initrd` is the VM's file system, loaded into memory: any
@@ -677,7 +689,12 @@ impl UtilityVm {
         &self.machine.id
     }
 
-    /// The compute system, for calls this type doesn't have.
+    /// The compute system, for calls this type doesn't have. To be told what
+    /// happens to the VM, such as a crash of its Windows, [open] it once more by its
+    /// ID, [set a callback] there, and keep that handle.
+    ///
+    /// [open]: ComputeSystem::open
+    /// [set a callback]: ComputeSystem::set_callback
     pub fn system(&self) -> &ComputeSystem {
         &self.machine.system
     }

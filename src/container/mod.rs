@@ -210,10 +210,10 @@ impl ContainerBuilder {
     /// [`Namespace`](crate::computenetwork::Namespace).
     ///
     /// Without it, the container has no network. It then gets an empty namespace
-    /// of its own, which is deleted when the container is closed. For a
-    /// container without any, Windows keeps a network compartment until it
-    /// restarts, and can't create more containers after 4,095 of them. So does
-    /// the Windows in a VM.
+    /// of its own, which is deleted when the container is closed, and stays if the
+    /// program is killed. For a container without any, Windows keeps a network
+    /// compartment until it restarts, and can't create more containers after 4,095
+    /// of them. So does the Windows in a VM.
     pub fn network_namespace(mut self, id: Guid) -> Self {
         self.container.networking.namespace = id.to_string();
         self
@@ -459,7 +459,13 @@ enum Root {
 /// thread waits for that, so async code should call
 /// [`close_async`](Self::close_async) before. What the container changed stays
 /// in the sandbox's VHD.
+///
+/// It also stops when this program ends, or is killed. For a container that runs
+/// on, use [`ComputeSystem::create`] with a [document] of your own.
+///
+/// [document]: ComputeSystem#closing-the-last-handle
 #[derive(Debug)]
+#[must_use = "dropping it stops the container"]
 pub struct Container {
     id: String,
     /// `None` once closed. Another thread may still wait for HCS's answer to
@@ -499,12 +505,13 @@ impl Container {
         };
         let creating = to_the_end(async move {
             let system = ComputeSystem::create_async(&container.id, &document).await;
-            let created = system.map(|system| {
-                container.system = Some(Arc::new(system));
-                if let Some(Root::Vm(resources)) = &mut container.root {
-                    resources.container_created(&container.id);
+            if let Some(Root::Vm(resources)) = &mut container.root {
+                match &system {
+                    Ok(_) => resources.container_created(&container.id),
+                    Err(error) => resources.container_failed(&container.id, error),
                 }
-            });
+            }
+            let created = system.map(|system| container.system = Some(Arc::new(system)));
             (container, created)
         });
         let (container, created) = creating.await;
@@ -528,7 +535,9 @@ impl Container {
         &self.id
     }
 
-    /// The compute system, for calls this type doesn't have.
+    /// The compute system, for calls this type doesn't have. For a
+    /// [callback](ComputeSystem::set_callback) of your own,
+    /// [open](ComputeSystem::open) it once more by its ID, and keep that handle.
     pub fn system(&self) -> &ComputeSystem {
         self.shared_system()
     }

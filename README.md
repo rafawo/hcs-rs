@@ -104,8 +104,8 @@ Awaiting calls needs neither `async` nor `tokio`: what HCS answers later, such a
 
 ## Good to know
 
-- **Handles** close on drop. Each handle type can also give up its handle (`into_raw`), take over one (`from_raw`), lend it (`as_raw`), or be a `Borrowed` view of a handle that someone else owns (`borrow_raw`).
-- **Errors** are [`hcs_rs::Error`](https://docs.rs/winerror-rs), with the `HRESULT`, its message, and the document in which HCS or HCN says what was wrong.
+- **Handles** close on drop. Those of HCS, HCN and device hosts can also be given up (`into_raw`), taken over (`from_raw`), lent (`as_raw`), or be `Borrowed` views of handles that someone else owns (`borrow_raw`).
+- **Errors** are [`hcs_rs::Error`](https://docs.rs/winerror-rs), with the `HRESULT`, its message, and the document in which HCS or HCN says what was wrong. `{error}` prints the message, and `{error:#}` all of it.
 - **The DLLs** are loaded at run time, so a program that uses hcs-rs starts on any Windows. A function that the running Windows doesn't have fails with `ERROR_PROC_NOT_FOUND`.
 - **What the crate picks** for you, such as the place of a disk in a VM or the ID of a volume, you can choose instead.
 - **Rights:** nearly every call needs an administrator, or a member of the Hyper-V Administrators group for what only concerns VMs.
@@ -125,7 +125,7 @@ A few features need hardware, a Windows version or a domain that CI doesn't have
 - CPU groups (`CpuGroup`), and changing the processor limits of a running VM.
 - PCI devices in VMs (`UtilityVm::assign_device`).
 - Confidential VMs (`utility_vm::confidential`) with their encrypted disks (`DiskBuilder::encrypted`), and the dm-verity hashes that `LinuxLayerImport` adds to layers for them. A test compares the hashes with those of hcsshim.
-- Physical disks of the host in a VM (`DiskBuilder::configure`), and the console of a Linux VM on Arm64 (`UtilityVmBuilder::console_pipe`).
+- Physical disks of the host in a VM, and disks that a driver on the host makes (`DiskBuilder::configure`).
 - Cancelling a live migration (`UtilityVm::cancel_migration`), which Windows Server 2025 can't do yet, and moving a Windows VM.
 - Block, merged and verified CimFS images (`cimfs::BlockImage`).
 - Logging on with the service account of a container (`ContainerBuilder::credential_spec`).
@@ -140,7 +140,7 @@ These wrap functions of Windows that no test calls:
 - `computestorage::setup_base_os_volume`, `export_legacy_writable_layer` and `initialize_legacy_writable_layer`.
 - For emulated devices: `deliver_guest_interrupt`, MMIO ranges backed by a section, and device hosts in another process (`initialize_for_proxy`, `proxy_device_host`).
 
-[docs/ARCHITECTURE.md](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md) says how the crate is built and tested.
+[docs/ARCHITECTURE.md](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md) says how the crate is built and tested, and [what hcsshim has besides](https://github.com/rafawo/hcs-rs/blob/master/docs/ARCHITECTURE.md#not-there).
 
 ## Status
 
@@ -224,7 +224,7 @@ Images and layers:
 - New feature `pull`: pulls Windows and Linux images from registries, with their configuration, and checks what is in their layers against the images' digests. The feature `dkreg` does the same without a TLS library, for programs that bring their own.
 - New feature `storage`: sets up base images, and the disks that containers and VMs write to.
 - New feature `cimfs`: writes and mounts CimFS images, and keeps Windows layers in them. Images in one file, merged images and verified ones aren't tested.
-- New feature `images`: reads, applies and captures WIM files, and installs one as a utility VM's image.
+- New feature `images`: reads, applies and captures WIM files, names the images in them, and installs one as a utility VM's image.
 
 Project:
 

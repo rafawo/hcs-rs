@@ -123,9 +123,10 @@ pub struct PulledImage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PulledLinuxImage {
-    /// The disks to stack for a container, the base layer's first. They can be
-    /// fewer than the image's layers: no disk is there twice, as overlayfs
-    /// refuses that, and none is there that a layer above it hides completely.
+    /// The disks to stack for a container, from the topmost layer's down to the
+    /// base layer's. They can be fewer than the image's layers: no disk is there
+    /// twice, as overlayfs refuses that, and none is there that a layer above it
+    /// hides completely.
     pub disks: Vec<PathBuf>,
     /// The image in the registry: its digest, manifest and layers.
     pub image: Image,
@@ -136,9 +137,10 @@ pub struct PulledLinuxImage {
     pub config: Value,
 }
 
-type Progress<'a> = dyn FnMut(&Layer, u64) -> ControlFlow<()> + 'a;
+type Progress<'a> = dyn FnMut(&Layer, u64) -> ControlFlow<()> + Send + 'a;
 
 /// Options of [`LayerStore::pull_with`] and [`pull_linux_with`].
+#[must_use = "options do nothing until they are used"]
 pub struct PullOptions<'a> {
     keep_downloads: bool,
     progress: Box<Progress<'a>>,
@@ -172,7 +174,10 @@ impl<'a> PullOptions<'a> {
     /// [`cancel_on`](Pull::cancel_on) to stop it, which fails with the same code.
     /// After a Windows layer was read to its end, Windows still has to set it up,
     /// which isn't reported.
-    pub fn progress(mut self, progress: impl FnMut(&Layer, u64) -> ControlFlow<()> + 'a) -> Self {
+    pub fn progress(
+        mut self,
+        progress: impl FnMut(&Layer, u64) -> ControlFlow<()> + Send + 'a,
+    ) -> Self {
         self.progress = Box::new(progress);
         self
     }
@@ -385,7 +390,7 @@ fn disk_of(layer: &Layer, folder: &Path, import: &LinuxLayerImport) -> PathBuf {
     folder.join(import.disk_name(&layer.diff_id().hex()))
 }
 
-/// Puts `disk` on top of `disks`.
+/// Puts `disk` on top of `disks`, which begin with the topmost.
 fn stack(disks: &mut Vec<PathBuf>, disk: PathBuf, hides_layers_below: bool) {
     if hides_layers_below {
         disks.clear();
@@ -393,7 +398,7 @@ fn stack(disks: &mut Vec<PathBuf>, disk: PathBuf, hides_layers_below: bool) {
     // An image can have a layer twice, such as an empty one. The upper one has
     // all that the lower one has.
     disks.retain(|other| *other != disk);
-    disks.push(disk);
+    disks.insert(0, disk);
 }
 
 /// Writes the layer in `archive` to `disk`, which only shows up once it is
@@ -658,9 +663,9 @@ mod tests {
         };
         let layers = [("base", false), ("empty", false), ("app", false)];
         let twice = [&layers[..], &[("empty", false)]].concat();
-        assert_eq!(stacked(&twice), ["base", "app", "empty"].map(PathBuf::from));
+        assert_eq!(stacked(&twice), ["empty", "app", "base"].map(PathBuf::from));
         let hidden = [&layers[..], &[("new", true), ("top", false)]].concat();
-        assert_eq!(stacked(&hidden), ["new", "top"].map(PathBuf::from));
+        assert_eq!(stacked(&hidden), ["top", "new"].map(PathBuf::from));
     }
 
     #[test]

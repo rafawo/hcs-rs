@@ -16,7 +16,7 @@ use std::sync::Mutex;
 
 use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, REVOKE_ACCESS};
 use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, GetAce};
-use winerror_rs::Result;
+use winerror_rs::{Result, codes};
 use winutils_rs::mem::LocalMem;
 
 use super::sharing::normalize;
@@ -56,7 +56,17 @@ impl Access {
         let key = (vm.to_owned(), normalize(&path));
         let mut grants = lock(&GRANTS);
         let before = sids(&path)?;
-        grant_vm_access(vm, &path)?;
+        grant_vm_access(vm, &path).map_err(|error| {
+            // Windows doesn't say either that there is no room for another entry.
+            let why = match error.code() {
+                codes::E_INVALIDARG => ", whose access list may be full",
+                _ => "",
+            };
+            error.context(format_args!(
+                "could not let the VM open {}{why}",
+                path.display()
+            ))
+        })?;
         let mut added = sids(&path)?;
         added.retain(|sid| sid.starts_with("S-1-5-83-1-") && !before.contains(sid));
         let grant = grants.entry(key.clone()).or_default();

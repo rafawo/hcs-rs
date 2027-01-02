@@ -13,7 +13,7 @@ use std::collections::BTreeSet;
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
-use super::{Key, Resources, in_guest};
+use super::{Key, Resources, Undo, in_guest};
 use crate::Guid;
 use crate::computecore::run_blocking;
 use crate::computenetwork::{Endpoint, Namespace};
@@ -38,14 +38,17 @@ impl Resources {
         if self.start_sharing(&key).await? {
             self.add_network(&id, None, &[]).await?;
         }
-        match self.machine.guest {
-            Guest::Windows => self.shared_path(&key),
-            Guest::Linux => self.machine.sharing.take_path(&key).ok_or_else(|| {
-                invalid(format!(
-                    "another container got the adapters for {key}, which only one in a Linux VM can"
-                ))
-            }),
+        if self.machine.guest == Guest::Windows {
+            return self.shared_path(&key);
         }
+        let id = self.machine.sharing.take_path(&key).ok_or_else(|| {
+            invalid(format!(
+                "another container got the adapters for {key}, which only one in a Linux VM can"
+            ))
+        })?;
+        // Unless the container is created.
+        self.current().undo.push(Undo::Namespace(key, id.clone()));
+        Ok(id)
     }
 
     /// Adds a namespace as [`network`](Self::network) does, for the caller, who

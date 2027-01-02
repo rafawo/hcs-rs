@@ -520,6 +520,7 @@ fn detach_filter(volume: &Path, layers: &LayerData) -> Result<()> {
 /// with virtdisk-rs and `AttachFlags::PERMANENT_LIFETIME`, and use the functions
 /// of [`computestorage`] on it.
 #[derive(Debug)]
+#[must_use = "dropping it unmounts the sandbox"]
 pub struct MountedSandbox {
     vhd: Option<VirtualDisk>,
     path: PathBuf,

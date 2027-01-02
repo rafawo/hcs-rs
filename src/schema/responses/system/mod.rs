@@ -31,6 +31,9 @@ pub enum State {
     Stopped,
     /// It is the template of clones.
     SavedAsTemplate,
+    /// It is prepared for a live migration that isn't finished. Not in Microsoft's
+    /// reference.
+    Migrating,
     /// HCS doesn't know.
     Unknown,
     /// A name that this version of the crate doesn't know.
@@ -500,7 +503,8 @@ pub struct ProcessStatus {
     #[serde(rename = "ExitCode")]
     pub exit_code: u32,
 
-    /// The `HRESULT` of waiting for it.
+    /// The `HRESULT` of waiting for it. 0x80070490 (`ERROR_NOT_FOUND`) means
+    /// that HCS doesn't know the exit code.
     #[serde(rename = "LastWaitResult")]
     pub last_wait_result: i32,
 }

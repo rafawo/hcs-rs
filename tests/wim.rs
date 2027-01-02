@@ -46,7 +46,19 @@ fn captures_and_applies_images() {
     std::fs::write(source.join("second.txt"), "2").unwrap();
     let wim = WimFile::append(&path).unwrap();
     wim.capture(&source).unwrap();
-    wim.close().unwrap();
+    let old = "<IMAGE><NAME>Old</NAME><DESCRIPTION>Gone</DESCRIPTION></IMAGE>";
+    wim.set_image_information(2, old).unwrap();
+    // Any thread can do the rest.
+    let named = "<IMAGE><NAME>Küche &amp; 😀</NAME></IMAGE>";
+    let describes = std::thread::spawn(move || {
+        wim.set_image_information(2, named).unwrap();
+        let error = wim.set_image_information(3, named).unwrap_err();
+        assert!(error.detail().unwrap().contains("image 3"), "{error:?}");
+        let error = wim.set_image_information(1, "<IMAGE>").unwrap_err();
+        println!("{error:?}");
+        wim.close().unwrap();
+    });
+    describes.join().unwrap();
 
     let wim = WimFile::open(&path).unwrap();
     wim.set_temporary_folder(&dir).unwrap();
@@ -54,7 +66,11 @@ fn captures_and_applies_images() {
     let information = wim.information().unwrap();
     println!("{information}");
     assert!(information.starts_with("<WIM>"));
-    assert!(wim.image_information(2).unwrap().contains("INDEX=\"2\""));
+    let second = wim.image_information(2).unwrap();
+    assert!(second.contains("INDEX=\"2\""));
+    assert!(second.contains("<NAME>Küche &amp; 😀</NAME>") && !second.contains("Gone"));
+    assert!(second.contains("<FILECOUNT>"));
+    assert!(wim.set_image_information(2, named).is_err());
 
     let target = dir.join(r"new\target");
     let mut reports = Vec::new();

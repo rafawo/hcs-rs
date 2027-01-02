@@ -192,6 +192,13 @@ impl Sharing {
         lock(&self.0).get_mut(key)?.path.take()
     }
 
+    /// Lets others take the path again.
+    pub(super) fn give_path(&self, key: &Key, path: String) {
+        if let Some(shared) = lock(&self.0).get_mut(key) {
+            shared.path = Some(path);
+        }
+    }
+
     /// Counts a user of `key` less. The last one gets what removes it from
     /// the VM, and has to call [`removed`](Self::removed) after that.
     pub(super) fn stop_using(&self, key: &Key) -> Option<Vec<Undo>> {

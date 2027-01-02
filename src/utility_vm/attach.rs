@@ -131,9 +131,10 @@ impl AttachedDevice {
 
     /// Detaches it, or leaves that to the containers that use it.
     ///
-    /// This fails if the guest can't let go of it, such as of a disk with a
-    /// file that a program has open. It stays attached then, and can be
-    /// detached later.
+    /// This fails while a program in the VM has a file of it open. It stays
+    /// attached then, and can be detached once the program has ended. Only the
+    /// disks of a Windows VM go even so, and the program can't use its file any
+    /// more.
     pub fn detach(&mut self) -> Result<()> {
         block_on(self.detach_async())
     }
@@ -218,9 +219,13 @@ impl DiskBuilder<'_> {
     /// Changes what HCS gets for the disk, for what the other methods don't
     /// cover, such as how the host caches it.
     ///
-    /// A physical disk of the host has the type
-    /// [`PassThru`](crate::schema::virtual_machines::resources::storage::AttachmentType::PassThru)
-    /// and a path such as `\\.\PHYSICALDRIVE2`. **Not tested.**
+    /// A physical disk of the host has the type [`PassThru`] and a path such as
+    /// `\\.\PHYSICALDRIVE2`. A disk that a driver on the host makes has the type
+    /// [`ExtensibleVirtualDisk`], and the path and the kind that the driver goes
+    /// by. Both are **not tested.**
+    ///
+    /// [`PassThru`]: crate::schema::virtual_machines::resources::storage::AttachmentType::PassThru
+    /// [`ExtensibleVirtualDisk`]: crate::schema::virtual_machines::resources::storage::AttachmentType::ExtensibleVirtualDisk
     pub fn configure(mut self, change: impl FnOnce(&mut Attachment)) -> Self {
         change(&mut self.options.attachment);
         self

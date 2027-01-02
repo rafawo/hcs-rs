@@ -626,7 +626,7 @@ impl PipeWriter {
     /// For half of a [`NamedPipeStream`] or an [`HvSocketStream`], this is
     /// their `close_write`. A named pipe needs message mode for it, and
     /// otherwise this fails with [`Unsupported`](io::ErrorKind::Unsupported). For a
-    /// connection to a VM, read what `HvSocketStream::close_write` says first.
+    /// Hyper-V socket, read what `HvSocketStream::close_write` says first.
     ///
     /// [`NamedPipeStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.NamedPipeStream.html
     /// [`HvSocketStream`]: https://docs.rs/hcs-rs/latest/hcs_rs/sockets/struct.HvSocketStream.html

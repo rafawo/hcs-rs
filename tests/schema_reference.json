@@ -241,7 +241,7 @@
   "ShutdownType": {"Shutdown": "@2.5", "Hibernate": "@2.5", "Reboot": "@2.5"},
   "SignalProcessOptions": {"Signal": "ProcessSignal @2.1"},
   "StartOptions": {"DestinationMigrationOptions": "MigrationStartOptions @extra"},
-  "State": {"Created": "@2.1", "Running": "@2.1", "Paused": "@2.1", "Stopped": "@2.1", "SavedAsTemplate": "@2.1", "Unknown": "@2.1"},
+  "State": {"Created": "@2.1", "Running": "@2.1", "Paused": "@2.1", "Stopped": "@2.1", "SavedAsTemplate": "@2.1", "Migrating": "@extra", "Unknown": "@2.1"},
   "StateOverride": {"Default": "@2.4", "Disabled": "@2.4", "Enabled": "@2.4"},
   "Statistics": {"Timestamp": "DateTime @2.1", "ContainerStartTime": "DateTime @2.1", "Uptime100ns": "uint64 @2.1", "Processor": "ProcessorStats @2.1", "Memory": "MemoryStats @2.1", "Storage": "StorageStats @2.1"},
   "StdHandle": {"StdIn": "@2.0", "StdOut": "@2.0", "StdErr": "@2.0", "All": "@2.1"},

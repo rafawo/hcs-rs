@@ -17,6 +17,7 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle};
 use std::pin::pin;
 use std::ptr::{null, null_mut};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Waker};
 use std::time::{Duration, Instant};
 
@@ -477,8 +478,16 @@ fn loopback() -> HvSocketAddr {
     HvSocketAddr::new(vm_id::LOOPBACK, Guid::new().unwrap())
 }
 
+/// Tests that close only half of a Hyper-V socket take turns: several at the same
+/// time can freeze Windows Server 2022.
+fn alone() -> MutexGuard<'static, ()> {
+    static ONLY: Mutex<()> = Mutex::new(());
+    ONLY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[test]
 fn hyper_v_socket_loopback() {
+    let _alone = alone();
     let addr = loopback();
     let mut listener = HvSocketListener::bind(addr).unwrap();
     let error = listener
@@ -508,6 +517,7 @@ fn hyper_v_socket_loopback() {
 /// gone.
 #[test]
 fn hyper_v_socket_half_that_finishes_loses_nothing() {
+    let _alone = alone();
     for len in [10_000, 1_000_000] {
         let addr = loopback();
         let mut listener = HvSocketListener::bind(addr).unwrap();
@@ -538,6 +548,7 @@ fn hyper_v_socket_half_reads_on_after_the_other_finished() {
         /// What came first has filled everything by then.
         Late,
     }
+    let _alone = alone();
     for when in [Reader::Waits, Reader::Follows, Reader::Late] {
         let addr = loopback();
         let mut listener = HvSocketListener::bind(addr).unwrap();
@@ -612,6 +623,7 @@ fn hyper_v_socket_that_reads_no_more_loses_nothing() {
             drop(reader);
         }),
     ];
+    let _alone = alone();
     let len = 60_000;
     for (how, end) in ends {
         for read in [Read::Nothing, Read::Waiting, Read::Unread] {
@@ -694,7 +706,7 @@ mod asynchronous {
     use std::pin::pin;
     use std::task::{Context, Waker};
 
-    use super::{TIMEOUT, large, loopback, pipe_path, runtime};
+    use super::{TIMEOUT, alone, large, loopback, pipe_path, runtime};
     use hcs_rs::sockets::{
         HvSocketListener, HvSocketStream, NamedPipeListener, NamedPipeOptions, NamedPipeStream,
     };
@@ -778,6 +790,7 @@ mod asynchronous {
     fn hyper_v_socket_with_futures_io() {
         use futures_util::io::{AsyncReadExt, AsyncWriteExt};
 
+        let _alone = alone();
         let addr = loopback();
         let mut listener = HvSocketListener::bind(addr).unwrap();
         runtime().block_on(async {

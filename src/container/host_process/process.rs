@@ -548,7 +548,7 @@ impl HostChild {
                 format!("could not start in {}", self.directory),
             ));
         }
-        Ok(Some(ExitStatus::new(code)))
+        Ok(Some(code.into()))
     }
 
     /// Waits for the process to exit. As in the standard library, this first

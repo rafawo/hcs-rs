@@ -23,7 +23,8 @@ use crate::schema::layer_management::LayerData;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
 use crate::schema::virtual_machines::resources::storage::{
-    Attachment, Scsi, VirtualPMemController, VirtualPMemDevice, VirtualPMemImageFormat,
+    Attachment, AttachmentType, Scsi, VirtualPMemController, VirtualPMemDevice,
+    VirtualPMemImageFormat,
 };
 use crate::storage::Sandbox;
 use crate::utility_vm::{Guest, SCSI_CONTROLLERS};
@@ -272,7 +273,10 @@ impl Resources {
             Err(_) if options.unmounted => false,
             result => result.map(|()| true)?,
         };
-        self.grant_access(options.path()).await?;
+        // The path of a driver's disk isn't one of a file.
+        if options.attachment.attachment_type != AttachmentType::ExtensibleVirtualDisk {
+            self.grant_access(options.path()).await?;
+        }
         let resource = slot.resource_path();
         let attachment = to_value(&options.attachment);
         let add = on_host(ModifyRequestType::Add, &resource, attachment);
@@ -314,6 +318,12 @@ impl Resources {
                 return Err(invalid("a Windows guest mounts disks of controller 0 only"));
             }
             options.controller = Some(0);
+            if self.machine.confidential && options.attachment.read_only {
+                return Err(invalid(
+                    "a confidential Windows VM can't mount a disk that it only reads: attach it \
+                     with `unmounted`",
+                ));
+            }
         }
         let slot = self.take_slot(&options)?;
         let read_only = options.attachment.read_only;
@@ -348,8 +358,17 @@ impl Resources {
                 (settings, removal)
             }
         };
-        self.add_in_guest(ModifyResourceType::MappedVirtualDisk, settings, removal)
-            .await?;
+        let removed = ModifyResourceType::MappedVirtualDisk;
+        let added = match self.machine.guest {
+            // It lets go of the disk as of any other, but takes no other one.
+            Guest::Windows if self.machine.confidential => {
+                ModifyResourceType::MappedVirtualDiskForContainerScratch
+            }
+            _ => removed.clone(),
+        };
+        let add = in_guest(ModifyRequestType::Add, added, settings);
+        let remove = in_guest(ModifyRequestType::Remove, removed, removal);
+        self.change(&add, [remove]).await?;
         Ok((slot, mount))
     }
 
@@ -456,8 +475,8 @@ impl Resources {
         self.shared_path(&key)
     }
 
-    /// Makes `layers`, base first, and the disk `scratch` the file system of
-    /// the container `id` in a Linux guest, at `root` or on the scratch disk.
+    /// Makes `layers`, the topmost first, and the disk `scratch` the file system
+    /// of the container `id` in a Linux guest, at `root` or on the scratch disk.
     /// Returns its path there.
     pub(crate) async fn linux_storage(
         &mut self,
@@ -467,12 +486,14 @@ impl Resources {
         root: Option<String>,
     ) -> Result<String> {
         self.machine.require_hcs()?;
+        if layers.is_empty() {
+            return Err(invalid("a container needs at least one layer"));
+        }
         let first = self.added.len();
         self.claim_scratch(scratch).await?;
         let mut mounted = Vec::new();
-        // The guest wants the top layer first.
-        for layer in layers.iter().rev() {
-            let layer = json!({ "Path": self.linux_layer(layer).await? });
+        for layer in layers {
+            let layer = self.linux_layer(layer).await?;
             // An image can have a layer twice, such as an empty one, which
             // overlayfs refuses. The upper one has all that the lower one has.
             if !mounted.contains(&layer) {
@@ -489,6 +510,7 @@ impl Resources {
                 self.mount_disk(&options).await?.1
             }
         };
+        check_overlay(&mounted, &scratch)?;
         // The agent deletes a container's bundle, with what is in it, so the
         // root and the disk with the changes are not there.
         let root = match &root {
@@ -510,7 +532,7 @@ impl Resources {
             json!({
                 "ContainerID": id,
                 "ContainerRootPath": root,
-                "Layers": mounted,
+                "Layers": mounted.iter().map(|path| json!({ "Path": path })).collect::<Vec<_>>(),
                 "ScratchPath": scratch,
             }),
         );
@@ -542,6 +564,32 @@ impl Resources {
         ));
         self.current().needs = needs;
     }
+}
+
+/// Makes sure that overlayfs can put `layers` and the disk at `scratch` together.
+/// If it fails to, the agent deletes what earlier containers left on the disk.
+fn check_overlay(layers: &[String], scratch: &str) -> Result<()> {
+    let mut paths = layers.iter().map(String::as_str).chain([scratch]);
+    // These have a meaning in the options of the mount.
+    if let Some(path) = paths.find(|path| path.contains([':', ',', '\\'])) {
+        return Err(invalid(format!(
+            "a container's layers and disk can't be at a path with ':', ',' or '\\' in the VM: \
+             {path}"
+        )));
+    }
+    let options = format!(
+        "lowerdir={},upperdir={scratch}/upper,workdir={scratch}/work",
+        layers.join(":")
+    );
+    // They have to fit in a page.
+    if options.len() >= 4096 {
+        return Err(invalid(format!(
+            "the paths of the container's {} layers in the VM are too long for overlayfs, \
+             which takes less than 4 KiB for all of them",
+            layers.len()
+        )));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -607,6 +655,20 @@ mod tests {
             assert_eq!(disks.take(None, None).unwrap().controller, 0);
         }
         assert_eq!(disks.take(None, None).unwrap(), slot(1, 0));
+    }
+
+    #[test]
+    fn overlayfs_gets_only_what_it_can_take() {
+        let check = |layer: &str, scratch| check_overlay(&[layer.to_owned()], scratch);
+        check("/layers/alpine-3.20", "/scratch").unwrap();
+        for path in ["/layers/alpine:3.20", "/a,b", r"/a\b"] {
+            check(path, "/scratch").unwrap_err();
+            check("/layer", path).unwrap_err();
+        }
+        let others = "lowerdir=,upperdir=/scratch/upper,workdir=/scratch/work".len();
+        let longest = "/".repeat(4095 - others);
+        check(&longest, "/scratch").unwrap();
+        check(&(longest + "/"), "/scratch").unwrap_err();
     }
 
     #[test]

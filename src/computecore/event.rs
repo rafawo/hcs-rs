@@ -52,7 +52,7 @@ pub enum EventKind {
     /// A live migration made progress, with [`EventOptions::LIVE_MIGRATION`].
     /// The data is an
     /// [`OperationSystemMigrationNotificationInfo`](crate::schema::migration::OperationSystemMigrationNotificationInfo)
-    /// document.
+    /// document. Windows Server 2025 also reports some without data.
     LiveMigration,
     /// The process exited. The data is a
     /// [`ProcessStatus`](crate::schema::responses::system::ProcessStatus)

@@ -79,9 +79,9 @@
 //! `hvsocket.config`. In a Linux VM the service is a port: see
 //! [`vsock_service_id`].
 //!
-//! Before you end only one direction of a connection to a VM, as tokio's
-//! `copy_bidirectional` does, read [`HvSocketStream::close_write`]: a bug of
-//! Windows can leave the VM running for good.
+//! Before you end only one direction of a connection, as tokio's
+//! `copy_bidirectional` does, read [`HvSocketStream::close_write`]: bugs of Windows
+//! can leave a VM running for good, or freeze the whole computer.
 
 #[cfg(feature = "containers")]
 mod address_info;

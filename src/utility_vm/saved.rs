@@ -98,8 +98,26 @@ impl UtilityVmBuilder {
 /// Pausing and saving. A VM that will be saved must be
 /// [`savable`](UtilityVmBuilder::savable). **Not tested** with containers in it.
 ///
-/// A program that talks to the agent itself gets a connection to that of a
-/// restored or cloned VM with
+/// # What the programs in it lose
+///
+/// A pause takes little from them, as [`pause`](Self::pause) says. But in a VM
+/// that starts again from a file, as a clone, or on another host after a
+/// [migration](Self::send), they have lost their host: nobody reads what they
+/// print, writes to them or hears of their exit. They go on, with two
+/// exceptions:
+///
+/// - **Output:** A process that prints more to a pipe ends, or stops until it is
+///   killed. In a Linux VM, so does the first process of a container, and a
+///   process of the VM itself, if its output is
+///   [`Null`](crate::container::Stdio::Null). To let one go on, redirect the
+///   output in its command, such as `sh -c "server > /dev/null 2>&1"`.
+/// - **The end of a process in a Linux VM:** Microsoft's agent for Linux connects
+///   to the host again, which takes 0.1 seconds or more. If a process ends before
+///   that, the agent crashes, and the VM with it. This happens if one prints to a
+///   pipe all the time.
+///
+/// HCS connects to the agent of a restored or cloned VM again. A program that
+/// talks to the agent itself does that with
 /// [`GuestListener::accept_again`](crate::guest::GuestListener::accept_again).
 impl UtilityVm {
     /// Stops the VM's processors. Its memory stays as it is.
@@ -133,6 +151,7 @@ impl UtilityVm {
 
     /// Pauses the VM as [`pause`](Self::pause) does.
     pub async fn pause_async(&self) -> Result<()> {
+        self.require_no_migration()?;
         self.system().pause_async(None).await
     }
 
@@ -143,6 +162,7 @@ impl UtilityVm {
 
     /// Continues as [`resume`](Self::resume) does.
     pub async fn resume_async(&self) -> Result<()> {
+        self.require_no_migration()?;
         self.system().resume_async(None).await
     }
 
@@ -151,6 +171,9 @@ impl UtilityVm {
     /// afterwards. A VM with
     /// [`restored_from`](UtilityVmBuilder::restored_from) continues from
     /// there.
+    ///
+    /// It also works if a live migration [failed at the end](Self#when-it-fails),
+    /// when nothing else can bring the VM back.
     ///
     /// If this fails, there is no file, but the VM may be paused:
     /// [`resume`](Self::resume) it, or try again.
@@ -212,6 +235,7 @@ impl UtilityVm {
     }
 
     async fn save_with(&self, reason: PauseReason, options: SaveOptions) -> Result<()> {
+        self.allow_save().await?;
         let state = system::properties(self.system(), None).await?.state;
         // HCS refuses to pause a VM twice.
         if state != Some(State::Paused) {

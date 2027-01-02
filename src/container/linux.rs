@@ -278,6 +278,11 @@ impl LinuxContainerBuilder {
     /// what the other methods don't cover.
     /// [`create_in`](Self::create_in) sets its root.
     ///
+    /// Its processes start with the capabilities that Docker gives to containers,
+    /// and can get more rights with programs such as `sudo`. To prevent that, set
+    /// `noNewPrivileges` in its `process`. No seccomp profile limits the calls that
+    /// they make.
+    ///
     /// [OCI runtime specification]: https://github.com/opencontainers/runtime-spec/blob/main/config.md
     pub fn configure(mut self, change: impl FnOnce(&mut Value)) -> Self {
         change(&mut self.spec);
@@ -292,11 +297,13 @@ impl LinuxContainerBuilder {
     /// did, with the same path or ID. The container gets that as it is, such as
     /// a share that is read-only.
     ///
-    /// `layers` are the image's layers as ext4 disks, the base first, which
-    /// [`import_layer`] makes. Containers can share them. If a layer hides
-    /// everything below it, as the import's result says, leave out the layers
-    /// below. `scratch` is the container's own disk, from
-    /// [`create_linux_scratch`], and keeps what the container changes.
+    /// `layers` are the image's layers as ext4 disks, from the topmost down to
+    /// the base layer, which [`import_layer`] makes. Containers can share them. If
+    /// a layer hides everything below it, as the import's result says, leave out
+    /// the layers below. `scratch` is the container's own disk, from
+    /// [`create_linux_scratch`], and keeps what the container changes. If the VM
+    /// can't put the layers together, its agent deletes that: keep a copy of a disk
+    /// that matters.
     ///
     /// It isn't running yet: call [`LinuxContainer::start`]. It keeps the VM
     /// running, even if `vm` is dropped, until it is closed.
@@ -403,6 +410,8 @@ impl LinuxContainerBuilder {
 /// the container changed stays on its scratch disk, which [`export_scratch`]
 /// makes into a layer.
 ///
+/// It also stops when this program ends, or is killed.
+///
 /// How much processor time and memory it uses only the agent in the VM knows.
 /// HCS doesn't pass that on, but a program that talks with the agent itself
 /// gets it from [`GuestContainer::properties`].
@@ -439,6 +448,7 @@ impl LinuxContainerBuilder {
 ///
 /// [`export_scratch`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/layers/linux/fn.export_scratch.html
 /// [`GuestContainer::properties`]: https://docs.rs/hcs-rs/latest/x86_64-pc-windows-msvc/hcs_rs/guest/struct.GuestContainer.html#method.properties
+#[must_use = "dropping it stops the container"]
 pub struct LinuxContainer {
     container: Container,
     /// How the first process is described.
@@ -479,7 +489,9 @@ impl LinuxContainer {
         self.container.id()
     }
 
-    /// The compute system, for calls this type doesn't have.
+    /// The compute system, for calls this type doesn't have. For a
+    /// [callback](ComputeSystem::set_callback) of your own,
+    /// [open](ComputeSystem::open) it once more by its ID, and keep that handle.
     pub fn system(&self) -> &ComputeSystem {
         self.container.system()
     }

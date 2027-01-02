@@ -47,6 +47,7 @@ pub struct ImportedLayer {
 /// import, which fails with the same code. What HCS does after that, such as
 /// setting up the VHDs, isn't reported and can't be stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use = "options do nothing until they are used"]
 pub struct LayerImport {
     container_vhd_size: u64,
     utility_vm_vhd_size: u64,

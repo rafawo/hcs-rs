@@ -8,10 +8,11 @@
 
 //! Handle ownership: raw handle conversions and borrowed views.
 //!
-//! Every handle type in this crate closes its handle on drop. Each one can
-//! also give up its handle (`into_raw`), take over one the caller opened
-//! (`from_raw`), lend it for a call the crate doesn't wrap (`as_raw`), or be
-//! made as a [`Borrowed`] view of a handle someone else owns (`borrow_raw`).
+//! Every handle type in this crate closes its handle on drop. Those of HCS, HCN
+//! and device hosts can also give up their handle (`into_raw`), take over one the
+//! caller opened (`from_raw`), lend it for a call the crate doesn't wrap
+//! (`as_raw`), or be made as a [`Borrowed`] view of a handle someone else owns
+//! (`borrow_raw`).
 
 use core::ffi::c_void;
 use core::fmt;

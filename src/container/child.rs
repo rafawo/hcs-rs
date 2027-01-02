@@ -37,11 +37,15 @@ pub struct ExitStatus {
     code: u32,
 }
 
-impl ExitStatus {
-    pub(super) fn new(code: u32) -> Self {
+impl From<u32> for ExitStatus {
+    /// The status of a process with this exit code, such as in the tests of a
+    /// program that runs commands.
+    fn from(code: u32) -> Self {
         Self { code }
     }
+}
 
+impl ExitStatus {
     /// Whether the exit code is 0.
     pub fn success(self) -> bool {
         self.code == 0
@@ -206,7 +210,7 @@ impl Running {
                 ended(&from_json(&status, "the exit status")?)
             }
             #[cfg(feature = "guest")]
-            Self::Guest(process) => process.exited().await.map(ExitStatus::new),
+            Self::Guest(process) => process.exited().await.map(ExitStatus::from),
         }
     }
 
@@ -638,7 +642,7 @@ fn ended(status: &ProcessStatus) -> Result<ExitStatus> {
     if !status.exited {
         return Err(unexpected("the process is still running"));
     }
-    Ok(ExitStatus::new(status.exit_code))
+    Ok(status.exit_code.into())
 }
 
 /// What HCS answers if it can't reach the process, which may be just ending. But

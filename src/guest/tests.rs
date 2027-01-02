@@ -518,6 +518,37 @@ fn a_dropped_process_is_killed() {
     agent.join().unwrap();
 }
 
+/// An agent can crash if it loses its connection, and its VM with it.
+#[test]
+fn a_vm_keeps_its_connection_open() {
+    let (dropped, go_on) = mpsc::channel();
+    let (guest, agent) = connect(Guest::Linux, move |mut agent| {
+        agent.run(|_| go_on.recv().unwrap());
+        let request = agent.expect(Call::DUMP_STACKS);
+        agent.answer(&request, &json!({}));
+        agent.0.read(&mut [0]).unwrap()
+    });
+    let mut listener = GuestListener {
+        agent: incoming(),
+        entropy: None,
+        // The VM has stopped, so this waits for no other agent.
+        system: Weak::new(),
+        last: Arc::default(),
+        time_zone: None,
+    };
+    listener.last.set(&guest);
+    drop(guest.command("program").spawn().unwrap());
+    drop(guest);
+    dropped.send(()).unwrap();
+    let guest = listener.accept_again(None).unwrap();
+    guest.dump_stacks().unwrap();
+
+    guest.close();
+    assert_eq!(agent.join().unwrap(), 0);
+    let error = listener.accept_again(None).unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_SYSTEM_ALREADY_STOPPED);
+}
+
 fn incoming() -> Incoming {
     let port = Guid::new().unwrap().to_u128() as u32;
     Incoming::new(HvSocketAddr::vsock(vm_id::LOOPBACK, port), Guest::Linux).unwrap()
