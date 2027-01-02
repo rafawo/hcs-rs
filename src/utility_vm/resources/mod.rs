@@ -32,9 +32,9 @@ use winerror_rs::{Result, codes};
 
 use super::{CLOSE_TIMEOUT, Guest, Machine, socket_service_path};
 use crate::Guid;
-use crate::computecore::OperationFuture;
+use crate::computecore::{Held, drop_on_pool, run_blocking};
 use crate::container::Command;
-use crate::container::system::{stop, stopping, within};
+use crate::container::system::{stopping, within};
 use crate::error::invalid;
 #[cfg(feature = "guest")]
 use crate::guest::GuestConnection;
@@ -329,8 +329,9 @@ impl Resources {
     }
 
     /// Lets the VM open a file, until this is undone.
-    fn grant_access(&mut self, path: &Path) -> Result<()> {
-        let access = Access::grant(&self.machine.id, path)?;
+    async fn grant_access(&mut self, path: &Path) -> Result<()> {
+        let (vm, path) = (self.machine.id.clone(), path.to_owned());
+        let access = run_blocking(move || Access::grant(&vm, &path)).await?;
         self.current().undo.push(Undo::Access(access));
         Ok(())
     }
@@ -418,8 +419,13 @@ impl Resources {
 
     /// Lets go of the VM, which stops if nobody else uses it.
     pub(crate) async fn let_go(self) {
-        let machine = Arc::clone(&self.machine);
-        drop(self);
+        let machine = Held::new(Arc::clone(&self.machine));
+        if self.added.is_empty() && self.change.is_none() {
+            drop(self);
+        } else {
+            // It tries once more to remove what is left.
+            drop_on_pool(self).await;
+        }
         Machine::let_go(machine).await;
     }
 
@@ -460,7 +466,10 @@ impl Resources {
                 Undo::Pmem(device) => machine.devices().pmem.free(device),
                 Undo::ShareName(name) => machine.devices().share_names.free(&name),
                 Undo::Folder(folder) => machine.devices().folders.free(&folder),
-                Undo::Access(mut access) => result = result.and(access.take_back()),
+                Undo::Access(mut access) => {
+                    let taken_back = run_blocking(move || access.take_back()).await;
+                    result = result.and(taken_back);
+                }
             }
         }
         result
@@ -520,12 +529,15 @@ impl Addition {
 impl Machine {
     /// Drops `machine`. If nothing else uses the VM, that stops it, and this
     /// waits for it without blocking the thread.
-    pub(super) async fn let_go(machine: Arc<Self>) {
-        let mut last = Arc::into_inner(machine);
+    pub(super) async fn let_go(machine: Held<Arc<Self>>) {
+        let mut last = Arc::into_inner(machine.take()).map(Held::new);
         while let Some(mut machine) = last {
-            let _ = stop(&machine.system).await;
+            let _ = machine.stop().await;
             // Maybe nothing else uses the template either.
-            last = machine.template.take().and_then(Arc::into_inner);
+            let template = machine.template.take().map(Held::new);
+            drop_on_pool(machine.take()).await;
+            let template = template.map(Held::take);
+            last = template.and_then(Arc::into_inner).map(Held::new);
         }
     }
 
@@ -583,8 +595,9 @@ impl Machine {
             return Box::pin(async { answer?.await });
         }
         let request = to_json(request);
-        let change =
-            OperationFuture::start(|operation| self.system.modify_with(operation, &request, None));
-        Box::pin(async { change?.await.map(drop) })
+        let change = self
+            .system
+            .call_async(move |system, operation| system.modify_with(operation, &request, None));
+        Box::pin(async { change.await.map(drop) })
     }
 }

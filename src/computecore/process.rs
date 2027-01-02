@@ -8,16 +8,16 @@
 
 //! Processes running in a compute system.
 
-use core::ffi::c_void;
 use core::fmt;
 use std::time::Duration;
 
 use windows_sys::Win32::System::HostComputeSystem::*;
 use winerror_rs::Result;
 
-use super::event::{Event, EventOptions, Events, already_exited, event_callback, waited};
-use super::ffi::{self, LocalString, WideArg, check, check_with_document, timeout_ms};
-use super::future::OperationFuture;
+use super::event::{Event, EventOptions, already_exited, waited};
+use super::ffi::{self, LocalString, WideArg, check_with_document, timeout_ms};
+use super::future::{call_on, start_on};
+use super::object::{Kind, Object};
 use super::operation::{Operation, ProcessInfo};
 use super::system::options_call;
 use crate::handle::{Borrowed, RawHcsHandle};
@@ -29,23 +29,19 @@ use crate::handle::{Borrowed, RawHcsHandle};
 /// [`ComputeSystem::create_process`]: super::ComputeSystem::create_process
 /// [`ComputeSystem::open_process`]: super::ComputeSystem::open_process
 pub struct Process {
-    handle: HCS_PROCESS,
-    /// Whether to close the handle.
-    owned: bool,
-    events: Events,
+    object: Object,
 }
 
-// SAFETY: HCS process handles can be used from any thread, and the callback
-// is `Send`.
-unsafe impl Send for Process {}
-// SAFETY: as above; every `&self` method is a thread-safe HCS call.
-unsafe impl Sync for Process {}
+static KIND: Kind = Kind {
+    close: ffi::HcsCloseProcess,
+    set_callback: ffi::HcsSetProcessCallback,
+};
 
 impl fmt::Debug for Process {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Process")
-            .field("handle", &self.handle)
-            .field("callback", &self.events.has_callback())
+            .field("handle", &self.as_raw())
+            .field("callback", &self.object.has_callback())
             .finish()
     }
 }
@@ -56,8 +52,7 @@ impl Process {
         terminate,
         terminate_with,
         terminate_async,
-        HcsTerminateProcess,
-        handle
+        HcsTerminateProcess
     );
     options_call!(
         /// Sends the process a signal. `options` is a
@@ -67,11 +62,14 @@ impl Process {
         ///
         /// In a process-isolated container, signals only reach a process without
         /// a console. For one with a console, this does nothing and succeeds.
+        ///
+        /// For `CtrlClose`, `CtrlLogOff` and `CtrlShutdown` in a Server Core
+        /// image, even `signal_with` blocks until the process has exited, which
+        /// Windows enforces after 5 seconds.
         signal,
         signal_with,
         signal_async,
-        HcsSignalProcess,
-        handle
+        HcsSignalProcess
     );
 
     /// The process ID and new handles to its standard pipes, if it was
@@ -91,15 +89,16 @@ impl Process {
 
     /// Resolves to what [`info`](Self::info) returns.
     pub async fn info_async(&self) -> Result<ProcessInfo> {
-        let info = OperationFuture::start(|operation| self.info_with(operation))?;
-        Ok(info.with_process_info().await?.0)
+        let call = |process: &Self, operation: &Operation| process.info_with(operation);
+        let (started, ()) = start_on(self, self.share(), call).await?;
+        Ok(started.with_process_info().await?.0)
     }
 
     /// Starts asking for what [`info`](Self::info) returns on `operation`,
     /// which has it in [`Operation::wait_with_process_info`].
     pub fn info_with(&self, operation: &Operation) -> Result<()> {
         // SAFETY: both handles are open.
-        operation.run(|operation| unsafe { ffi::HcsGetProcessInfo(self.handle, operation) })
+        operation.run(|operation| unsafe { ffi::HcsGetProcessInfo(self.as_raw(), operation) })
     }
 
     /// The process's properties, as a
@@ -113,7 +112,11 @@ impl Process {
 
     /// Resolves to what [`properties`](Self::properties) returns.
     pub async fn properties_async(&self, query: Option<&str>) -> Result<String> {
-        OperationFuture::start(|operation| self.properties_with(operation, query))?.await
+        let query = query.map(str::to_owned);
+        let call = move |process: &Self, operation: &Operation| {
+            process.properties_with(operation, query.as_deref())
+        };
+        call_on(self, self.share(), call).await
     }
 
     /// Starts a property query on `operation`; its result is what
@@ -122,7 +125,7 @@ impl Process {
         let query = WideArg::optional(query)?;
         // SAFETY: both handles are open and `query` is null or NUL-terminated.
         operation.run(|operation| unsafe {
-            ffi::HcsGetProcessProperties(self.handle, operation, query.as_ptr())
+            ffi::HcsGetProcessProperties(self.as_raw(), operation, query.as_ptr())
         })
     }
 
@@ -138,9 +141,10 @@ impl Process {
     /// Changes the process as [`modify`](Self::modify) does. Resolves when
     /// the change is made.
     pub async fn modify_async(&self, settings: &str) -> Result<()> {
-        OperationFuture::start(|operation| self.modify_with(operation, settings))?
-            .await
-            .map(drop)
+        let settings = settings.to_owned();
+        let call =
+            move |process: &Self, operation: &Operation| process.modify_with(operation, &settings);
+        call_on(self, self.share(), call).await.map(drop)
     }
 
     /// Starts a change on `operation`.
@@ -148,7 +152,7 @@ impl Process {
         let settings = WideArg::new(settings)?;
         // SAFETY: both handles are open and `settings` is NUL-terminated.
         operation.run(|operation| unsafe {
-            ffi::HcsModifyProcess(self.handle, operation, settings.as_ptr())
+            ffi::HcsModifyProcess(self.as_raw(), operation, settings.as_ptr())
         })
     }
 
@@ -183,7 +187,7 @@ impl Process {
         // SAFETY: the handle is open and `document` receives a string HCS
         // allocates.
         let hresult = unsafe {
-            ffi::HcsWaitForProcessExit(self.handle, timeout_ms(timeout), &mut document.0)
+            ffi::HcsWaitForProcessExit(self.as_raw(), timeout_ms(timeout), &mut document.0)
         }?;
         waited(check_with_document(hresult, &document))
     }
@@ -196,19 +200,11 @@ impl Process {
     /// To also use [`set_callback`](Self::set_callback) with options, call
     /// that first.
     pub async fn wait_for_exit_async(&self) -> Result<String> {
-        self.events
-            .exit(
-                |options, context| register(self.handle, options, context),
-                async {
-                    already_exited(
-                        self.wait_for_exit(Some(Duration::ZERO)),
-                        self.properties_async(None),
-                        r#""Exited":true"#,
-                    )
-                    .await
-                },
-            )
-            .await
+        let already_exited = async {
+            let ended = self.wait_for_exit(Some(Duration::ZERO));
+            already_exited(ended, self.properties_async(None), r#""Exited":true"#).await
+        };
+        self.object.exit(already_exited).await
     }
 
     /// Calls `callback` for the process's events, such as
@@ -226,24 +222,17 @@ impl Process {
     where
         F: FnMut(&Event) + Send + 'static,
     {
-        let handle = self.handle;
-        self.events
-            .set_callback(options, callback, |options, context| {
-                register(handle, options, context)
-            })
+        self.object.set_callback(options, callback)
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
-    /// with `HcsCloseProcess`.
+    /// with `HcsCloseProcess`. The call of an `*_async` function whose future was
+    /// dropped [may still use it](super#async).
     ///
     /// A callback set with [`set_callback`](Self::set_callback) keeps
     /// firing until then, and what it captures is never freed.
-    pub fn into_raw(mut self) -> RawHcsHandle {
-        // HCS may call back for as long as the handle is open, so the
-        // callback stays registered on purpose.
-        self.events.keep();
-        self.owned = false;
-        self.handle
+    pub fn into_raw(self) -> RawHcsHandle {
+        self.object.into_raw()
     }
 
     /// Takes ownership of a process handle.
@@ -258,19 +247,25 @@ impl Process {
 
     fn from_handle(handle: HCS_PROCESS, owned: bool) -> Self {
         Self {
-            handle,
-            owned,
-            events: Events::default(),
+            object: Object::new(handle, &KIND, owned),
         }
+    }
+
+    /// The same handle again, for a call that goes on in the background. `None`
+    /// if it is somebody else's.
+    fn share(&self) -> Option<Self> {
+        let object = self.object.share()?;
+        Some(Self { object })
     }
 
     /// The raw handle, for a call this crate doesn't wrap. `self` keeps
     /// owning it.
     pub fn as_raw(&self) -> RawHcsHandle {
-        self.handle
+        self.object.raw()
     }
 
-    /// A view of a process handle the caller doesn't own.
+    /// A view of a process handle the caller doesn't own. Its `*_async`
+    /// functions [can block](super#async).
     ///
     /// Waiting for the exit with
     /// [`wait_for_exit_async`](Self::wait_for_exit_async) uses up the one
@@ -285,25 +280,5 @@ impl Process {
     }
 }
 
-impl Drop for Process {
-    fn drop(&mut self) {
-        if self.owned {
-            let handle = self.handle as usize;
-            // SAFETY: the handle is open, and `self` owned it.
-            self.events
-                .close(move || unsafe { ffi::HcsCloseProcess(handle as HCS_PROCESS) }.is_ok());
-        }
-    }
-}
-
 /// The `ProcessModifyRequest` that ends a process's standard input.
 const CLOSE_STDIN: &str = r#"{"Operation":"CloseHandle","CloseHandle":{"Handle":"StdIn"}}"#;
-
-/// Has HCS report the handle's events to the callback with key `context`.
-fn register(handle: HCS_PROCESS, options: EventOptions, context: *const c_void) -> Result<()> {
-    // SAFETY: the handle is open; the context is a registry key, and a late
-    // event with it is ignored.
-    check(unsafe {
-        ffi::HcsSetProcessCallback(handle, options.bits(), context, Some(event_callback))
-    }?)
-}

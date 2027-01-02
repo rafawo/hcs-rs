@@ -18,7 +18,7 @@ use winerror_rs::{Result, codes};
 
 use super::{Child, Command, Container, Root, Stdio, oci};
 use crate::Guid;
-use crate::computecore::{ComputeSystem, block_on};
+use crate::computecore::{ComputeSystem, Held, block_on};
 use crate::error::invalid;
 use crate::json::to_json;
 use crate::schema;
@@ -313,6 +313,8 @@ impl LinuxContainerBuilder {
     }
 
     /// Creates the container as [`create_in`](Self::create_in) does.
+    /// If the future is dropped, another thread closes the container as soon as
+    /// it is there, and detaches what it needed from the VM.
     pub async fn create_in_async<P: AsRef<Path>>(
         mut self,
         vm: &UtilityVm,
@@ -325,35 +327,40 @@ impl LinuxContainerBuilder {
         check_user(&self.spec["process"]["user"])?;
         let layers: Vec<_> = layers.iter().map(|path| path.as_ref().to_owned()).collect();
         // Removes what it added if something fails.
-        let mut resources = Resources::new(Arc::clone(&vm.machine));
-        let root = resources
-            .linux_storage(&self.id, scratch, &layers, self.root_path)
-            .await?;
-        self.spec["root"]["path"] = root.into();
-        for share in &self.shares {
-            let source = resources.linux_folder(&share.host, share.read_only).await?;
-            let access = if share.read_only { "ro" } else { "rw" };
-            let mount = json!({
-                "destination": share.container,
-                "type": "bind",
-                "source": source,
-                "options": ["rbind", access],
-            });
-            let mounts = &mut self.spec["mounts"];
-            if mounts.is_null() {
-                *mounts = json!([]);
+        let mut resources = Held::new(Resources::new(Arc::clone(&vm.machine)));
+        let attached = async {
+            let root = resources
+                .linux_storage(&self.id, scratch, &layers, self.root_path)
+                .await?;
+            self.spec["root"]["path"] = root.into();
+            for share in &self.shares {
+                let source = resources.linux_folder(&share.host, share.read_only).await?;
+                let access = if share.read_only { "ro" } else { "rw" };
+                let mount = json!({
+                    "destination": share.container,
+                    "type": "bind",
+                    "source": source,
+                    "options": ["rbind", access],
+                });
+                let mounts = &mut self.spec["mounts"];
+                if mounts.is_null() {
+                    *mounts = json!([]);
+                }
+                if let Some(mounts) = mounts.as_array_mut() {
+                    mounts.push(mount);
+                }
             }
-            if let Some(mounts) = mounts.as_array_mut() {
-                mounts.push(mount);
-            }
-        }
-        let namespace = match self.spec.pointer("/windows/network/networkNamespace") {
-            Some(Value::String(id)) => resources.network(id).await?,
-            // The guest gives each namespace to one container, and takes all
-            // containers without an ID to be in the same one.
-            _ => Guid::new()?.to_string(),
+            let namespace = match self.spec.pointer("/windows/network/networkNamespace") {
+                Some(Value::String(id)) => resources.network(id).await?,
+                // The guest gives each namespace to one container, and takes all
+                // containers without an ID to be in the same one.
+                _ => Guid::new()?.to_string(),
+            };
+            self.spec["windows"]["network"]["networkNamespace"] = namespace.into();
+            Ok(())
         };
-        self.spec["windows"]["network"]["networkNamespace"] = namespace.into();
+        let attached = attached.await;
+        let (resources, ()) = resources.unless_failed(attached).await?;
         let process = self.spec["process"].clone();
         let bundle_path = self
             .bundle_path
@@ -479,6 +486,11 @@ impl LinuxContainer {
 
     /// Starts the container and its first process, which it returns. The
     /// process goes on if that is dropped, unless it waits for its input.
+    ///
+    /// The container ends with this process. Very rarely, HCS gets that news
+    /// before the exit code, and then loses the code: waiting for the process
+    /// fails with `E_ABORT`. The containers of a `GuestConnection`, which the
+    /// `guest` feature has, don't go through HCS and always report it.
     pub fn start(&self) -> Result<Child> {
         block_on(self.start_async())
     }
@@ -593,7 +605,9 @@ impl LinuxContainer {
     }
 
     /// Closes the container as [`close`](Self::close) does, but waits for it
-    /// to stop as long as it takes.
+    /// to stop as long as it takes. If the future is dropped, another thread does
+    /// the rest as `close` does. To limit the wait and still see the end, spawn
+    /// the future as a task, and wait for the task with a timeout.
     pub async fn close_async(self) -> Result<()> {
         self.container.close_async().await
     }

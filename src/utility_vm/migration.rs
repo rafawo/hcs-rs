@@ -8,16 +8,16 @@
 
 //! Live migration of utility VMs.
 
+use core::mem;
 use std::os::windows::io::AsSocket;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use winerror_rs::{Error, Result, codes};
 
 use super::{UtilityVm, UtilityVmBuilder};
 use crate::Guid;
-use crate::computecore::{ComputeSystem, LIVE_MIGRATION_SOCKET, OperationFuture, block_on};
+use crate::computecore::{ComputeSystem, LIVE_MIGRATION_SOCKET, Operation, block_on, to_the_end};
 use crate::error::from_document;
 use crate::json::{from_json, from_value, to_json};
 use crate::schema::migration::{
@@ -26,10 +26,67 @@ use crate::schema::migration::{
     MigrationOrigin, MigrationStartOptions, MigrationTransferOptions, StartOptions,
 };
 use crate::schema::responses::system::Properties;
-use crate::sync::{Promise, detach};
+use crate::sync::lock;
 
 /// The name of the query for what the source needs of its host.
 const COMPATIBILITY: &str = "CompatibilityInfo";
+
+/// What is known of a VM's live migration.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Migration {
+    /// Whether the VM is the destination. Once that is finished, it can only be
+    /// the source of another one.
+    arriving: bool,
+    step: Step,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Step {
+    /// Not all of the VM was sent or received, if there is a migration at all.
+    Open,
+    /// All of it was sent or received.
+    Transferred,
+    /// [`UtilityVm::finish_migration`] ended it, or is about to.
+    Finished,
+}
+
+impl Migration {
+    pub(super) fn new(arriving: bool) -> Self {
+        let step = Step::Open;
+        Self { arriving, step }
+    }
+
+    /// Which side of it the VM is.
+    fn origin(self) -> MigrationOrigin {
+        match self.arriving {
+            true => MigrationOrigin::Destination,
+            false => MigrationOrigin::Source,
+        }
+    }
+
+    /// Notes that [`UtilityVm::finish_migration`] is about to end it. Returns
+    /// what was known before, for the case that this fails.
+    /// `can_cancel` says whether Windows can end one that isn't complete.
+    fn finish(&mut self, can_cancel: bool) -> Result<Self> {
+        let why = match self.step {
+            Step::Transferred => None,
+            Step::Open if can_cancel => None,
+            Step::Open => Some(
+                "the VM wasn't transferred, and the Host Compute Service of this version of \
+                 Windows crashes if such a migration is finished: close the VM instead",
+            ),
+            Step::Finished => Some("the migration was finished before"),
+        };
+        if let Some(why) = why {
+            return Err(Error::with_detail(codes::HCS_E_INVALID_STATE, why));
+        }
+        let finished = Self {
+            arriving: false,
+            step: Step::Finished,
+        };
+        Ok(mem::replace(self, finished))
+    }
+}
 
 /// What both sides of a live migration have to know, from
 /// [`UtilityVm::prepare_migration`]. It serializes, to get to the other host.
@@ -140,9 +197,8 @@ impl UtilityVmBuilder {
 ///   again, saved, paused or resumed.
 ///
 ///   If the VM itself came to this host by a migration, the Host Compute Service
-///   crashes when the VM ends, whoever ends it. Other VMs run on, but every
-///   handle to a compute system fails with `HCS_E_SERVICE_DISCONNECT` from then
-///   on: [open](crate::computecore::ComputeSystem::open) them again.
+///   crashes when the VM ends, whoever ends it. Containers without a VM then end
+///   too, and other VMs [run on](super#if-the-host-compute-service-ends).
 /// - **If the connection ends in the middle:** Neither [`send`](Self::send) nor
 ///   [`receive`](Self::receive) returns, until its own VM is
 ///   [terminated](Self::terminate).
@@ -222,77 +278,95 @@ impl UtilityVm {
             // The last part of a new GUID is random.
             session: Guid::new()?.to_u128() as u32,
         };
-        self.system()
-            .initialize_live_migration_on_source_async(Some(&to_json(&options(
-                MigrationOrigin::Source,
-            ))))
+        let options = to_json(&options(MigrationOrigin::Source));
+        let system = self.system();
+        system
+            .initialize_live_migration_on_source_async(Some(&options))
             .await?;
+        lock(&self.machine.migration).step = Step::Open;
         Ok(info)
     }
 
-    /// Sends the VM over `connection`, which must stay open until this is
-    /// done. `info` is what [`prepare_migration`](Self::prepare_migration)
-    /// returned. The VM is paused when this returns, unless it
+    /// Sends the VM over `connection`, which nothing else can use meanwhile.
+    /// `info` is what [`prepare_migration`](Self::prepare_migration) returned.
+    /// The VM is paused when this returns, unless it
     /// [failed](Self#when-it-fails).
     pub fn send(&self, connection: &impl AsSocket, info: &MigrationInfo) -> Result<()> {
         block_on(self.send_async(connection, info))
     }
 
-    /// Sends the VM as [`send`](Self::send) does.
+    /// Sends the VM as [`send`](Self::send) does. Dropping the future doesn't
+    /// stop that.
     pub async fn send_async(&self, connection: &impl AsSocket, info: &MigrationInfo) -> Result<()> {
-        let system = self.system();
         let options = to_json(&start_options(info));
-        system
-            .start_live_migration_on_source_async(connection.as_socket(), Some(&options))
-            .await?;
-        self.transfer(MigrationOrigin::Source).await
+        self.transfer(
+            MigrationOrigin::Source,
+            connection,
+            move |system, operation| {
+                system.start_live_migration_on_source_with(operation, Some(&options))
+            },
+        )
+        .await
     }
 
     /// Starts a VM that was created with
     /// [`migrated_from`](UtilityVmBuilder::migrated_from) by receiving the
-    /// source over `connection`, which must stay open until this is done.
-    /// `info` is the same as the source's.
+    /// source over `connection`, which nothing else can use meanwhile. `info`
+    /// is the same as the source's.
     pub fn receive(&self, connection: &impl AsSocket, info: &MigrationInfo) -> Result<()> {
         block_on(self.receive_async(connection, info))
     }
 
-    /// Receives the VM as [`receive`](Self::receive) does.
+    /// Receives the VM as [`receive`](Self::receive) does. Dropping the future
+    /// doesn't stop that.
     pub async fn receive_async(
         &self,
         connection: &impl AsSocket,
         info: &MigrationInfo,
     ) -> Result<()> {
-        let system = self.system();
         let options = to_json(&StartOptions {
             destination_migration_options: Some(start_options(info)),
         });
-        OperationFuture::start(|operation| {
-            operation.add_socket(LIVE_MIGRATION_SOCKET, connection.as_socket())?;
-            system.start_with(operation, Some(&options))
-        })?
-        .await?;
-        self.transfer(MigrationOrigin::Destination).await
+        self.transfer(
+            MigrationOrigin::Destination,
+            connection,
+            move |system, operation| system.start_with(operation, Some(&options)),
+        )
+        .await
     }
 
-    async fn transfer(&self, origin: MigrationOrigin) -> Result<()> {
+    /// Sends or receives the VM over `connection`, which `start` starts to use.
+    async fn transfer(
+        &self,
+        origin: MigrationOrigin,
+        connection: &impl AsSocket,
+        start: impl FnOnce(&ComputeSystem, &Operation) -> Result<()> + Send + 'static,
+    ) -> Result<()> {
+        let connection = Arc::new(connection.as_socket().try_clone_to_owned()?);
         let options = to_json(&MigrationTransferOptions {
             origin: Some(origin),
         });
-        let system = self.system();
-        let transfer = OperationFuture::start(|operation| {
-            system.start_live_migration_transfer_with(operation, Some(&options))
-        })?;
-        // It goes on if nobody waits for it, and how it ends decides what
-        // `finish_migration` can do.
-        let transferred = Arc::clone(&self.machine.transferred);
-        let result = Promise::new();
-        let over = result.clone();
-        detach(async move {
-            let transfer = transfer.await.map(drop);
-            transferred.store(transfer.is_ok(), Ordering::Relaxed);
-            over.set(transfer);
+        let machine = &self.machine;
+        let (system, migration) = (Arc::clone(&machine.system), Arc::clone(&machine.migration));
+        // It goes on if nobody waits for it: Windows has no way back, and how it
+        // ends decides what `finish_migration` can do.
+        let over = to_the_end(async move {
+            let socket = Arc::clone(&connection);
+            let started = system.call_async(move |system, operation| {
+                operation.add_socket(LIVE_MIGRATION_SOCKET, socket.as_socket())?;
+                start(system, operation)
+            });
+            started.await?;
+            let transfer = system.start_live_migration_transfer_async(Some(&options));
+            let transferred = transfer.await;
+            drop(connection);
+            lock(&migration).step = match transferred {
+                Ok(()) => Step::Transferred,
+                Err(_) => Step::Open,
+            };
+            transferred
         });
-        result.wait().await
+        over.await
     }
 
     /// Ends the migration on this side, after a transfer that worked on both
@@ -308,32 +382,26 @@ impl UtilityVm {
     }
 
     /// Ends the migration as [`finish_migration`](Self::finish_migration)
-    /// does.
+    /// does, also if the future is dropped.
     pub async fn finish_migration_async(&self, end: MigrationFinalOperation) -> Result<()> {
-        let machine = &self.machine;
-        let transferred = machine.transferred.swap(false, Ordering::Relaxed);
-        if !transferred && !ComputeSystem::can_cancel_live_migration() {
-            return Err(Error::with_detail(
-                codes::HCS_E_INVALID_STATE,
-                "the VM wasn't transferred, and the Host Compute Service of this version of \
-                 Windows crashes if such a migration is finished: close the VM instead",
-            ));
-        }
-        let options = MigrationFinalizedOptions {
-            origin: Some(self.origin()),
+        let migration = Arc::clone(&self.machine.migration);
+        let before = lock(&migration).finish(ComputeSystem::can_cancel_live_migration())?;
+        let options = to_json(&MigrationFinalizedOptions {
+            origin: Some(before.origin()),
             finalized_operation: Some(end),
-        };
-        let options = to_json(&options);
-        // Afterwards, it can only be the source of another migration.
-        let arriving = machine.arriving.swap(false, Ordering::Relaxed);
-        let system = self.system();
-        system
-            .finalize_live_migration_async(Some(&options))
-            .await
-            .inspect_err(|_| {
-                machine.transferred.fetch_or(transferred, Ordering::Relaxed);
-                machine.arriving.fetch_or(arriving, Ordering::Relaxed);
-            })
+        });
+        let finish = self.system().call_async(move |system, operation| {
+            system.finalize_live_migration_with(operation, Some(&options))
+        });
+        // It goes on if nobody waits for it, like the transfer.
+        let over = to_the_end(async move {
+            let finished = finish.await.map(drop);
+            if finished.is_err() {
+                *lock(&migration) = before;
+            }
+            finished
+        });
+        over.await
     }
 
     /// Gives up the migration, also while its transfer runs. Then
@@ -349,19 +417,12 @@ impl UtilityVm {
     /// Gives up the migration as [`cancel_migration`](Self::cancel_migration)
     /// does.
     pub async fn cancel_migration_async(&self) -> Result<()> {
+        let migration = *lock(&self.machine.migration);
         let options = to_json(&MigrationCancelOptions {
-            origin: Some(self.origin()),
+            origin: Some(migration.origin()),
         });
         let system = self.system();
         system.cancel_live_migration_async(Some(&options)).await
-    }
-
-    /// Which side of the migration this is.
-    fn origin(&self) -> MigrationOrigin {
-        match self.machine.arriving.load(Ordering::Relaxed) {
-            true => MigrationOrigin::Destination,
-            false => MigrationOrigin::Source,
-        }
     }
 }
 
@@ -388,5 +449,33 @@ mod tests {
             let error = read(nothing).unwrap_err();
             assert_eq!(error.code(), codes::E_UNEXPECTED, "{error:?}");
         }
+    }
+
+    /// The Host Compute Service crashes if this lets a wrong call through.
+    #[test]
+    fn a_migration_is_finished_once() {
+        let refused = |migration: &mut Migration, why: &str| {
+            let error = migration.finish(false).unwrap_err();
+            assert_eq!(error.code(), codes::HCS_E_INVALID_STATE);
+            assert!(error.detail().unwrap().contains(why), "{error:?}");
+        };
+        let mut migration = Migration::new(true);
+        refused(&mut migration, "wasn't transferred");
+        // A version of Windows that can cancel one can also end it like this.
+        let mut other = migration;
+        assert!(other.finish(true).is_ok());
+
+        migration.step = Step::Transferred;
+        let before = migration.finish(false).unwrap();
+        assert_eq!(before.origin(), MigrationOrigin::Destination);
+        refused(&mut migration, "finished before");
+        // Only its failure leads back.
+        migration = before;
+        assert!(migration.finish(false).is_ok());
+
+        // The VM has arrived, and can only be sent on.
+        migration.step = Step::Transferred;
+        let before = migration.finish(false).unwrap();
+        assert_eq!(before.origin(), MigrationOrigin::Source);
     }
 }

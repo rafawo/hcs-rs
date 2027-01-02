@@ -17,7 +17,7 @@ use winerror_rs::{Error, Result, codes};
 use super::resources::{Addition, in_guest, on_host, read_only_share};
 use super::{Guest, NO_PCI, Resources, UtilityVm, UtilityVmBuilder};
 use crate::Guid;
-use crate::computecore::block_on;
+use crate::computecore::{Held, block_on};
 use crate::json::to_value;
 use crate::schema::requests::ModifyRequestType;
 use crate::schema::requests::guest::ModifyResourceType;
@@ -194,6 +194,7 @@ impl UtilityVm {
     }
 
     /// Gives the VM a device as [`assign_device`](Self::assign_device) does.
+    /// If the future is dropped, another thread takes it away again.
     pub async fn assign_device_async(
         &self,
         instance_path: &str,
@@ -215,17 +216,19 @@ impl UtilityVm {
     }
 
     /// Gives the VM a device as
-    /// [`assign_device_with_id`](Self::assign_device_with_id) does.
+    /// [`assign_device_with_id`](Self::assign_device_with_id) does. If the
+    /// future is dropped, another thread takes it away again.
     pub async fn assign_device_with_id_async(
         &self,
         id: Guid,
         instance_path: &str,
         function: u16,
     ) -> Result<AssignedDevice> {
-        let mut resources = Resources::new(Arc::clone(&self.machine));
-        resources
+        let mut resources = Held::new(Resources::new(Arc::clone(&self.machine)));
+        let assigned = resources
             .pci_device(&id, &vpci_device(instance_path, function))
-            .await?;
+            .await;
+        let (resources, _) = resources.unless_failed(assigned).await?;
         Ok(AssignedDevice {
             id,
             resources: resources.into(),
@@ -247,7 +250,8 @@ impl UtilityVm {
         block_on(self.install_drivers_async(drivers))
     }
 
-    /// Installs drivers as [`install_drivers`](Self::install_drivers) does.
+    /// Installs drivers as [`install_drivers`](Self::install_drivers) does. If
+    /// the future is dropped, another thread takes their files away again.
     pub async fn install_drivers_async(&self, drivers: &Path) -> Result<InstalledDrivers> {
         #[cfg(feature = "guest")]
         let guest = self.machine.guest_connection()?;
@@ -258,35 +262,40 @@ impl UtilityVm {
             }
             self.command(program)
         };
-        let mut resources = Resources::new(Arc::clone(&self.machine));
-        let command = match self.machine.guest {
-            Guest::Windows => {
-                let folder = resources.windows_folder(drivers, read_only_share()).await?;
-                command(r"C:\Windows\System32\pnputil.exe").args([
-                    "/add-driver",
-                    &format!(r"{folder}\*.inf"),
-                    "/subdirs",
-                    "/install",
-                ])
+        let mut resources = Held::new(Resources::new(Arc::clone(&self.machine)));
+        let installed = async {
+            let command = match self.machine.guest {
+                Guest::Windows => {
+                    let folder = resources.windows_folder(drivers, read_only_share()).await?;
+                    command(r"C:\Windows\System32\pnputil.exe").args([
+                        "/add-driver",
+                        &format!(r"{folder}\*.inf"),
+                        "/subdirs",
+                        "/install",
+                    ])
+                }
+                Guest::Linux => {
+                    let disk = resources.linux_drivers(drivers).await?;
+                    // The agent's tool writes next to the read-only disk.
+                    let writable = format!("/run/drivers/{}", Guid::new()?);
+                    command("/bin/install-drivers").args([writable, disk])
+                }
+            };
+            let output = command.output_async().await?;
+            let code = output.status.code();
+            let nothing_newer = self.machine.guest == Guest::Windows && code == ERROR_NO_MORE_ITEMS;
+            if code != 0 && !nothing_newer {
+                let text = [output.stdout, output.stderr].concat();
+                let text = String::from_utf8_lossy(&text);
+                return Err(Error::with_detail(
+                    codes::E_FAIL,
+                    format!("installing drivers exited with {code}: {}", text.trim()),
+                ));
             }
-            Guest::Linux => {
-                let disk = resources.linux_drivers(drivers).await?;
-                // The agent's tool writes next to the read-only disk.
-                let writable = format!("/run/drivers/{}", Guid::new()?);
-                command("/bin/install-drivers").args([writable, disk])
-            }
+            Ok(())
         };
-        let output = command.output_async().await?;
-        let code = output.status.code();
-        let nothing_newer = self.machine.guest == Guest::Windows && code == ERROR_NO_MORE_ITEMS;
-        if code != 0 && !nothing_newer {
-            let text = [output.stdout, output.stderr].concat();
-            let text = String::from_utf8_lossy(&text);
-            return Err(Error::with_detail(
-                codes::E_FAIL,
-                format!("installing drivers exited with {code}: {}", text.trim()),
-            ));
-        }
+        let installed = installed.await;
+        let (resources, ()) = resources.unless_failed(installed).await?;
         Ok(InstalledDrivers {
             resources: resources.into(),
         })

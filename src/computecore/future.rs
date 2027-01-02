@@ -20,8 +20,9 @@ use std::time::Instant;
 
 use winerror_rs::{Result, codes};
 
+use super::blocking::run_blocking;
 use super::operation::{Operation, ProcessInfo};
-use crate::sync::{Promise, Wait};
+use crate::sync::{Promise, Wait, poll_with};
 
 /// An HCS call in progress, to await. It resolves to the call's result
 /// document, or to its error, as [`Operation::result`] returns them.
@@ -40,6 +41,9 @@ use crate::sync::{Promise, Wait};
 /// # Ok(())
 /// # }
 /// ```
+///
+/// `start` makes the call on this thread. [Some calls](super#async) only return
+/// once most of their work is done.
 ///
 /// Dropping the future stops waiting. It doesn't cancel the call.
 #[must_use = "the result is only known once the future is awaited"]
@@ -100,6 +104,67 @@ impl fmt::Debug for OperationFuture {
     }
 }
 
+/// Makes an HCS call that may take its time to return, as [`run_blocking`] runs
+/// it, also if this is dropped meanwhile. Gives what the call returned with the
+/// future for its result.
+pub(crate) async fn start_blocking<T: Send + 'static>(
+    call: impl FnOnce(&Operation) -> Result<T> + Send + 'static,
+) -> Result<(OperationFuture, T)> {
+    run_blocking(|| start_with(call)).await
+}
+
+/// [`start_blocking`] for a call on the handle of `target`. The future doesn't
+/// need that any more.
+///
+/// `shared` is another value with the same handle, which then stays open until
+/// the call has returned. There is none if the handle is somebody else's, who
+/// may close it as soon as the future is gone. So this makes the call itself.
+pub(crate) fn start_on<S, T, F>(
+    target: &S,
+    shared: Option<S>,
+    call: F,
+) -> impl Future<Output = Result<(OperationFuture, T)>> + Send + use<S, T, F>
+where
+    S: Send + 'static,
+    T: Send + 'static,
+    F: FnOnce(&S, &Operation) -> Result<T> + Send + 'static,
+{
+    let started = match shared {
+        Some(shared) => Err((shared, call)),
+        None => Ok(start_with(|operation| call(target, operation))),
+    };
+    async {
+        match started {
+            Ok(started) => started,
+            Err((shared, call)) => start_blocking(move |operation| call(&shared, operation)).await,
+        }
+    }
+}
+
+/// [`start_on`] with the result of the call, which returns nothing else.
+pub(crate) fn call_on<S, F>(
+    target: &S,
+    shared: Option<S>,
+    call: F,
+) -> impl Future<Output = Result<String>> + Send + use<S, F>
+where
+    S: Send + 'static,
+    F: FnOnce(&S, &Operation) -> Result<()> + Send + 'static,
+{
+    let started = start_on(target, shared, call);
+    async { started.await?.0.await }
+}
+
+/// [`OperationFuture::start`] for a call that returns something.
+fn start_with<T>(call: impl FnOnce(&Operation) -> Result<T>) -> Result<(OperationFuture, T)> {
+    let mut value = None;
+    let started = OperationFuture::start(|operation| {
+        value = Some(call(operation)?);
+        Ok(())
+    })?;
+    Ok((started, value.expect("the call was made")))
+}
+
 /// Blocks this thread until `future` is ready.
 pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
     match block_on_until(future, None) {
@@ -109,7 +174,8 @@ pub(crate) fn block_on<F: Future>(future: F) -> F::Output {
 }
 
 /// Blocks this thread until `future` is ready, or gives up with `None` at
-/// `deadline`.
+/// `deadline`. So with a deadline, the future itself [must not
+/// block](may_block).
 pub(crate) fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) -> Option<F::Output> {
     /// Remembers that it was woken: something else that blocks this thread, in
     /// the future itself, may use up the `unpark`.
@@ -124,8 +190,9 @@ pub(crate) fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) ->
     let waker = Waker::from(Arc::clone(&task));
     let mut context = Context::from_waker(&waker);
     let mut future = core::pin::pin!(future);
+    let mut poll = || poll_with(deadline.is_none(), || future.as_mut().poll(&mut context));
     loop {
-        if let Poll::Ready(output) = future.as_mut().poll(&mut context) {
+        if let Poll::Ready(output) = poll() {
             return Some(output);
         }
         while !task.1.swap(false, Ordering::Acquire) {
@@ -134,7 +201,7 @@ pub(crate) fn block_on_until<F: Future>(future: F, deadline: Option<Instant>) ->
                 Some(deadline) => {
                     let Some(left) = deadline.checked_duration_since(Instant::now()) else {
                         // One more look, as the value may have come just now.
-                        return match future.as_mut().poll(&mut context) {
+                        return match poll() {
                             Poll::Ready(output) => Some(output),
                             Poll::Pending => None,
                         };

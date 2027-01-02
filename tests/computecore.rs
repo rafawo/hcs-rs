@@ -145,6 +145,33 @@ fn unused_operation_with_callback_frees_it() {
     );
 }
 
+/// What a call was given stays open until its operation is gone, whatever the
+/// caller does with the original.
+#[test]
+fn an_operation_keeps_a_copy_of_its_socket() {
+    use std::io::{ErrorKind, Read};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::windows::io::AsSocket;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let near = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+    let (mut far, _) = listener.accept().unwrap();
+    far.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let operation = Operation::new().unwrap();
+    let uri = computecore::LIVE_MIGRATION_SOCKET;
+    match operation.add_socket(uri, near.as_socket()) {
+        // Windows Server 2022 can't do this.
+        Err(error) if error.code() == codes::ERROR_PROC_NOT_FOUND => return,
+        added => added.unwrap(),
+    }
+    drop(near);
+    let waited = far.read(&mut [0]).unwrap_err();
+    assert_eq!(waited.kind(), ErrorKind::TimedOut, "{waited:?}");
+    drop(operation);
+    assert_eq!(far.read(&mut [0]).unwrap(), 0);
+}
+
 #[test]
 fn notifications_report_completion() {
     for progress in [false, true] {

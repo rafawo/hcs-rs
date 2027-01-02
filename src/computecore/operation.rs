@@ -187,6 +187,9 @@ struct State {
     /// Whether HCS took a call on it.
     started: AtomicBool,
     callbacks: Mutex<Callbacks>,
+    /// Copies of the handles that its calls were given. Nobody says for how long
+    /// HCS uses them.
+    lent: Mutex<Vec<Box<dyn Send>>>,
 }
 
 /// HCS may call back while another thread drops the operation. So that the
@@ -205,6 +208,7 @@ impl State {
             has_callback,
             started: AtomicBool::new(false),
             callbacks: Mutex::default(),
+            lent: Mutex::default(),
         })
     }
 
@@ -532,9 +536,10 @@ impl Operation {
         Ok((!process.is_null()).then_some(process))
     }
 
-    /// Hands a file or job object to the call the operation starts next,
-    /// under `uri`. Keep it open until that call has completed. Windows Server
-    /// 2025 has this, Windows Server 2022 doesn't. **Not tested.**
+    /// Hands a file or job object to the call the operation starts next, under
+    /// `uri`. HCS gets a copy of the handle, which is closed with the
+    /// operation. Windows Server 2025 has this, Windows Server 2022 doesn't.
+    /// **Not tested.**
     pub fn add_resource(
         &self,
         resource_type: ResourceType,
@@ -545,33 +550,36 @@ impl Operation {
             ResourceType::File => HcsResourceTypeFile,
             ResourceType::Job => HcsResourceTypeJob,
         };
-        let uri = WideArg::new(uri)?;
-        // SAFETY: the handle is open, `uri` is NUL-terminated, and the
-        // borrowed handle is valid for the call.
-        check(unsafe {
-            ffi::HcsAddResourceToOperation(
-                self.as_raw(),
-                kind,
-                uri.as_ptr(),
-                handle.as_raw_handle(),
-            )
-        }?)
+        let copy = handle.try_clone_to_owned()?;
+        self.lend(kind, uri, copy.as_raw_handle(), copy)
     }
 
     /// Hands a socket to the call the operation starts next, under `uri`,
-    /// such as [`LIVE_MIGRATION_SOCKET`](super::LIVE_MIGRATION_SOCKET). Keep it
-    /// open until that call has completed. Not in Microsoft's reference, and
-    /// not in Windows Server 2022.
+    /// such as [`LIVE_MIGRATION_SOCKET`](super::LIVE_MIGRATION_SOCKET). HCS gets
+    /// a copy of the handle, which is closed with the operation. Not in
+    /// Microsoft's reference, and not in Windows Server 2022.
     pub fn add_socket(&self, uri: &str, socket: BorrowedSocket<'_>) -> Result<()> {
         /// hcsshim's `HcsResourceTypeSocket`.
         const SOCKET: HCS_RESOURCE_TYPE = 4;
+        let copy = socket.try_clone_to_owned()?;
+        self.lend(SOCKET, uri, copy.as_raw_socket() as HANDLE, copy)
+    }
+
+    /// Gives HCS `handle`, which `owner` closes.
+    fn lend(
+        &self,
+        kind: HCS_RESOURCE_TYPE,
+        uri: &str,
+        handle: HANDLE,
+        owner: impl Send + 'static,
+    ) -> Result<()> {
         let uri = WideArg::new(uri)?;
-        let socket = socket.as_raw_socket() as HANDLE;
-        // SAFETY: the handle is open, `uri` is NUL-terminated, and the
-        // borrowed socket is open for the call.
+        // SAFETY: both handles are open, and `uri` is NUL-terminated.
         check(unsafe {
-            ffi::HcsAddResourceToOperation(self.as_raw(), SOCKET, uri.as_ptr(), socket)
-        }?)
+            ffi::HcsAddResourceToOperation(self.as_raw(), kind, uri.as_ptr(), handle)
+        }?)?;
+        lock(&self.state.lent).push(Box::new(owner));
+        Ok(())
     }
 
     /// Gives up ownership of the handle. Nothing closes it; close it later
@@ -579,13 +587,15 @@ impl Operation {
     /// while that runs.
     ///
     /// A callback stays registered until HCS has reported the completion, for
-    /// good if the handle is closed before that.
+    /// good if the handle is closed before that. Copies of handles that its
+    /// calls were given stay open for good.
     pub fn into_raw(mut self) -> RawHcsHandle {
         match self.callback.take() {
             Some(Callback::Completion(completion)) => completion.keep(),
             Some(Callback::Notifications(events)) => events.keep(),
             None => {}
         }
+        core::mem::forget(core::mem::take(&mut *lock(&self.state.lent)));
         self.owned = false;
         self.as_raw()
     }

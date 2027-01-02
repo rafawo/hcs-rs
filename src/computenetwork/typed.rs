@@ -156,6 +156,14 @@ impl Namespace {
         let settings = serde_json::json!({ "EndpointId": endpoint });
         self.modify(&request("Endpoint", change, settings))
     }
+
+    /// Takes the container `id` out of the namespace, which can't be deleted
+    /// while it is in there. HCS does that when a container stops, but not if
+    /// the service of HCS has ended, and the container with it.
+    pub fn remove_container(&self, id: &str) -> Result<()> {
+        let settings = serde_json::json!({ "ContainerId": id });
+        self.modify(&request("Container", RequestType::Remove, settings))
+    }
 }
 
 impl LoadBalancer {

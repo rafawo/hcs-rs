@@ -17,7 +17,7 @@ use winerror_rs::Result;
 use super::resources::{Addition, DiskOptions, DiskSlot, PmemOptions, ShareOptions, image_share};
 use super::{Resources, UtilityVm};
 use crate::Guid;
-use crate::computecore::block_on;
+use crate::computecore::{Held, block_on};
 use crate::schema::virtual_machines::resources::storage::{Attachment, VirtualSmbShareOptions};
 
 /// Creating a container in a VM attaches what it needs, and picks where.
@@ -84,8 +84,8 @@ impl UtilityVm {
         }
     }
 
-    fn resources(&self) -> Resources {
-        Resources::new(Arc::clone(&self.machine))
+    fn resources(&self) -> Held<Resources> {
+        Held::new(Resources::new(Arc::clone(&self.machine)))
     }
 }
 
@@ -232,9 +232,11 @@ impl DiskBuilder<'_> {
     }
 
     /// Attaches the disk as [`attach`](Self::attach) does.
+    /// If the future is dropped, another thread detaches it again.
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
-        let (slot, guest_path) = resources.attach_disk(&self.options).await?;
+        let attached = resources.attach_disk(&self.options).await;
+        let (resources, (slot, guest_path)) = resources.unless_failed(attached).await?;
         Ok(AttachedDevice {
             slot: Some(slot),
             guest_path,
@@ -273,9 +275,11 @@ impl PmemBuilder<'_> {
     }
 
     /// Attaches the layer as [`attach`](Self::attach) does.
+    /// If the future is dropped, another thread detaches it again.
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
-        let (device, path) = resources.attach_pmem(&self.path, &self.options).await?;
+        let attached = resources.attach_pmem(&self.path, &self.options).await;
+        let (resources, (device, path)) = resources.unless_failed(attached).await?;
         Ok(AttachedDevice {
             pmem_device: Some(device),
             guest_path: Some(path),
@@ -341,9 +345,11 @@ impl ShareBuilder<'_> {
     }
 
     /// Shares the folder or file as [`attach`](Self::attach) does.
+    /// If the future is dropped, another thread detaches it again.
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
-        let path = resources.attach_share(&self.path, self.options).await?;
+        let attached = resources.attach_share(&self.path, self.options).await;
+        let (resources, path) = resources.unless_failed(attached).await?;
         Ok(AttachedDevice {
             guest_path: Some(path),
             ..AttachedDevice::new(resources)
@@ -392,11 +398,13 @@ impl NetworkBuilder<'_> {
     }
 
     /// Adds the adapters as [`attach`](Self::attach) does.
+    /// If the future is dropped, another thread detaches them again.
     pub async fn attach_async(self) -> Result<AttachedDevice> {
         let mut resources = self.vm.resources();
-        resources
+        let attached = resources
             .attach_network(&self.namespace, self.guest_namespace, &self.adapters)
-            .await?;
+            .await;
+        let (resources, _) = resources.unless_failed(attached).await?;
         Ok(AttachedDevice::new(resources))
     }
 }

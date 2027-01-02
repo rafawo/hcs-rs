@@ -45,13 +45,19 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// A running container, and what it runs on.
 fn start(name: &str, build: impl FnOnce(ContainerBuilder) -> ContainerBuilder) -> Running {
+    let created = create(name, build);
+    created.container.start().unwrap();
+    created
+}
+
+/// What [`start`] starts.
+fn create(name: &str, build: impl FnOnce(ContainerBuilder) -> ContainerBuilder) -> Running {
     let (_, top) = nano::image();
     let dir = temp_dir(name);
     let sandbox = top.create_sandbox(&dir.join("sandbox.vhdx")).unwrap();
     let mounted = sandbox.mount(&top.layer_data().unwrap()).unwrap();
     let id = format!("hcs-rs-test-{name}-{}", std::process::id());
     let container = build(Container::builder(&id)).create(mounted).unwrap();
-    container.start().unwrap();
     Running {
         container,
         sandbox,
@@ -304,6 +310,33 @@ fn callbacks_drop_what_they_watch() {
     let kind = receiver.recv_timeout(TIMEOUT).unwrap();
     assert_eq!(kind, EventKind::SystemExited);
     std::fs::remove_dir_all(&running.dir).unwrap();
+}
+
+/// A call goes on when the thread that made it has ended, as those of a pool
+/// do.
+#[test]
+fn calls_outlive_their_threads() {
+    let created = create("threads", |builder| builder);
+    let system = created.container.system();
+    let call = |call: fn(&ComputeSystem, &Operation) -> hcs_rs::Result<()>| {
+        let made = std::thread::scope(|scope| {
+            let thread = scope.spawn(|| {
+                let operation = Operation::new().unwrap();
+                call(system, &operation).unwrap();
+                operation
+            });
+            thread.join().unwrap()
+        });
+        // HCS has an answer only now.
+        println!("{:?} when its thread has ended", made.result());
+        made.wait(Some(TIMEOUT)).unwrap();
+    };
+    call(|system, operation| system.start_with(operation, None));
+    let output = created.container.command("cmd").args(["/c", "ver"]);
+    assert!(output.output().unwrap().status.success());
+    call(|system, operation| system.terminate_with(operation, None));
+    created.container.close().unwrap();
+    std::fs::remove_dir_all(&created.dir).unwrap();
 }
 
 #[test]

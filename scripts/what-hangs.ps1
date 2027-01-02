@@ -35,6 +35,7 @@ $debugger = "${env:ProgramFiles(x86)}\Windows Kits\10\Debuggers\x64\cdb.exe"
 if (Test-Path $debugger) {
     foreach ($program in $programs) {
         "=== Stacks of $($program.Name), process $($program.Id)"
-        & $debugger -pv -p $program.Id -c '~*k; q'
+        # The symbols are beside the program.
+        & $debugger -pv -p $program.Id -lines -y (Split-Path $program.Path) -c '~*k; q'
     }
 }

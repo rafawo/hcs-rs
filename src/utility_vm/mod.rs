@@ -47,6 +47,16 @@
 //!
 //! The image's Windows build can be older than the host's. The host needs
 //! the Hyper-V feature, and everything here needs administrator rights.
+//!
+//! # If the Host Compute Service ends
+//!
+//! Microsoft's service can crash, or somebody stops it. VMs run on then, with
+//! everything in them, while containers without a VM end. All handles from
+//! before are useless: what they are used for fails, first with
+//! `HCS_E_SERVICE_DISCONNECT`. [`UtilityVm::close`] and dropping a
+//! [`UtilityVm`] stop the VM all the same. For anything else,
+//! [open](ComputeSystem::open) the VM by its ID. No handle leads to the
+//! containers in it any more, or to their processes.
 
 mod attach;
 #[cfg(feature = "confidential")]
@@ -59,14 +69,14 @@ mod saved;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
-use winerror_rs::Result;
+use winerror_rs::{Result, codes};
 
 use crate::Guid;
-use crate::computecore::{ComputeSystem, block_on};
+use crate::computecore::{ComputeSystem, Held, block_on, run_blocking, to_the_end};
 use crate::container::{Command, Runner, system};
 use crate::error::unexpected;
 #[cfg(feature = "guest")]
@@ -86,9 +96,11 @@ use crate::schema::virtual_machines::resources::{
     Chipset, ComPort, HvSocket, LinuxKernelDirect, Uefi, UefiBootDevice, UefiBootEntry,
 };
 use crate::schema::virtual_machines::{Devices, GuestConnection};
+use crate::sync::lock;
 
 pub use attach::{AttachedDevice, DiskBuilder, NetworkBuilder, PmemBuilder, ShareBuilder};
 pub use cpu_group::CpuGroup;
+use migration::Migration;
 pub use migration::MigrationInfo;
 pub use pci::{AssignedDevice, InstalledDrivers};
 use resources::Access;
@@ -322,10 +334,15 @@ impl UtilityVmBuilder {
     }
 
     /// Creates the VM as [`create`](Self::create) does.
+    /// If the future is dropped, HCS goes on, and the VM is closed as soon as it
+    /// is there. Until then, it keeps its ID and its files.
     pub async fn create_async(self) -> Result<UtilityVm> {
-        let files = self.files.iter();
-        let files = files.map(|file| Access::grant(&self.id, file));
-        let files = files.collect::<Result<_>>()?;
+        let (id, files) = (self.id.clone(), self.files);
+        let grant = move || {
+            let files = files.iter().map(|file| Access::grant(&id, file));
+            files.collect::<Result<Vec<_>>>()
+        };
+        let files = run_blocking(grant).await?;
         let sends_log = match &self.machine.chipset.linux_kernel_direct {
             Some(kernel) => kernel.kernel_cmd_line.contains("vsockexec"),
             // The files of a confidential VM have a command line of their own.
@@ -342,25 +359,39 @@ impl UtilityVmBuilder {
             ..schema::ComputeSystem::default()
         };
         let document = to_json(&system);
-        let system = ComputeSystem::create_async(&self.id, &document).await?;
-        Ok(UtilityVm {
-            machine: Arc::new(Machine {
-                id: self.id,
-                system: Arc::new(system),
-                _files: files,
-                template: self.template,
-                arriving: AtomicBool::new(arriving),
-                transferred: Arc::default(),
-                confidential: self.confidential,
-                unread_log: AtomicBool::new(sends_log),
-                hcs_has_agent,
-                #[cfg(feature = "guest")]
-                agent: Arc::default(),
-                guest: self.guest,
-                devices: Mutex::new(devices),
-                sharing: resources::Sharing::default(),
-            }),
-        })
+        let (id, guest, confidential) = (self.id, self.guest, self.confidential);
+        // HCS goes on if nobody waits for it any more. The VM then keeps its
+        // files and its template until it is there, and is closed.
+        let creating = to_the_end(async move {
+            let used = Held::new((files, self.template));
+            let created = ComputeSystem::create_async(&id, &document).await;
+            let ((files, template), system) = used.unless_failed(created).await?;
+            let system = Arc::new(system);
+            {
+                let mut latest = lock(&LATEST);
+                latest.retain(|_, system| system.strong_count() > 0);
+                latest.insert(id.clone(), Arc::downgrade(&system));
+            }
+            Ok(UtilityVm {
+                machine: Arc::new(Machine {
+                    id,
+                    system,
+                    over: AtomicBool::new(false),
+                    _files: files,
+                    template,
+                    migration: Arc::new(Mutex::new(Migration::new(arriving))),
+                    confidential,
+                    unread_log: AtomicBool::new(sends_log),
+                    hcs_has_agent,
+                    #[cfg(feature = "guest")]
+                    agent: Arc::default(),
+                    guest,
+                    devices: Mutex::new(devices),
+                    sharing: resources::Sharing::default(),
+                }),
+            })
+        });
+        creating.await
     }
 }
 
@@ -378,14 +409,14 @@ pub(crate) struct Machine {
     pub(crate) guest: Guest,
     /// Shared with what waits for its exit without keeping the VM running.
     pub(crate) system: Arc<ComputeSystem>,
+    /// Whether it has stopped, or takes so long that nobody waits any more.
+    over: AtomicBool,
     /// What the VM was created with. It stopped before this is dropped.
     _files: Vec<Access>,
     /// The VM that this one was cloned from, which must outlive it.
     template: Option<Arc<Machine>>,
-    /// Whether it is the destination of a live migration that isn't finished.
-    arriving: AtomicBool,
-    /// Whether all of it was sent or received, and that isn't finished.
-    transferred: Arc<AtomicBool>,
+    /// Its live migration, which goes on if nobody waits for it any more.
+    migration: Arc<Mutex<Migration>>,
     /// Whether its agent expects a security policy.
     #[cfg_attr(not(feature = "guest"), allow(dead_code))]
     pub(crate) confidential: bool,
@@ -447,11 +478,54 @@ fn default_sockets() -> HvSocket {
     }
 }
 
+/// The compute system that got an ID last, for each ID of this program's VMs. A
+/// new VM can have the ID of one that has stopped, but wasn't dropped yet.
+static LATEST: Mutex<BTreeMap<String, Weak<ComputeSystem>>> = Mutex::new(BTreeMap::new());
+
+impl Machine {
+    /// Whether no later VM of this program has its ID.
+    fn is_latest(&self) -> bool {
+        let latest = lock(&LATEST).get(&self.id).map(Weak::as_ptr);
+        latest == Some(Arc::as_ptr(&self.system))
+    }
+
+    /// Stops the VM at once, and resolves when it has stopped.
+    async fn stop(&self) -> Result<()> {
+        if self.over.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        match system::stop(&self.system).await {
+            // A VM runs on if the service of HCS ends, and nothing but its ID
+            // leads to it then.
+            Err(error) if self.is_latest() => {
+                if let Some(system) = system::reopen(&self.id, error).await? {
+                    system::stop(&system).await?;
+                }
+            }
+            stopped => stopped?,
+        }
+        self.over.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Stops the VM, and waits for it for a minute at most. Does nothing if it
+    /// was given up before.
+    fn close(&self) -> Result<()> {
+        let stopped = system::within(Some(CLOSE_TIMEOUT), self.stop());
+        if let Err(error) = &stopped {
+            if error.code() == codes::HCS_E_OPERATION_TIMEOUT {
+                self.over.store(true, Ordering::Relaxed);
+            }
+        }
+        stopped
+    }
+}
+
 impl Drop for Machine {
     /// Closing the handle would stop the VM too, but in the background, with
     /// its files still in use.
     fn drop(&mut self) {
-        let _ = system::within(Some(CLOSE_TIMEOUT), system::stop(&self.system));
+        let _ = self.close();
     }
 }
 
@@ -784,15 +858,21 @@ impl UtilityVm {
     ///
     /// For the guest this is a power failure. What it didn't write to its disks
     /// yet is lost, so close containers and detach disks before.
+    ///
+    /// If the VM takes longer than a minute to stop, this fails with
+    /// `HCS_E_OPERATION_TIMEOUT`, and the VM keeps its files for as long as it
+    /// takes.
     pub fn close(self) -> Result<()> {
-        system::within(Some(CLOSE_TIMEOUT), system::stop(self.system()))
+        self.machine.close()
     }
 
     /// Stops the VM as [`close`](Self::close) does, but waits for it as long
-    /// as it takes.
+    /// as it takes. If the future is dropped, another thread does the rest as
+    /// `close` does.
     pub async fn close_async(self) -> Result<()> {
-        let stopped = system::stop(self.system()).await;
-        Machine::let_go(self.machine).await;
+        let machine = Held::new(self.machine);
+        let stopped = machine.stop().await;
+        Machine::let_go(machine).await;
         stopped
     }
 }

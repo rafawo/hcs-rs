@@ -28,11 +28,26 @@
 //!
 //! Every call that takes an [`Operation`] also has an `*_async` form, and
 //! [`Process::wait_for_exit_async`] and [`ComputeSystem::wait_for_exit_async`]
-//! resolve on exit. They work with any async runtime. The functions of this
-//! module, and opening a system or a process, only have a blocking form, as in
-//! Windows. A process's standard pipes are [`PipeReader`] and [`PipeWriter`],
-//! which block by default and implement the futures-io traits with the `async`
-//! feature and tokio's with the `tokio` feature.
+//! resolve on exit. They work with any async runtime, and don't block its
+//! threads. Some calls only return once Windows has done most of the work,
+//! which can wait for a program or for the agent in a VM. So the `*_async`
+//! functions make their calls on threads of their own:
+//!
+//! - Dropping the future doesn't stop a call that has begun, and the handle
+//!   stays open until the call returns. If a Linux VM is paused, many calls for
+//!   its containers only return when it goes on.
+//! - The call has the rights of this process, also if the thread that awaits it
+//!   impersonates somebody. The blocking functions make their calls on the
+//!   caller's thread.
+//! - Somebody else's handle, as in [`ComputeSystem::borrow_raw`], can close as
+//!   soon as the future is gone. So that future makes the call itself, which
+//!   can block the thread that polls it.
+//!
+//! The functions of this module, and opening a system or a process, only have
+//! a blocking form, as in Windows. A process's standard pipes are
+//! [`PipeReader`] and [`PipeWriter`], which block by default and implement the
+//! futures-io traits with the `async` feature and tokio's with the `tokio`
+//! feature.
 //!
 //! # Windows versions
 //!
@@ -43,21 +58,25 @@
 //! Windows feature that has it was turned on: the program has to start again.
 //! Functions marked "Added in Windows Server 2022" also exist in Windows 11.
 
-#[cfg(any(feature = "containers", feature = "sockets"))]
+#[cfg(feature = "containers")]
+mod background;
 mod blocking;
 mod event;
 mod ffi;
 mod future;
+mod object;
 mod operation;
 pub(crate) mod pipe;
 mod process;
 mod service;
 mod system;
 
+#[cfg(feature = "containers")]
+pub(crate) use background::{Held, sleep, to_the_end};
 #[cfg(any(feature = "containers", feature = "sockets"))]
 pub(crate) use blocking::on_pool;
 #[cfg(feature = "containers")]
-pub(crate) use blocking::{drop_on_pool, sleep};
+pub(crate) use blocking::{drop_on_pool, run_blocking};
 pub use event::{Event, EventKind, EventOptions};
 pub use future::OperationFuture;
 #[cfg(any(feature = "containers", feature = "sockets"))]

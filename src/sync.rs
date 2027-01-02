@@ -10,6 +10,7 @@
 
 #![allow(dead_code, reason = "not every feature needs all of them")]
 
+use core::cell::Cell;
 use core::ffi::c_void;
 use core::fmt;
 use core::future::{Future, poll_fn};
@@ -222,6 +223,29 @@ pub(crate) async fn race<T>(first: impl Future<Output = T>, second: impl Future<
     .await
 }
 
+thread_local! {
+    static MAY_BLOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Whether the future that is being polled may block this thread, because a
+/// blocking function without a time limit waits for it here. An async runtime
+/// has other tasks for its threads, and a callback of Windows has to return.
+pub(crate) fn may_block() -> bool {
+    MAY_BLOCK.get()
+}
+
+/// Calls `poll`, which polls a future that [`may_block`] this thread or not.
+pub(crate) fn poll_with<T>(may_block: bool, poll: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            MAY_BLOCK.set(self.0);
+        }
+    }
+    let _restore = Restore(MAY_BLOCK.replace(may_block));
+    poll()
+}
+
 /// Runs `future` in the background, without a runtime or a thread for it:
 /// whoever wakes it polls it. It must not block, as that can be a callback of
 /// Windows.
@@ -254,9 +278,9 @@ impl Wake for Detached {
             let seen = self.wakes.load(Ordering::Acquire);
             {
                 let mut future = lock(&self.future);
-                let done = future
-                    .as_mut()
-                    .is_some_and(|future| future.as_mut().poll(&mut context).is_ready());
+                let done = future.as_mut().is_some_and(|future| {
+                    poll_with(false, || future.as_mut().poll(&mut context)).is_ready()
+                });
                 if done {
                     *future = None;
                 }
@@ -354,6 +378,21 @@ mod tests {
         first.set(1);
         let both = pin!(race(first.wait(), second.wait()));
         assert_eq!(both.poll(&mut task), Poll::Ready(1));
+    }
+
+    #[test]
+    fn who_polls_says_whether_to_block() {
+        assert!(!may_block());
+        poll_with(true, || {
+            assert!(may_block());
+            let (sender, in_background) = std::sync::mpsc::channel();
+            detach(async move { sender.send(may_block()).unwrap() });
+            assert_eq!(in_background.try_recv(), Ok(false));
+            let panicked = std::panic::catch_unwind(|| poll_with(false, || panic!("on purpose")));
+            assert!(panicked.is_err());
+            assert!(may_block());
+        });
+        assert!(!may_block());
     }
 
     #[test]

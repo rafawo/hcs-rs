@@ -54,8 +54,10 @@
 //! a VM.
 //!
 //! Calls that wait have a blocking and an `*_async` form. The async ones
-//! work with any runtime. Short calls that Windows has in no other form, such
-//! as the one that detaches a container's disk, block the thread there too.
+//! work with any runtime, and don't block its threads: what takes its time in
+//! Windows runs on other threads, with the rights of this process, as
+//! [`computecore`](crate::computecore#async) describes. So do the calls of
+//! blocking functions that have a limit, such as [`Container::close`].
 
 mod child;
 mod command;
@@ -78,7 +80,7 @@ use std::time::Duration;
 use winerror_rs::Result;
 
 use crate::Guid;
-use crate::computecore::{ComputeSystem, block_on};
+use crate::computecore::{ComputeSystem, Held, block_on, run_blocking, to_the_end};
 use crate::error::invalid;
 #[cfg(feature = "sockets")]
 use crate::error::unexpected;
@@ -98,7 +100,6 @@ use crate::storage::{MountedSandbox, Sandbox};
 #[cfg(feature = "sockets")]
 use crate::sync::lock;
 use crate::utility_vm::{Guest, Resources, UtilityVm};
-use command::Start;
 use credentials::CredentialGuard;
 use namespace::OwnNamespace;
 
@@ -270,16 +271,21 @@ impl ContainerBuilder {
 
     /// Gets the credentials that the container needs, if any. A container in
     /// a VM reaches them with the Hyper-V socket that this returns.
-    fn credentials(
+    async fn credentials(
         &mut self,
         transport: CcgTransport,
-    ) -> Result<(Option<CredentialGuard>, Option<CcgHvSocketServiceConfig>)> {
-        let Some(spec) = &self.credential_spec else {
-            return Ok((None, None));
+    ) -> Result<(
+        Held<Option<CredentialGuard>>,
+        Option<CcgHvSocketServiceConfig>,
+    )> {
+        let Some(spec) = self.credential_spec.take() else {
+            return Ok((Held::new(None), None));
         };
-        let (guard, instance) = CredentialGuard::add(&self.id, spec, transport)?;
+        let id = self.id.clone();
+        let add = move || CredentialGuard::add(&id, &spec, transport);
+        let (guard, instance) = run_blocking(add).await?;
         self.container.container_credential_guard = Some(instance.credential_guard);
-        Ok((Some(guard), instance.hvsocket_config))
+        Ok((Held::new(Some(guard)), instance.hvsocket_config))
     }
 
     /// Gives the container an empty namespace, unless its document says where
@@ -305,15 +311,21 @@ impl ContainerBuilder {
         block_on(self.create_async(sandbox))
     }
 
-    /// Creates the container as [`create`](Self::create) does.
+    /// Creates the container as [`create`](Self::create) does. If the future is
+    /// dropped, another thread closes the container as soon as it is there.
     pub async fn create_async(mut self, sandbox: MountedSandbox) -> Result<Container> {
-        if self.container.isolation_type.is_some() {
-            return Err(invalid(
-                "without a VM, a host process container is a `HostProcessContainer`",
-            ));
-        }
-        let (credentials, _) = self.credentials(CcgTransport::LRPC)?;
-        let namespace = self.own_namespace().await;
+        let sandbox = Held::new(sandbox);
+        let prepared = async {
+            if self.container.isolation_type.is_some() {
+                return Err(invalid(
+                    "without a VM, a host process container is a `HostProcessContainer`",
+                ));
+            }
+            let (credentials, _) = self.credentials(CcgTransport::LRPC).await?;
+            Ok((credentials, self.own_namespace().await))
+        };
+        let prepared = prepared.await;
+        let (sandbox, (credentials, namespace)) = sandbox.unless_failed(prepared).await?;
         for mapped in &mut self.container.mapped_directories {
             if let Some(path) = real_file(Path::new(&mapped.host_path)) {
                 mapped.host_path = path;
@@ -322,13 +334,17 @@ impl ContainerBuilder {
         let storage = &mut self.container.storage;
         storage.layers = sandbox.layers().layers.clone();
         storage.path = sandbox.path().display().to_string();
+        let root = Root::Host {
+            sandbox,
+            namespace: self.container.networking.namespace.parse().ok(),
+        };
         let system = schema::ComputeSystem {
             owner: self.owner,
             container: Some(self.container),
             should_terminate_on_last_handle_closed: true,
             ..schema::ComputeSystem::default()
         };
-        let root = Root::Host(sandbox);
+        let credentials = credentials.take();
         Container::create(self.id, to_json(&system), root, namespace, credentials).await
     }
 
@@ -358,6 +374,8 @@ impl ContainerBuilder {
     }
 
     /// Creates the container in `vm` as [`create_in`](Self::create_in) does.
+    /// If the future is dropped, another thread closes the container as soon as
+    /// it is there, and detaches what it needed from the VM.
     pub async fn create_in_async(
         mut self,
         vm: &UtilityVm,
@@ -373,21 +391,27 @@ impl ContainerBuilder {
             ));
         }
         let own_namespace = self.own_namespace().await;
-        // Removes what it added if something fails.
-        let mut resources = Resources::new(Arc::clone(&vm.machine));
-        let (credentials, socket) = self.credentials(CcgTransport::HvSocket)?;
-        if let Some(socket) = socket {
-            let config = socket.service_config.unwrap_or_default();
-            resources.socket_service(socket.service_id, &config).await?;
-        }
-        let (layers, path) = resources.windows_storage(sandbox, layers).await?;
-        self.container.storage.layers = layers;
-        self.container.storage.path = path;
-        resources.mappings(&mut self.container).await?;
-        let namespace = &self.container.networking.namespace;
-        if !namespace.is_empty() {
-            resources.network(namespace).await?;
-        }
+        // Removes what it added if something fails, and then the namespace.
+        let mut used = Held::new((Resources::new(Arc::clone(&vm.machine)), own_namespace));
+        let (resources, _) = &mut *used;
+        let attached = async {
+            let (credentials, socket) = self.credentials(CcgTransport::HvSocket).await?;
+            if let Some(socket) = socket {
+                let config = socket.service_config.unwrap_or_default();
+                resources.socket_service(socket.service_id, &config).await?;
+            }
+            let (layers, path) = resources.windows_storage(sandbox, layers).await?;
+            self.container.storage.layers = layers;
+            self.container.storage.path = path;
+            resources.mappings(&mut self.container).await?;
+            let namespace = &self.container.networking.namespace;
+            if !namespace.is_empty() {
+                resources.network(namespace).await?;
+            }
+            Ok(credentials)
+        };
+        let attached = attached.await;
+        let ((resources, own_namespace), credentials) = used.unless_failed(attached).await?;
         let host_process = self.container.isolation_type == Some(IsolationType::HostProcess);
         let hosted = schema::HostedSystem {
             schema_version: schema::Version::default(),
@@ -402,6 +426,7 @@ impl ContainerBuilder {
         };
         let root = Root::Vm(resources);
         let document = to_json(&system);
+        let credentials = credentials.take();
         let container = Container::create(self.id, document, root, own_namespace, credentials);
         let mut container = container.await?;
         container.host_process = host_process;
@@ -420,7 +445,11 @@ fn real_file(path: &Path) -> Option<String> {
 /// Where a container is, and what it has there.
 #[derive(Debug)]
 enum Root {
-    Host(MountedSandbox),
+    Host {
+        sandbox: MountedSandbox,
+        /// The HCN namespace that it is in.
+        namespace: Option<Guid>,
+    },
     Vm(Resources),
 }
 
@@ -468,7 +497,7 @@ impl Container {
             #[cfg(feature = "sockets")]
             address: Mutex::default(),
         };
-        let creating = Start::new(async move {
+        let creating = to_the_end(async move {
             let system = ComputeSystem::create_async(&container.id, &document).await;
             let created = system.map(|system| {
                 container.system = Some(Arc::new(system));
@@ -479,7 +508,8 @@ impl Container {
             (container, created)
         });
         let (container, created) = creating.await;
-        created.map(|()| container)
+        let (container, ()) = Held::new(container).unless_failed(created).await?;
+        Ok(container)
     }
 
     /// Describes a new container. No other compute system can have the same
@@ -647,7 +677,7 @@ impl Container {
     /// The job object that the container's processes are in.
     fn job(&self) -> Result<job::Job> {
         match self.root {
-            Some(Root::Host(_)) => job::Job::open_container(&self.id),
+            Some(Root::Host { .. }) => job::Job::open_container(&self.id),
             _ => Err(invalid("only for a process-isolated container")),
         }
     }
@@ -720,7 +750,8 @@ impl Container {
     /// everything that its programs and services have to write, call
     /// [`shutdown`](Self::shutdown) and [`wait`](Self::wait) first.
     ///
-    /// If it takes longer than a minute to stop, this fails with
+    /// This waits for a minute at most until the container has stopped, and for
+    /// another one until what it used is free, and then fails with
     /// `HCS_E_OPERATION_TIMEOUT`. In a VM, that happens if a program has written
     /// more than its pipe holds and nobody reads it: read its output or drop the
     /// [`Child`] before. What the container uses in the VM then stays there.
@@ -729,10 +760,15 @@ impl Container {
     }
 
     /// Closes the container as [`close`](Self::close) does, but waits for it
-    /// to stop as long as it takes.
-    pub async fn close_async(mut self) -> Result<()> {
-        let stopped = self.stop().await;
-        stopped.and(self.free().await)
+    /// to stop as long as it takes. If the future is dropped, another thread does
+    /// the rest as `close` does. To limit the wait and still see the end, spawn
+    /// the future as a task, and wait for the task with a timeout.
+    pub async fn close_async(self) -> Result<()> {
+        let mut container = Held::new(self);
+        let stopped = container.stop().await;
+        let freed = container.free().await;
+        drop(container.take());
+        stopped.and(freed)
     }
 
     fn close_inner(&mut self) -> Result<()> {
@@ -749,10 +785,21 @@ impl Container {
 
     /// Stops the container, unless that is done already.
     async fn stop(&mut self) -> Result<()> {
-        let stopped = match &self.system {
+        let mut stopped = match &self.system {
             Some(system) => system::stop(system).await,
             None => Ok(()),
         };
+        if let (Err(error), Some(Root::Host { namespace, .. })) = (&stopped, &self.root) {
+            // Without a VM, it ends with the service of HCS. If there is one
+            // with its ID again, that is somebody else's.
+            let reopened = system::reopen(&self.id, error.clone()).await;
+            if matches!(reopened, Ok(None)) {
+                stopped = Ok(());
+                if let Some(namespace) = *namespace {
+                    namespace::take_out(self.id.clone(), namespace).await;
+                }
+            }
+        }
         self.system = None;
         stopped
     }
@@ -764,7 +811,7 @@ impl Container {
             _ => Ok(()),
         };
         let unmounted = match self.root.take() {
-            Some(Root::Host(sandbox)) => sandbox.unmount(),
+            Some(Root::Host { sandbox, .. }) => run_blocking(move || sandbox.unmount()).await,
             Some(Root::Vm(resources)) => {
                 resources.let_go().await;
                 Ok(())
@@ -775,10 +822,10 @@ impl Container {
             Some(namespace) => namespace.close().await,
             None => Ok(()),
         };
-        let removed = self
-            .credentials
-            .take()
-            .map_or(Ok(()), CredentialGuard::close);
+        let removed = match self.credentials.take() {
+            Some(credentials) => run_blocking(move || credentials.close()).await,
+            None => Ok(()),
+        };
         released.and(unmounted).and(deleted).and(removed)
     }
 

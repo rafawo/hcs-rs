@@ -26,6 +26,7 @@ use self::user::Account;
 use super::CLOSE_TIMEOUT;
 use super::job::Job;
 use super::system::within;
+use crate::computecore::{Held, run_blocking};
 use crate::dll::{Dll, dll_functions};
 use crate::error::io_error;
 use crate::ffi::{WideArg, check};
@@ -339,10 +340,14 @@ impl HostProcessContainer {
     }
 
     /// Closes the container as [`close`](Self::close) does, but waits for its
-    /// processes to stop as long as it takes.
-    pub async fn close_async(mut self) -> Result<()> {
-        let stopped = stop(self.job()).await;
-        stopped.and(self.clean_up())
+    /// processes to stop as long as it takes. If the future is dropped, another
+    /// thread does the rest as `close` does.
+    pub async fn close_async(self) -> Result<()> {
+        let container = Held::new(self);
+        let stopped = stop(container.job()).await;
+        let mut container = container.take();
+        let cleaned = run_blocking(move || container.clean_up()).await;
+        stopped.and(cleaned)
     }
 
     fn close_inner(&mut self) -> Result<()> {
