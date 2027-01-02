@@ -78,6 +78,10 @@
 //! A container on the host has the settings in its own document, at
 //! `hvsocket.config`. In a Linux VM the service is a port: see
 //! [`vsock_service_id`].
+//!
+//! Before you end only one direction of a connection to a VM, as tokio's
+//! `copy_bidirectional` does, read [`HvSocketStream::close_write`]: a bug of
+//! Windows can leave the VM running for good.
 
 #[cfg(feature = "containers")]
 mod address_info;
@@ -87,9 +91,11 @@ mod named_pipe;
 use core::fmt::Display;
 use core::time::Duration;
 use std::io;
+use std::sync::Arc;
 use std::time::Instant;
 
 use crate::computecore::block_on_until;
+use crate::computecore::request::Handle;
 use crate::error::io_error;
 
 #[cfg(feature = "containers")]
@@ -224,6 +230,11 @@ fn accept_within<T>(
         let what = "no client connected in time";
         Err(io::Error::new(io::ErrorKind::TimedOut, what))
     })
+}
+
+/// Gets a handle ready for requests, or closes it.
+fn bound(handle: Handle) -> io::Result<Arc<Handle>> {
+    handle.bind().map_err(|(error, _)| error)
 }
 
 /// Says what failed with `error`, and keeps its code.

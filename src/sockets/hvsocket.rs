@@ -19,6 +19,7 @@ use std::os::windows::io::{
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Networking::WinSock::{
     AF_HYPERV, AcceptEx, INVALID_SOCKET, SO_UPDATE_ACCEPT_CONTEXT, SOCK_STREAM, SOCKADDR, SOCKET,
     SOL_SOCKET, SOMAXCONN, WSA_FLAG_NO_HANDLE_INHERIT, WSA_FLAG_OVERLAPPED, WSADATA, WSASocketW,
@@ -31,8 +32,10 @@ use windows_sys::Win32::System::Hypervisor::{
 use windows_sys::core::GUID;
 use winutils_rs::guid::Guid;
 
-use super::{accept_within, failed, stream};
-use crate::computecore::pipe::{Ending, Handle, Pipe, Request, duplex, os_error};
+use super::{accept_within, bound, failed, stream};
+use crate::computecore::pipe::{Ending, Pipe, duplex, os_error};
+use crate::computecore::request::{Handle, Request};
+use crate::computecore::socket::Socket;
 use crate::computecore::{PipeReader, PipeWriter, block_on, on_pool};
 use crate::ffi::{from_raw_guid, timeout_ms};
 
@@ -172,16 +175,10 @@ fn set_option(socket: &OwnedSocket, option: u32, value: u32) -> io::Result<()> {
     })
 }
 
-fn bind_to_pool(socket: OwnedSocket) -> io::Result<Arc<Pipe>> {
-    Pipe::bind(Handle::Socket(socket))
-        .map(Arc::new)
-        .map_err(|(error, _)| error)
-}
-
 /// A Hyper-V socket that listens for connections.
 pub struct HvSocketListener {
     addr: HvSocketAddr,
-    pipe: Arc<Pipe>,
+    socket: Arc<Handle>,
     /// Whether a connection stays when its VM is paused.
     lasting: bool,
     /// The accept in progress, with the socket for the connection.
@@ -207,7 +204,7 @@ impl HvSocketListener {
     }
 
     fn new(addr: HvSocketAddr, lasting: bool) -> io::Result<Self> {
-        let listening = || -> io::Result<Arc<Pipe>> {
+        let listening = || -> io::Result<Arc<Handle>> {
             let socket = new_socket(lasting)?;
             let address = addr.to_raw();
             // SAFETY: the socket is open and the address has the size passed.
@@ -216,9 +213,9 @@ impl HvSocketListener {
                 check(bind(raw(&socket), address, ADDRESS_LEN))?;
                 check(listen(raw(&socket), SOMAXCONN as i32))?;
             }
-            bind_to_pool(socket)
+            bound(Handle::Socket(Socket::new(socket)?))
         };
-        let pipe = listening().map_err(|error| {
+        let socket = listening().map_err(|error| {
             failed(
                 error,
                 format_args!("could not listen on Hyper-V socket {addr}"),
@@ -226,7 +223,7 @@ impl HvSocketListener {
         })?;
         Ok(Self {
             addr,
-            pipe,
+            socket,
             lasting,
             waiting: None,
         })
@@ -286,8 +283,8 @@ impl HvSocketListener {
     fn start_accept(&self) -> io::Result<(Arc<Request>, OwnedSocket)> {
         let socket = new_socket(self.lasting)?;
         let accepting = raw(&socket);
-        let request = Request::new(Arc::clone(&self.pipe));
-        request.start_with(|listening, buffer, overlapped| {
+        let request = Request::new(Arc::clone(&self.socket));
+        let accept = |listening: HANDLE, buffer: &mut Vec<u8>, overlapped| {
             buffer.resize(2 * ACCEPT_ADDRESS_LEN, 0);
             let mut received = 0;
             // SAFETY: both sockets are open, and the buffer has room for both
@@ -304,12 +301,14 @@ impl HvSocketListener {
                     overlapped,
                 ) != 0
             }
-        });
+        };
+        // SAFETY: the request is new, and this makes one call as described.
+        unsafe { request.start(accept) };
         Ok((request, socket))
     }
 
     fn accepted(&self, socket: OwnedSocket) -> io::Result<HvSocketStream> {
-        let listening = self.pipe.handle.raw() as SOCKET;
+        let listening = self.socket.raw() as SOCKET;
         let mut peer = SOCKADDR_HV::default();
         let mut len = ADDRESS_LEN;
         // SAFETY: the sockets are open, and the pointers are to values of the
@@ -344,7 +343,7 @@ impl AsRawSocket for HvSocketListener {
     /// The socket that listens, for calls such as `setsockopt`. Accepting with
     /// it is up to the listener.
     fn as_raw_socket(&self) -> RawSocket {
-        self.pipe.handle.raw() as RawSocket
+        self.socket.raw() as RawSocket
     }
 }
 
@@ -366,6 +365,10 @@ impl fmt::Debug for HvSocketListener {
 /// A connection between a host and a VM, or within one. Dropping it closes
 /// the connection, after an async write in progress is done, however long the
 /// other end takes to read.
+///
+/// The other end still gets everything that was written. But if it sends more than
+/// was read here, Windows may end the connection, and it loses what it hasn't read
+/// by then, as with TCP. So read to the end of its data first, if that matters.
 #[derive(Debug)]
 pub struct HvSocketStream {
     peer: HvSocketAddr,
@@ -376,7 +379,7 @@ pub struct HvSocketStream {
 
 impl HvSocketStream {
     fn new(socket: OwnedSocket, peer: HvSocketAddr) -> io::Result<Self> {
-        let pipe = bind_to_pool(socket)?;
+        let pipe = Pipe::new(bound(Handle::Socket(Socket::new(socket)?))?);
         let (reader, writer) = duplex(Arc::clone(&pipe), Ending::Close);
         Ok(Self {
             peer,
@@ -434,6 +437,23 @@ impl HvSocketStream {
 
     /// Stops writing, so the other end reads the end of the data. This end
     /// can still read.
+    ///
+    /// **Avoid this while a program in a VM still has something to send.** Rather
+    /// say how long a message is, or mark its end, and drop the whole stream when
+    /// everything is done. After this, Windows Server 2022 and 2025 have two bugs:
+    ///
+    /// - If the program closes its socket before all that it sent has been taken
+    ///   here, its VM can't stop any more, not even by terminating it, until the
+    ///   host restarts. So from now on, up to 64 pieces of 4 KiB are read ahead,
+    ///   which is enough for short answers.
+    /// - Of an answer from a Windows VM that is longer than 16 KiB, the rest can get
+    ///   lost. Up to 6 in 1,000 connections end like that, with an error.
+    ///
+    /// A program of your own in the VM avoids both if it waits a moment before it
+    /// closes its socket, such as 100 milliseconds, or on Windows sets `SO_LINGER`.
+    ///
+    /// If the stream is dropped after this, its socket stays open until the other
+    /// end closes too, or has sent more than what is read ahead.
     pub fn close_write(&mut self) -> io::Result<()> {
         block_on(self.close_write_async())
     }
@@ -450,7 +470,7 @@ impl AsRawSocket for HvSocketStream {
     /// The socket, for calls such as `getsockopt`. Reading or writing with it
     /// is up to the stream.
     fn as_raw_socket(&self) -> RawSocket {
-        self.pipe.handle.raw() as RawSocket
+        self.pipe.raw() as RawSocket
     }
 }
 
