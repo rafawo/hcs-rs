@@ -72,19 +72,19 @@ pub(crate) mod service;
 mod stdin;
 pub(crate) mod system;
 
+use core::future::poll_fn;
 use std::path::Path;
-use std::sync::Arc;
 #[cfg(feature = "sockets")]
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use winerror_rs::Result;
+use winerror_rs::{Error, Result, codes};
 
 use crate::Guid;
 use crate::computecore::{ComputeSystem, Held, block_on, run_blocking, to_the_end};
-use crate::error::invalid;
-#[cfg(feature = "sockets")]
-use crate::error::unexpected;
+use crate::error::{invalid, io_error, unexpected};
 use crate::json::{host_path, to_json, to_value};
 use crate::schema;
 use crate::schema::containers::credential_guard::{CcgHvSocketServiceConfig, CcgTransport};
@@ -106,6 +106,7 @@ use namespace::OwnNamespace;
 
 #[cfg(feature = "guest")]
 pub(crate) use child::Place;
+use child::Running;
 pub(crate) use command::Runner;
 
 pub use child::{Child, ExitStatus, Output, Signal};
@@ -124,6 +125,7 @@ pub struct ContainerBuilder {
     id: String,
     owner: String,
     credential_spec: Option<String>,
+    keep_running: bool,
     container: schema::Container,
 }
 
@@ -252,14 +254,36 @@ impl ContainerBuilder {
     /// such as `Windows\System32\ping.exe`. What runs in the container sees
     /// both, so `cmd /c C:\hpc\Windows\System32\ping.exe` also works.
     ///
-    /// The container stops when the last of its processes ends, so keep one
-    /// running if others follow. The VM needs the files of an image of Windows
-    /// Server 2025: the agent in older ones refuses such a container.
+    /// The VM needs the files of an image of Windows Server 2025: the agent in
+    /// older ones refuses such a container.
+    ///
+    /// Windows stops such a container when the last of its processes ends. So
+    /// [`Container::start`] also starts a `cmd.exe` in it, which waits until the
+    /// container is stopped, and is one of its [`processes`](Container::processes).
+    /// For a container that stops by itself, set the isolation type with
+    /// [`configure`](Self::configure) instead:
+    ///
+    /// ```no_run
+    /// use hcs_rs::container::Container;
+    /// use hcs_rs::schema::containers::resources::IsolationType;
+    ///
+    /// let builder = Container::builder("one").configure(|container| {
+    ///     container.isolation_type = Some(IsolationType::HostProcess);
+    /// });
+    /// ```
+    ///
+    /// Then keep a process running for as long as others follow. If HCS works on a
+    /// request for the container when that stops, such as to run one more command, it
+    /// may never hear from the VM's agent again, and nothing in the VM can be reached
+    /// any more. Right after the last process had ended, that happened in 1 of 70
+    /// tries. HCS also loses the exit code of the last process in about 1 of 250 such
+    /// containers, and waiting for it fails.
     ///
     /// Kubernetes calls this a host process container. For one without a VM,
     /// see [`HostProcessContainer`].
     pub fn host_process(mut self) -> Self {
         self.container.isolation_type = Some(IsolationType::HostProcess);
+        self.keep_running = true;
         self
     }
 
@@ -431,6 +455,7 @@ impl ContainerBuilder {
         let container = Container::create(self.id, document, root, own_namespace, credentials);
         let mut container = container.await?;
         container.host_process = host_process;
+        container.keep_running = host_process && self.keep_running;
         Ok(container)
     }
 }
@@ -476,8 +501,16 @@ pub struct Container {
     /// What a container without a network has instead of one.
     namespace: Option<OwnNamespace>,
     credentials: Option<CredentialGuard>,
-    /// Whether its programs run among the VM's.
+    /// Whether its programs run among the VM's. Then it stops with the last one.
     host_process: bool,
+    /// Whether [`start`](Self::start) also starts one that runs for as long as the
+    /// container.
+    keep_running: bool,
+    /// The process that the container stops with, if that is known: that one, with
+    /// the input that it waits for, or the first one of a Linux container.
+    stops_with: OnceLock<(Running, Option<ChildStdin>)>,
+    /// Whether it is in a VM, and somebody has asked it to stop.
+    is_ending: AtomicBool,
     /// What [`socket_id`](Self::socket_id) told Windows.
     #[cfg(feature = "sockets")]
     address: Mutex<Option<ContainerAddress>>,
@@ -501,6 +534,9 @@ impl Container {
             namespace,
             credentials,
             host_process: false,
+            keep_running: false,
+            stops_with: OnceLock::new(),
+            is_ending: AtomicBool::new(false),
             #[cfg(feature = "sockets")]
             address: Mutex::default(),
         };
@@ -527,6 +563,7 @@ impl Container {
             id: id.to_owned(),
             owner: "hcs-rs".to_owned(),
             credential_spec: None,
+            keep_running: false,
             container: schema::Container::default(),
         }
     }
@@ -548,16 +585,45 @@ impl Container {
     }
 
     /// Starts the container. It runs until it is stopped, whether or not a
-    /// command runs in it. Only a
-    /// [host process container](ContainerBuilder::host_process) stops with the
-    /// last of its commands.
+    /// command runs in it.
     pub fn start(&self) -> Result<()> {
-        self.system().start(None)
+        block_on(self.start_async())
     }
 
     /// Starts the container as [`start`](Self::start) does.
     pub async fn start_async(&self) -> Result<()> {
-        self.system().start_async(None).await
+        self.system().start_async(None).await?;
+        if self.keep_running {
+            let mut keeper = self.start_keeper().await.map_err(|error| {
+                error.context("the process that keeps the container running doesn't start")
+            })?;
+            let input = keeper.stdin.take();
+            self.stops_with(&keeper, input);
+        }
+        Ok(())
+    }
+
+    /// Notes that the container stops when `process` ends, which may wait for
+    /// `input`.
+    fn stops_with(&self, process: &Child, input: Option<ChildStdin>) {
+        let _ = self.stops_with.set((process.running(), input));
+    }
+
+    /// Starts a process that waits for its input, which never comes.
+    async fn start_keeper(&self) -> Result<Child> {
+        let keeper = self.command("cmd").arg("/d").stdin(Stdio::Piped);
+        let mut keeper = keeper.stdout(Stdio::Piped).spawn_async().await?;
+        // It misses a `shutdown` of the container until it is ready. Then it
+        // greets.
+        if let Some(mut output) = keeper.stdout.take() {
+            let greeting = poll_fn(|context| output.poll_read_into(context, &mut [0])).await;
+            match greeting {
+                Ok(1..) => {}
+                Ok(0) => return Err(unexpected("it ended at once")),
+                Err(error) => return Err(io_error(error, "could not read its output")),
+            }
+        }
+        Ok(keeper)
     }
 
     /// Prepares to run `program` in the container. In a
@@ -582,7 +648,45 @@ impl Container {
 
     /// What runs the container's commands.
     fn runner(&self) -> Runner<'_> {
-        Runner::Hcs(self.system(), self.vm())
+        Runner::Container(self)
+    }
+
+    /// The compute system, for a request for the container.
+    ///
+    /// If a container in a VM stops while HCS waits until the VM's agent answers a
+    /// request for it, HCS may never hear from the agent again. So this fails once
+    /// somebody has asked the container to stop. If that is just stopping by itself,
+    /// this waits for it first, but only for a moment.
+    async fn settled(&self) -> Result<&Arc<ComputeSystem>> {
+        if self.is_ending.load(Ordering::Relaxed) {
+            let why = "the container is shutting down, or it has stopped";
+            return Err(Error::with_detail(codes::HCS_E_INVALID_STATE, why));
+        }
+        if self.is_stopping() == Some(true) {
+            system::let_it_stop(self.system()).await;
+        }
+        Ok(self.shared_system())
+    }
+
+    /// Makes `request`, which stops the container. In a VM, other requests fail from
+    /// then on, unless this one does.
+    async fn end(&self, request: impl Future<Output = Result<()>>) -> Result<()> {
+        let before = self.is_ending.swap(self.vm().is_some(), Ordering::Relaxed);
+        let result = request.await;
+        if result.is_err() {
+            self.is_ending.store(before, Ordering::Relaxed);
+        }
+        result
+    }
+
+    /// Whether the container is stopping by itself, or has done so. `None` if nobody
+    /// knows which process is the last one.
+    fn is_stopping(&self) -> Option<bool> {
+        match self.stops_with.get() {
+            Some((process, _)) => Some(process.has_exited()),
+            None if self.host_process => None,
+            None => Some(false),
+        }
     }
 
     /// The processes in the container, also those that this program didn't
@@ -593,7 +697,7 @@ impl Container {
 
     /// The processes, as [`processes`](Self::processes) returns.
     pub async fn processes_async(&self) -> Result<Vec<ProcessDetails>> {
-        system::processes(self.system()).await
+        system::processes(self.settled().await?).await
     }
 
     /// The ID that the host's Hyper-V sockets have for the container, for
@@ -610,7 +714,8 @@ impl Container {
     /// The ID, as [`socket_id`](Self::socket_id) returns.
     #[cfg(feature = "sockets")]
     pub async fn socket_id_async(&self) -> Result<Guid> {
-        let properties = system::properties(self.system(), Some(PropertyType::SystemGUID)).await?;
+        let system = self.settled().await?;
+        let properties = system::properties(system, Some(PropertyType::SystemGUID)).await?;
         let id = properties
             .system_guid
             .ok_or_else(|| unexpected("Windows returned no ID for the container's sockets"))?;
@@ -631,7 +736,7 @@ impl Container {
 
     /// What the container used, as [`statistics`](Self::statistics) returns.
     pub async fn statistics_async(&self) -> Result<Statistics> {
-        system::statistics(self.system()).await
+        system::statistics(self.settled().await?).await
     }
 
     /// Changes the most memory the running container can use, in MiB. 0 is no
@@ -645,7 +750,8 @@ impl Container {
         // HCS refuses 0, and takes this, the most bytes there can be, as no
         // limit.
         let size = if size == 0 { u64::MAX >> 20 } else { size };
-        system::update(self.system(), "Container/Memory/SizeInMB", &size).await
+        let system = self.settled().await?;
+        system::update(system, "Container/Memory/SizeInMB", &size).await
     }
 
     /// Changes the processor limits of the running container. Set one of
@@ -659,7 +765,7 @@ impl Container {
     /// Changes the limits as
     /// [`set_processor_limits`](Self::set_processor_limits) does.
     pub async fn set_processor_limits_async(&self, limits: &Processor) -> Result<()> {
-        system::update(self.system(), "Container/Processor", limits).await
+        system::update(self.settled().await?, "Container/Processor", limits).await
     }
 
     /// Keeps the container's processes on some of the host's processors: a
@@ -723,23 +829,48 @@ impl Container {
     ///
     /// Services have a limit of their own: the text `WaitToKillServiceTimeout`
     /// in `ControlSet001\Control`, in milliseconds.
+    ///
+    /// In a [host process container](ContainerBuilder::host_process), a program that
+    /// doesn't handle the signal ends at once, with 0xC000013A. One that has only just
+    /// started can miss it, and the container runs on.
+    ///
+    /// In a VM, nothing else can be asked of the container from then on:
+    /// [`processes`](Self::processes) and the like fail with `HCS_E_INVALID_STATE`. If
+    /// HCS worked on a request when the container stops, it might never hear from the
+    /// VM's agent again, and nothing in the VM could be reached any more. In a test
+    /// that listed the processes all the time, that happened with 1 of 30 containers.
+    /// To ask anyway, use [`system`](Self::system).
     pub fn shutdown(&self) -> Result<()> {
         block_on(self.shutdown_async())
     }
 
     /// Asks the container to shut down as [`shutdown`](Self::shutdown) does.
     pub async fn shutdown_async(&self) -> Result<()> {
+        self.end(self.ask_to_shut_down()).await
+    }
+
+    /// Asks the container to shut down, which a Linux container may ignore.
+    async fn ask_to_shut_down(&self) -> Result<()> {
+        if self.is_stopping() == Some(true) {
+            system::let_it_stop(self.system()).await;
+        }
         system::shutdown(self.shared_system()).await
     }
 
-    /// Stops the container at once.
+    /// Stops the container at once. A
+    /// [host process container](ContainerBuilder::host_process) that stops with its
+    /// last process gets half a second to do so first.
     pub fn terminate(&self) -> Result<()> {
-        system::stopping(self.system().terminate(None))
+        block_on(self.terminate_async())
     }
 
-    /// Stops the container at once.
+    /// Stops the container as [`terminate`](Self::terminate) does.
     pub async fn terminate_async(&self) -> Result<()> {
-        system::stopping(self.system().terminate_async(None).await)
+        if self.is_stopping() != Some(false) {
+            system::let_it_stop(self.system()).await;
+        }
+        let terminate = async { system::stopping(self.system().terminate_async(None).await) };
+        self.end(terminate).await
     }
 
     /// Waits for the container to stop, forever if `timeout` is `None`. It
@@ -796,7 +927,12 @@ impl Container {
     /// Stops the container, unless that is done already.
     async fn stop(&mut self) -> Result<()> {
         let mut stopped = match &self.system {
-            Some(system) => system::stop(system).await,
+            Some(system) => {
+                if self.is_stopping() != Some(false) {
+                    system::let_it_stop(system).await;
+                }
+                system::stop(system).await
+            }
             None => Ok(()),
         };
         if let (Err(error), Some(Root::Host { namespace, .. })) = (&stopped, &self.root) {

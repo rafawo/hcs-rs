@@ -39,6 +39,7 @@ use hcs_rs::container::{
 };
 use hcs_rs::layers::{LayerStore, linux};
 use hcs_rs::netschema::HostComputeEndpoint;
+use hcs_rs::schema::containers::resources::IsolationType;
 use hcs_rs::schema::layer_management::FileSystemFilterType;
 use hcs_rs::schema::processors::ProcessorLimits;
 use hcs_rs::schema::responses::system::NotificationType;
@@ -229,6 +230,9 @@ fn runs_a_hyper_v_isolated_container() {
     assert!(status.success());
     // Shut down cleanly, so the changes are all on disk.
     container.shutdown().unwrap();
+    // A request at the moment of its end could cost the connection to the VM.
+    let error = container.processes().unwrap_err();
+    assert_eq!(error.code(), codes::HCS_E_INVALID_STATE);
     container.wait(Some(TIMEOUT)).unwrap();
     container.close().unwrap();
     let layer = store.commit(&sandbox, &top).unwrap();
@@ -370,12 +374,8 @@ fn runs_host_processes_and_sockets_in_a_vm() {
         return;
     }
 
-    // The image's files are in a folder of the VM. The container runs for as
-    // long as this process does, which waits for its input. It writes a prompt,
-    // and would end at once if that failed.
+    // The image's files are in a folder of the VM.
     let host_process = host_process.unwrap();
-    let first = host_process.command("cmd").stdin(Stdio::Piped);
-    let mut first = first.spawn().unwrap();
     let run = |container: &Container, line: &str| {
         let output = container.command("cmd").raw_arg(line).output().unwrap();
         println!("{line}: {output:?}");
@@ -407,19 +407,28 @@ fn runs_host_processes_and_sockets_in_a_vm() {
     assert_eq!(compartments(), before + 1);
     short.close().unwrap();
     assert_eq!(compartments(), before);
-    println!("{:?}", first.wait().unwrap());
-    let exit = host_process.wait(Some(TIMEOUT)).unwrap();
-    assert_eq!(exit.exit_type, NotificationType::GracefulExit);
+    // It runs until it is closed.
+    assert_eq!(host_process.processes().unwrap().len(), 1);
     host_process.close().unwrap();
-    let elsewhere = start("elsewhere", &|builder| {
-        builder.host_process().configure(|container| {
-            let root = &mut container.storage.privileged_container_root_path;
-            *root = Some(r"C:\files".to_owned());
-        })
-    });
-    let elsewhere = elsewhere.unwrap();
+
+    // This one ends with its last process, which waits for its input. It writes
+    // a prompt, and would end at once if that failed.
+    let on_its_own = |container: &mut hcs_rs::schema::Container| {
+        container.isolation_type = Some(IsolationType::HostProcess);
+        let root = &mut container.storage.privileged_container_root_path;
+        *root = Some(r"C:\files".to_owned());
+    };
+    let elsewhere = start("elsewhere", &|builder| builder.configure(on_its_own)).unwrap();
+    let first = elsewhere.command("cmd").stdin(Stdio::Piped);
+    let mut first = first.spawn().unwrap();
     let look = r"/c if exist C:\files\Windows\System32\cmd.exe echo files";
     assert_eq!(run(&elsewhere, look), "files");
+    // HCS may lose its exit code.
+    println!("{:?}", first.wait());
+    // This lets it end by itself.
+    elsewhere.terminate().unwrap();
+    let exit = elsewhere.wait(Some(TIMEOUT)).unwrap();
+    assert_eq!(exit.exit_type, NotificationType::GracefulExit);
     elsewhere.close().unwrap();
 
     // A container stops with its VM, and can still be closed.
@@ -937,6 +946,8 @@ fn sets_up_linux_processes() {
             stdout.read_exact(&mut [0; 6]).unwrap();
         }
         assert!(first_exit(&mut init).is_none_or(|code| code == 5));
+        // The container is stopping. This waits until it has.
+        assert!(container.processes().unwrap().is_empty());
         container.wait(Some(TIMEOUT)).unwrap();
         container.close().unwrap();
     }

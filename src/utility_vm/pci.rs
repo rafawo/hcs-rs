@@ -63,9 +63,7 @@ impl UtilityVmBuilder {
         for share in self.own_shares() {
             share.options.no_directmap = true;
         }
-        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
-            kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(NO_PCI, " ");
-        }
+        self.replace_arguments(NO_PCI, " ");
         self
     }
 }

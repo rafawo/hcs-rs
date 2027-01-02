@@ -144,9 +144,15 @@ const SERIAL_PORT: &str = "8250_core.nr_uarts=1 8250_core.skip_txen_test=1 conso
 /// those, and the agent couldn't reach the host.
 const NO_OTHER_SOCKETS: &str = "initcall_blacklist=virtio_vsock_init";
 
-/// What `/init` runs in a Linux VM: the agent.
-const AGENT: &str = "-- /bin/gcs";
-/// The agent in `vsockexec`, which sends its log to the host, and connects
+/// What `/init` runs in a Linux VM: the agent, on one processor at a time. On
+/// more, its news that a container has stopped can overtake the exit code of the
+/// container's first process, and then HCS forgets the code.
+const AGENT: &str = "-- /usr/bin/env GOMAXPROCS=1 /bin/gcs";
+/// The agent for a program that talks with it itself, to which the order doesn't
+/// matter.
+#[cfg(feature = "guest")]
+const OWN_AGENT: &str = "-- /bin/gcs";
+/// Such an agent in `vsockexec`, which sends its log to the host, and connects
 /// again if it has to. `/init` also gets random data from the host.
 #[cfg(feature = "guest")]
 const LOGGED_AGENT: &str = "-- -e 1 /bin/vsockexec -r -e 109 /bin/gcs";
@@ -237,12 +243,8 @@ impl UtilityVmBuilder {
             ..ComPort::default()
         };
         self.machine.devices.com_ports.insert(0, port);
-        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
-            let line = &mut kernel.kernel_cmd_line;
-            *line = line
-                .replace(NO_SERIAL_PORT, SERIAL_PORT)
-                .replace(" quiet ", " ");
-        }
+        self.replace_arguments(NO_SERIAL_PORT, SERIAL_PORT);
+        self.replace_arguments(" quiet ", " ");
         self
     }
 
@@ -301,6 +303,7 @@ impl UtilityVmBuilder {
     #[cfg(feature = "guest")]
     pub fn external_guest_connection(mut self) -> Self {
         self.machine.guest_connection = None;
+        self.replace_arguments(AGENT, OWN_AGENT);
         self
     }
 
@@ -314,10 +317,16 @@ impl UtilityVmBuilder {
     /// knows the option `-r`.
     #[cfg(feature = "guest")]
     pub fn guest_log(mut self) -> Self {
-        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
-            kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(AGENT, LOGGED_AGENT);
-        }
+        self.replace_arguments(AGENT, LOGGED_AGENT);
+        self.replace_arguments(OWN_AGENT, LOGGED_AGENT);
         self
+    }
+
+    /// Replaces a part of a Linux VM's command line.
+    fn replace_arguments(&mut self, old: &str, new: &str) {
+        if let Some(kernel) = &mut self.machine.chipset.linux_kernel_direct {
+            kernel.kernel_cmd_line = kernel.kernel_cmd_line.replace(old, new);
+        }
     }
 
     /// Changes the VM's document directly, for what the other methods don't
@@ -661,6 +670,13 @@ impl UtilityVm {
     /// - `udhcpc` for endpoints without an address.
     /// - `depmod` and `modprobe` for [`install_drivers`](Self::install_drivers).
     ///
+    /// `/usr/bin/env` starts the agent itself, with `GOMAXPROCS=1`, so that it uses
+    /// one processor at a time. On more, it may tell HCS that a container has stopped
+    /// before it sends the exit code of the container's first process, and then HCS
+    /// forgets the code. That happened to 1 of 50 containers, and nothing was faster.
+    /// To change it, edit the command line with
+    /// [`configure`](UtilityVmBuilder::configure).
+    ///
     /// The VM stops at the start if the kernel has no PTP clock of Hyper-V, or
     /// no memory limits for control groups: it needs `CONFIG_CGROUP_BPF` for
     /// version 2 of them, or `CONFIG_MEMCG_V1` for version 1.
@@ -917,5 +933,41 @@ impl UtilityVm {
         let stopped = machine.stop().await;
         Machine::let_go(machine).await;
         stopped
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn linux() -> UtilityVmBuilder {
+        UtilityVm::linux("vm", Path::new("kernel"), Path::new("initrd"))
+    }
+
+    fn command_line(builder: UtilityVmBuilder) -> String {
+        let kernel = builder.machine.chipset.linux_kernel_direct;
+        kernel.unwrap().kernel_cmd_line
+    }
+
+    #[test]
+    fn limits_the_agent() {
+        let line = command_line(linux());
+        assert!(
+            line.contains(" -- /usr/bin/env GOMAXPROCS=1 /bin/gcs -v4 "),
+            "{line}"
+        );
+    }
+
+    #[test]
+    #[cfg(feature = "guest")]
+    fn leaves_the_agent_to_the_program() {
+        let line = command_line(linux().external_guest_connection());
+        assert!(line.contains(" -- /bin/gcs -v4 "), "{line}");
+
+        let logged = command_line(linux().external_guest_connection().guest_log());
+        let agent = " -- -e 1 /bin/vsockexec -r -e 109 /bin/gcs -v4 ";
+        assert!(logged.contains(agent), "{logged}");
+        let builder = linux().guest_log().external_guest_connection();
+        assert_eq!(command_line(builder), logged);
     }
 }

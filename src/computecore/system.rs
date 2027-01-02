@@ -738,6 +738,11 @@ impl ComputeSystem {
     ///
     /// Of one that had ended before, HCS mostly doesn't know the exit code. Then
     /// its status has the `ExitCode` 0 and the `LastWaitResult` 0x80070490.
+    ///
+    /// Don't open the first process of a container in a Linux VM when it may be about
+    /// to end. Each handle has the VM's agent wait for the process once more. If that
+    /// begins just when the process ends, the agent can crash, and the VM with it. In a
+    /// test with a process that ended at once, this happened in 1 of 250 tries.
     pub fn open_process(&self, process_id: u32) -> Result<Process> {
         // SAFETY: the handle is open and `process` receives the handle.
         let process = object::open(|process| unsafe {

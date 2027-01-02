@@ -14,6 +14,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use winerror_rs::Result;
 
+use super::Container;
 use super::child::{Child, ExitStatus, Output, Place};
 use super::oci;
 use super::quoting::{
@@ -43,6 +44,8 @@ pub(crate) enum Runner<'a> {
     /// HCS, in this compute system. Also the VM that this is or is in, if that is
     /// known.
     Hcs(&'a ComputeSystem, Option<&'a Arc<ComputeSystem>>),
+    /// HCS, in this container.
+    Container(&'a Container),
     /// The agent in a VM, and the container's ID.
     #[cfg(feature = "guest")]
     Agent(&'a GuestConnection, &'a str),
@@ -485,26 +488,26 @@ impl<'a> Command<'a> {
             child
         };
         let document = self.document();
-        match self.runner {
-            Runner::Hcs(system, vm) => {
-                let started = system.start_process(&document);
-                let vm = vm.cloned();
-                to_the_end(async move {
-                    let (process, info) = started.await?;
-                    Ok(set_up(Child::from_system(process, info, place, vm)))
-                })
-                .await
-            }
+        let (system, vm) = match self.runner {
+            Runner::Hcs(system, vm) => (system, vm),
+            Runner::Container(container) => (&**container.settled().await?, container.vm()),
             #[cfg(feature = "guest")]
             Runner::Agent(guest, id) => {
                 let started = GuestProcess::start(guest.clone(), id.to_owned(), document, piped);
-                to_the_end(async move {
+                return to_the_end(async move {
                     let (process, pipes) = started.await?;
                     Ok(set_up(Child::from_guest(process, pipes)))
                 })
-                .await
+                .await;
             }
-        }
+        };
+        let started = system.start_process(&document);
+        let vm = vm.cloned();
+        to_the_end(async move {
+            let (process, info) = started.await?;
+            Ok(set_up(Child::from_system(process, info, place, vm)))
+        })
+        .await
     }
 }
 
